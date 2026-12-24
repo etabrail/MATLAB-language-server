@@ -7,6 +7,7 @@ import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import { ExternalClassMetadataProvider } from '../../src/indexing/ClassHierarchyIndex'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import {
+    buildWorkspaceFieldSolveCache,
     describeStructShape,
     FieldPathEngineDependencies,
     FieldPathUsageAnalysis,
@@ -110,6 +111,8 @@ function findPos (source: string, needle: string, occurrence = 0): Position {
 function makeWorkspace (options: {
     pathMap?: Record<string, string>
     externalMetadata?: Record<string, { name: string, isSealed?: boolean, transitiveSuperclasses?: string[] }>
+    eagerInstantiateNodeLimit?: number
+    maxWorkspaceGraphNodes?: number
 } = {}) {
     const fileInfoIndex = new FileInfoIndex()
     const eligibleKeys = new Set<string>()
@@ -185,6 +188,8 @@ function makeWorkspace (options: {
         skippedFiles: [],
         workspaceDiscoveryIncomplete: false,
         missingReleaseEnv: false,
+        eagerInstantiateNodeLimit: options.eagerInstantiateNodeLimit,
+        maxWorkspaceGraphNodes: options.maxWorkspaceGraphNodes,
         deps
     })
 
@@ -198,6 +203,19 @@ function makeWorkspace (options: {
         skippedFiles: [],
         workspaceDiscoveryIncomplete: false,
         missingReleaseEnv: false,
+        eagerInstantiateNodeLimit: options.eagerInstantiateNodeLimit,
+        maxWorkspaceGraphNodes: options.maxWorkspaceGraphNodes,
+        deps
+    })
+
+    const buildCache = async () => await buildWorkspaceFieldSolveCache({
+        eligibleKeys,
+        failedFiles: [],
+        skippedFiles: [],
+        workspaceDiscoveryIncomplete: false,
+        missingReleaseEnv: false,
+        eagerInstantiateNodeLimit: options.eagerInstantiateNodeLimit,
+        maxWorkspaceGraphNodes: options.maxWorkspaceGraphNodes,
         deps
     })
 
@@ -213,7 +231,7 @@ function makeWorkspace (options: {
         return result
     }
 
-    return { addFile, query, queryShape, tryQuery, tryQueryShape, deps, eligibleKeys }
+    return { addFile, query, queryShape, tryQuery, tryQueryShape, buildCache, deps, eligibleKeys }
 }
 
 describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
@@ -8044,5 +8062,340 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             shape.unresolvedCandidates.some(c => c.kind === 'mutated_persistent_storage'),
             'persistent initialized from param-dependent missing_names must be classified as mutated_persistent_storage'
         )
+    })
+
+    it('converges loops with deep untouched variables and bounds graph growth under nested loops and high fan-out', async () => {
+        // 1. Deep untouched loop-invariant variable (> 6 writes deep) must not poison loop convergence
+        const loopSrc = [
+            'function out = deepInvariant(n)',
+            '    deep = struct();',
+            '    deep.f1 = 1; deep.f2 = 2; deep.f3 = 3; deep.f4 = 4;',
+            '    deep.f5 = 5; deep.f6 = 6; deep.f7 = 7; deep.f8 = 8;',
+            '    acc = struct(\'x\', 1);',
+            '    tmp = 0;',
+            '    for k = 1:n',
+            '        tmp = acc.x;',
+            '    end',
+            '    out = struct(\'deep\', deep, \'acc\', acc, \'tmp\', tmp);',
+            'end'
+        ].join('\n')
+        const wsLoop = makeWorkspace()
+        const uLoop = wsLoop.addFile('/repo/deepInvariant.m', loopSrc)
+        const shapeLoop = await wsLoop.queryShape(uLoop, findPos(loopSrc, 'out', 0), 4)
+        assert.deepStrictEqual(shapeLoop.coverageCauses, [])
+        assert.strictEqual(shapeLoop.fields.acc.children.x.produced, 'always')
+
+        // 2. High fan-out (80 distinct callers) + nested loop wrappers calling a large (>140-node) parameter-dependent callee
+        const heavyLines = [
+            'function out = heavyProfile(cfg, tag)',
+            '    out = cfg;',
+            '    out.tag = tag;'
+        ]
+        for (let i = 0; i < 140; i++) {
+            heavyLines.push(`    out.k${i} = cfg.seed;`)
+        }
+        heavyLines.push('end')
+        const heavySrc = heavyLines.join('\n')
+
+        const compileSrc = [
+            'function compiled = compileOne(req)',
+            '    p1 = heavyProfile(req, 1);',
+            '    p2 = heavyProfile(req, 2);',
+            '    compiled = struct(\'first\', p1, \'second\', p2, \'id\', req.id);',
+            'end'
+        ].join('\n')
+
+        const batchSrc = [
+            'function items = compileBatch(reqs)',
+            '    items = cell(1, numel(reqs));',
+            '    for k = 1:numel(reqs)',
+            '        items{k} = compileOne(reqs{k});',
+            '    end',
+            'end'
+        ].join('\n')
+
+        const fanoutLines = ['function y = runAll()']
+        for (let i = 0; i < 80; i++) {
+            fanoutLines.push(`    r${i} = struct('seed', ${i}, 'id', ${i});`)
+            fanoutLines.push(`    c${i} = compileOne(r${i});`)
+        }
+        fanoutLines.push('    batch = compileBatch({r0, r1});')
+        fanoutLines.push('    y = c0.first.k0 + c79.second.tag + batch{1}.id;')
+        fanoutLines.push('end')
+        const fanoutSrc = fanoutLines.join('\n')
+
+        const wsStress = makeWorkspace({
+            pathMap: {
+                heavyProfile: '/repo/heavyProfile.m',
+                compileOne: '/repo/compileOne.m',
+                compileBatch: '/repo/compileBatch.m'
+            }
+        })
+        wsStress.addFile('/repo/heavyProfile.m', heavySrc)
+        const uCompile = wsStress.addFile('/repo/compileOne.m', compileSrc)
+        wsStress.addFile('/repo/compileBatch.m', batchSrc)
+        const uFanout = wsStress.addFile('/repo/runAll.m', fanoutSrc)
+
+        const cache = await wsStress.buildCache()
+        assert.ok(
+            cache.graph.nodes.size < 25_000,
+            `Expected bounded VersionGraph (<25k nodes) under high fan-out + nested loops, got ${cache.graph.nodes.size}`
+        )
+        assert.ok(
+            [...cache.graph.nodes.values()].some(n => n.kind === 'call_return' && n.lazyBinding != null),
+            'Expected heavyProfile/compileOne to bind via lazy CallBindingFrame'
+        )
+
+        const c0Shape = await wsStress.queryShape(uFanout, findPos(fanoutSrc, 'c0', 0), 4)
+        assert.deepStrictEqual(c0Shape.coverageCauses, [])
+        assert.strictEqual(c0Shape.fields.first.children.k0.produced, 'always')
+        assert.strictEqual(c0Shape.fields.first.children.k0.consumed, 'required')
+        assert.strictEqual(c0Shape.fields.second.children.tag.consumed, 'never')
+
+        const c79Usage = await wsStress.query(uFanout, findPos(fanoutSrc, 'tag', 0))
+        assert.deepStrictEqual(c79Usage.coverageCauses, [])
+        assert.strictEqual(c79Usage.producers.length, 1)
+        assert.strictEqual(c79Usage.readers.length, 1)
+
+        const compiledShape = await wsStress.queryShape(uCompile, findPos(compileSrc, 'compiled', 0), 3)
+        assert.strictEqual(compiledShape.fields.id.produced, 'always')
+        assert.strictEqual(compiledShape.fields.first.children.k0.produced, 'always')
+    })
+
+    it('matches eager instantiation semantics exactly when forced to 100% lazy mode (eagerInstantiateNodeLimit = 0)', async () => {
+        const normalizeUsage = (res: FieldPathUsageAnalysis) => ({
+            coverageCauses: res.coverageCauses,
+            producers: res.producers.map(p => [p.uri, p.range.start.line, p.matchRole, p.conditional, p.viaHelper ?? '']),
+            readers: res.readers.map(r => [r.uri, r.range.start.line, r.matchRole, r.conditional, r.viaHelper ?? '']),
+            existenceChecks: res.existenceChecks.map(e => [e.uri, e.range.start.line, e.matchRole, e.conditional, e.viaHelper ?? '']),
+            unresolved: res.unresolvedCandidates.map(u => [u.uri, u.range.start.line, u.category, u.kind]).sort()
+        })
+        const normalizeShapeFields = (fields: StructShapeAnalysis['fields']): unknown =>
+            Object.fromEntries(Object.entries(fields).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, {
+                produced: v.produced,
+                consumed: v.consumed,
+                hasExistenceCheck: v.hasExistenceCheck,
+                status: v.status,
+                producers: v.producers.map(p => [p.uri, p.range.start.line, p.conditional, p.viaHelper ?? '']),
+                readers: v.readers.map(r => [r.uri, r.range.start.line, r.conditional, r.viaHelper ?? '']),
+                existenceChecks: v.existenceChecks.map(e => [e.uri, e.range.start.line, e.conditional, e.viaHelper ?? '']),
+                children: normalizeShapeFields(v.children)
+            }]))
+        const normalizeShape = (res: StructShapeAnalysis) => ({
+            coverageCauses: res.coverageCauses,
+            fields: normalizeShapeFields(res.fields),
+            unresolved: res.unresolvedCandidates.map(u => [u.uri, u.range.start.line, u.category, u.kind]).sort()
+        })
+
+        const assertParity = async (
+            label: string,
+            files: Record<string, string>,
+            pathMap: Record<string, string>,
+            checks: ReadonlyArray<{
+                readonly kind: 'usage' | 'shape'
+                readonly file: string
+                readonly needle: string
+                readonly occurrence?: number
+                readonly maxDepth?: number
+            }>
+        ): Promise<void> => {
+            const wsEager = makeWorkspace({ pathMap, eagerInstantiateNodeLimit: 1000 })
+            const wsLazy = makeWorkspace({ pathMap, eagerInstantiateNodeLimit: 0 })
+            const urisEager = new Map<string, string>()
+            const urisLazy = new Map<string, string>()
+            for (const [f, src] of Object.entries(files)) {
+                urisEager.set(f, wsEager.addFile(f, src))
+                urisLazy.set(f, wsLazy.addFile(f, src))
+            }
+            for (const c of checks) {
+                const pos = findPos(files[c.file], c.needle, c.occurrence ?? 0)
+                if (c.kind === 'usage') {
+                    const e = await wsEager.query(urisEager.get(c.file)!, pos)
+                    const l = await wsLazy.query(urisLazy.get(c.file)!, pos)
+                    assert.deepStrictEqual(normalizeUsage(l), normalizeUsage(e), `Lazy/eager usage mismatch in ${label} (${c.needle})`)
+                } else {
+                    const e = await wsEager.queryShape(urisEager.get(c.file)!, pos, c.maxDepth ?? 4)
+                    const l = await wsLazy.queryShape(urisLazy.get(c.file)!, pos, c.maxDepth ?? 4)
+                    assert.deepStrictEqual(normalizeShape(l), normalizeShape(e), `Lazy/eager shape mismatch in ${label} (${c.needle})`)
+                }
+            }
+        }
+
+        // Case 1: Caller isolation + 3-hop nested lazy chain (top1/top2 -> mid -> leaf) + backVpAnchors + inside-callee fan-out
+        await assertParity(
+            '3-hop-nested-isolation-and-fanout',
+            {
+                '/repo/leaf.m': [
+                    'function out = leaf(x)',
+                    '    out = x;',
+                    '    out.tag = 1;',
+                    '    v = x.shared;',
+                    '    out.copy = v;',
+                    'end'
+                ].join('\n'),
+                '/repo/mid.m': [
+                    'function y = mid(m)',
+                    '    y = leaf(m);',
+                    'end'
+                ].join('\n'),
+                '/repo/top.m': [
+                    'function [r1, r2] = top()',
+                    "    a = struct('shared', 10, 'onlyA', 1);",
+                    "    b = struct('shared', 20, 'onlyB', 2);",
+                    '    r1 = mid(a);',
+                    '    r2 = mid(b);',
+                    '    u1 = r1.onlyA + r1.tag;',
+                    '    u2 = r2.onlyB;',
+                    'end'
+                ].join('\n')
+            },
+            { leaf: '/repo/leaf.m', mid: '/repo/mid.m' },
+            [
+                { kind: 'shape', file: '/repo/top.m', needle: 'a', occurrence: 0 },
+                { kind: 'shape', file: '/repo/top.m', needle: 'b', occurrence: 0 },
+                { kind: 'shape', file: '/repo/top.m', needle: 'r1', occurrence: 1 },
+                { kind: 'usage', file: '/repo/top.m', needle: 'tag', occurrence: 0 },
+                { kind: 'usage', file: '/repo/top.m', needle: 'onlyA', occurrence: 1 },
+                { kind: 'shape', file: '/repo/leaf.m', needle: 'out', occurrence: 0 },
+                { kind: 'usage', file: '/repo/leaf.m', needle: 'tag', occurrence: 0 }
+            ]
+        )
+
+        // Case 2: Direct & nested lazy struct merges (fill_missing + overwrite + formal-only callee query + unknown source)
+        await assertParity(
+            'nested-lazy-merges',
+            {
+                '/repo/fillDefaults.m': [
+                    'function dst = fillDefaults(dst, defaults)',
+                    '    fn = fieldnames(defaults);',
+                    '    for k = 1:numel(fn)',
+                    '        if ~isfield(dst, fn{k})',
+                    '            dst.(fn{k}) = defaults.(fn{k});',
+                    '        end',
+                    '    end',
+                    'end'
+                ].join('\n'),
+                '/repo/wrapFill.m': [
+                    'function out = wrapFill(cfg, defs)',
+                    '    out = fillDefaults(cfg, defs);',
+                    'end'
+                ].join('\n'),
+                '/repo/mainMerge.m': [
+                    'function [o1, o2] = mainMerge(opaqueDefs)',
+                    "    c1 = struct('a', 1);",
+                    "    d1 = struct('a', 9, 'b', 2);",
+                    '    o1 = wrapFill(c1, d1);',
+                    '    v1 = o1.b;',
+                    "    c2 = struct('c', 3);",
+                    '    o2 = wrapFill(c2, opaqueDefs);',
+                    '    v2 = o2.c;',
+                    'end'
+                ].join('\n')
+            },
+            { fillDefaults: '/repo/fillDefaults.m', wrapFill: '/repo/wrapFill.m' },
+            [
+                { kind: 'shape', file: '/repo/mainMerge.m', needle: 'c1', occurrence: 0 },
+                { kind: 'shape', file: '/repo/mainMerge.m', needle: 'd1', occurrence: 0 },
+                { kind: 'shape', file: '/repo/mainMerge.m', needle: 'o1', occurrence: 1 },
+                { kind: 'usage', file: '/repo/mainMerge.m', needle: 'b', occurrence: 1 },
+                { kind: 'shape', file: '/repo/mainMerge.m', needle: 'o2', occurrence: 1 },
+                { kind: 'shape', file: '/repo/fillDefaults.m', needle: 'dst', occurrence: 0 }
+            ]
+        )
+
+        // Case 3: paramDefaultBranches (omitted vs supplied), checkAtCall scalar vs cell, varargout + cellSlot
+        await assertParity(
+            'defaults-checkAtCall-varargout-cellSlot',
+            {
+                '/repo/helperOpts.m': [
+                    'function varargout = helperOpts(val, opts)',
+                    '    if nargin < 2',
+                    "        opts = struct('mode', 1);",
+                    '    end',
+                    "    s = struct('v', val, 'm', opts.mode);",
+                    '    c = {s, opts};',
+                    '    varargout = {c{1}, c{2}};',
+                    'end'
+                ].join('\n'),
+                '/repo/callerOpts.m': [
+                    'function [s1, o1, s2, o2] = callerOpts(dynCell)',
+                    '    [s1, o1] = helperOpts(42);',
+                    "    custom = struct('mode', 2, 'extra', 7);",
+                    '    [s2, o2] = helperOpts(dynCell, custom);',
+                    '    x = s1.m + s2.m + o2.extra;',
+                    'end'
+                ].join('\n')
+            },
+            { helperOpts: '/repo/helperOpts.m' },
+            [
+                { kind: 'shape', file: '/repo/callerOpts.m', needle: 's1', occurrence: 1 },
+                { kind: 'shape', file: '/repo/callerOpts.m', needle: 'o1', occurrence: 1 },
+                { kind: 'shape', file: '/repo/callerOpts.m', needle: 's2', occurrence: 1 },
+                { kind: 'shape', file: '/repo/callerOpts.m', needle: 'custom', occurrence: 0 },
+                { kind: 'usage', file: '/repo/callerOpts.m', needle: 'extra', occurrence: 1 }
+            ]
+        )
+
+        // Case 4: PersistentCellFlow + switch specialization + unlinked dynamic anti-exclusion
+        await assertParity(
+            'persistent-switch-and-unlinked-exclusion',
+            {
+                '/repo/store.m': [
+                    'function varargout = store(action, varargin)',
+                    '    persistent dict',
+                    '    if isempty(dict), dict = struct(); end',
+                    '    switch action',
+                    "    case 'put'",
+                    '        name = char(varargin{1});',
+                    '        payload = varargin{2};',
+                    '        if ~isfield(dict, name), dict.(name) = struct(); end',
+                    '        bucket = dict.(name);',
+                    '        bucket.items{1} = payload;',
+                    '        dict.(name) = bucket;',
+                    "    case 'get'",
+                    '        name = char(varargin{1});',
+                    '        bucket = dict.(name);',
+                    '        data = bucket.items{1};',
+                    '        varargout = {true, data};',
+                    '    end',
+                    'end'
+                ].join('\n'),
+                '/repo/useAll.m': [
+                    'function y = useAll(k)',
+                    "    a = struct('rate', 1);",
+                    "    store('put', 'alpha', a);",
+                    "    [~, row] = store('get', 'alpha');",
+                    "    other = struct('unrelated', 5);",
+                    '    z = other.(k);',
+                    '    y = row.rate + z;',
+                    'end'
+                ].join('\n')
+            },
+            { store: '/repo/store.m' },
+            [
+                { kind: 'shape', file: '/repo/useAll.m', needle: 'a', occurrence: 0 },
+                { kind: 'usage', file: '/repo/useAll.m', needle: 'rate', occurrence: 1 }
+            ]
+        )
+    })
+
+    it('aborts cleanly to protocol-valid unsupported analysis when maxWorkspaceGraphNodes is exceeded', async () => {
+        const lines = ['function out = huge()', '    s = struct();']
+        for (let i = 0; i < 80; i++) {
+            lines.push(`    s.f${i} = ${i};`)
+        }
+        lines.push('    out = s.f0;', 'end')
+        const src = lines.join('\n')
+
+        const ws = makeWorkspace({ maxWorkspaceGraphNodes: 50 })
+        const uri = ws.addFile('/repo/huge.m', src)
+
+        const shapeRes = await ws.tryQueryShape(uri, findPos(src, 's', 1))
+        assert.strictEqual(shapeRes.outcome, 'unsupported')
+        assert.ok(shapeRes.reason.includes('graph node budget'))
+
+        const usageRes = await ws.tryQuery(uri, findPos(src, 'f0', 1))
+        assert.strictEqual(usageRes.outcome, 'unsupported')
+        assert.ok(usageRes.reason.includes('graph node budget'))
     })
 })

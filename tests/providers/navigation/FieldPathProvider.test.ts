@@ -3,6 +3,8 @@
 import assert from 'assert'
 import sinon from 'sinon'
 import {
+    CancellationToken,
+    CancellationTokenSource,
     ErrorCodes,
     LSPErrorCodes,
     ResponseError
@@ -985,8 +987,16 @@ describe('FieldPathProvider (Wave 9a)', () => {
 
         // L10: concurrent waiter joining an in-flight solve that finishes with cursorMapTruncated=true MUST receive undefined
         const provPriv = h.provider as unknown as {
-            latestSolve: { key: string, promise: Promise<Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>> } | null
-            getOrBuildWorkspaceSolve: (key: string, opts: unknown) => Promise<unknown>
+            latestSolve: {
+                key: string
+                promise: Promise<Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>>
+                cts?: CancellationTokenSource
+                activeWaiters: number
+                settled: boolean
+                cancelled: boolean
+                invalidated: boolean
+            } | null
+            getOrBuildWorkspaceSolve: (key: string, opts: unknown, token?: CancellationToken) => Promise<unknown>
         }
         let releaseTrunc!: () => void
         const gateTrunc = new Promise<void>(resolve => { releaseTrunc = resolve })
@@ -1001,7 +1011,11 @@ describe('FieldPathProvider (Wave 9a)', () => {
                 unresolvedCandidates: [],
                 failedFiles: [],
                 skippedFiles: []
-            }) as unknown as Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>)
+            }) as unknown as Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>),
+            activeWaiters: 0,
+            settled: false,
+            cancelled: false,
+            invalidated: false
         }
         const pWaiter = provPriv.getOrBuildWorkspaceSolve('trunc-key', {})
         releaseTrunc()
@@ -1021,11 +1035,290 @@ describe('FieldPathProvider (Wave 9a)', () => {
                 unresolvedCandidates: [],
                 failedFiles: [],
                 skippedFiles: []
-            }) as unknown as Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>)
+            }) as unknown as Awaited<ReturnType<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>>),
+            activeWaiters: 0,
+            settled: false,
+            cancelled: false,
+            invalidated: false
         }
         const pInFlight = provPriv.getOrBuildWorkspaceSolve('inv-key', {})
         h.provider.invalidateCache()
         releaseInv()
         assert.strictEqual(await pInFlight, undefined, 'Invalidated in-flight solve must not be returned')
+    })
+
+    it('ref-counts concurrent latestSolve cancellation, handles pre-cancelled tokens, isolates invalidateCache, and races ensureWorkspaceIndexed', async () => {
+        const FieldPathEngine = await import('../../../src/indexing/FieldPathEngine')
+        const h = createFieldAnalysisProviderHarness()
+        const helperUri = h.addFile('/repo/makeCfg.m', 'function s = makeCfg()\ns.x = 1;\nend')
+        const callerUri = h.addFile('/repo/caller.m', 'function y = caller()\ns = makeCfg();\ny = s.x;\nend')
+        const eligibleKeys = new Set([canonicalFileKey(callerUri), canonicalFileKey(helperUri)])
+
+        // 1. Pre-cancelled CancellationToken.Cancelled (Event.None) rejects immediately without invoking solver
+        let resolverCalls = 0
+        const solveOpts = (onResolve?: (token?: CancellationToken) => Promise<void>) => ({
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps: {
+                fileInfoIndex: h.fileInfoIndex,
+                pathResolver: {
+                    resolvePathDetailed: async (name: string) => {
+                        resolverCalls += 1
+                        if (onResolve != null) await onResolve()
+                        if (name === 'makeCfg') return makeResolvedPathResult(helperUri)
+                        return { status: 'not_found' as const }
+                    }
+                } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
+                pathEpoch: 1,
+                isUriInWorkspace: () => true,
+                inheritNestedImports: true
+            }
+        })
+        const provPriv = h.provider as unknown as {
+            latestSolve: {
+                key: string
+                cts?: CancellationTokenSource
+                activeWaiters: number
+                settled: boolean
+                cancelled: boolean
+                invalidated: boolean
+            } | null
+            getOrBuildWorkspaceSolve: (
+                key: string,
+                opts: Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0],
+                token?: CancellationToken
+            ) => Promise<unknown>
+        }
+
+        await assert.rejects(
+            () => provPriv.getOrBuildWorkspaceSolve('pre-cancel-key', solveOpts(), CancellationToken.Cancelled),
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        assert.strictEqual(resolverCalls, 0, 'Pre-cancelled token must not start workspace solve')
+        assert.strictEqual(provPriv.latestSolve, null)
+
+        // 2. Concurrent waiters: cancelling waiter 1 must NOT cancel underlying solve while waiter 2 is active
+        const gate = createDeferred<void>()
+        const entered = createDeferred<void>()
+        const optsShared = solveOpts(async () => {
+            entered.resolve()
+            await gate.promise
+        })
+        const cts1 = new CancellationTokenSource()
+        const cts2 = new CancellationTokenSource()
+        const p1 = provPriv.getOrBuildWorkspaceSolve('shared-key', optsShared, cts1.token)
+        await entered.promise
+        const p2 = provPriv.getOrBuildWorkspaceSolve('shared-key', optsShared, cts2.token)
+        const sharedEntry = provPriv.latestSolve
+        assert.ok(sharedEntry != null && sharedEntry.activeWaiters === 2)
+
+        cts1.cancel()
+        await assert.rejects(
+            () => p1,
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        assert.strictEqual(sharedEntry.cts?.token.isCancellationRequested, false, 'Underlying solve must keep running for active waiter 2')
+        assert.strictEqual(sharedEntry.activeWaiters, 1)
+
+        gate.resolve()
+        const solved2 = await p2
+        assert.ok(solved2 != null && typeof solved2 === 'object' && 'graph' in solved2)
+        assert.strictEqual(sharedEntry.settled, true)
+        cts1.dispose()
+        cts2.dispose()
+
+        // 3. Last waiter cancelling cancels underlying solve cts and evicts latestSolve cleanly
+        const gateAll = createDeferred<void>()
+        const enteredAll = createDeferred<void>()
+        const ctsOnly = new CancellationTokenSource()
+        const pOnly = provPriv.getOrBuildWorkspaceSolve('cancel-all-key', solveOpts(async () => {
+            enteredAll.resolve()
+            await gateAll.promise
+        }), ctsOnly.token)
+        await enteredAll.promise
+        const allEntry = provPriv.latestSolve
+        assert.ok(allEntry != null)
+        ctsOnly.cancel()
+        await assert.rejects(
+            () => pOnly,
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        assert.strictEqual(allEntry.cts?.token.isCancellationRequested, true, 'Underlying solve must be cancelled once last waiter cancels')
+        assert.strictEqual(provPriv.latestSolve, null)
+        gateAll.resolve()
+        await new Promise(resolve => setImmediate(resolve))
+        ctsOnly.dispose()
+
+        // 4. invalidateCache() cancels in-flight cts WITHOUT reporting RequestCancelled to an uncancelled waiter
+        const gateInv = createDeferred<void>()
+        const enteredInv = createDeferred<void>()
+        const ctsUncancelled = new CancellationTokenSource()
+        const pInv = provPriv.getOrBuildWorkspaceSolve('invalidate-key', solveOpts(async () => {
+            enteredInv.resolve()
+            await gateInv.promise
+        }), ctsUncancelled.token)
+        await enteredInv.promise
+        const invEntry = provPriv.latestSolve
+        assert.ok(invEntry != null)
+        h.provider.invalidateCache()
+        assert.strictEqual(invEntry.invalidated, true)
+        assert.strictEqual(invEntry.cts?.token.isCancellationRequested, true)
+        gateInv.resolve()
+        assert.strictEqual(await pInv, undefined, 'Invalidated solve must return undefined instead of RequestCancelled for uncancelled waiter')
+        ctsUncancelled.dispose()
+
+        // 5. ensureWorkspaceIndexed wait races with caller cancellation without hanging
+        sinon.restore()
+        const indexGate = createDeferred<boolean>()
+        const hIdx = createFieldAnalysisProviderHarness({
+            ensureWorkspaceIndexed: async () => await indexGate.promise
+        })
+        const idxUri = hIdx.addFile('/repo/a.m', 'function y = a()\ns.x = 1;\ny = s.x;\nend')
+        const ctsIdx = new CancellationTokenSource()
+        const reqIdx = hIdx.provider.handleFieldPathUsagesWithStatusRequest(
+            { target: hIdx.target(idxUri, 2, 6) },
+            hIdx.documentManager,
+            { cancellationToken: ctsIdx.token }
+        )
+        ctsIdx.cancel()
+        await assert.rejects(
+            () => reqIdx,
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        indexGate.resolve(true)
+        ctsIdx.dispose()
+    })
+
+    it('returns protocol-valid unsupported analysis and caches refusal when workspace graph node budget is exceeded', async () => {
+        const FieldPathEngine = await import('../../../src/indexing/FieldPathEngine')
+        const h = createFieldAnalysisProviderHarness()
+        const lines = ['function out = budget()', '    s = struct();']
+        for (let i = 0; i < 60; i++) {
+            lines.push(`    s.f${i} = ${i};`)
+        }
+        lines.push('    out = s.f0;', 'end')
+        const uri = h.addFile('/repo/budget.m', lines.join('\n'))
+        const eligibleKeys = new Set([canonicalFileKey(uri)])
+
+        const provPriv = h.provider as unknown as {
+            budgetExceededCache: { readonly key: string, readonly reason: string } | null
+            getOrBuildWorkspaceSolve: (
+                key: string,
+                opts: Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]
+            ) => Promise<{ readonly budgetExceededReason?: string } | undefined>
+        }
+
+        // Trigger the real GraphNodeBudgetExceededError via maxWorkspaceGraphNodes
+        const first = await provPriv.getOrBuildWorkspaceSolve('budget-key', {
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            maxWorkspaceGraphNodes: 20,
+            deps: {
+                fileInfoIndex: h.fileInfoIndex,
+                pathResolver: {
+                    resolvePathDetailed: async () => ({ status: 'not_found' as const })
+                } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
+                pathEpoch: 1,
+                isUriInWorkspace: () => true,
+                inheritNestedImports: true
+            }
+        })
+        assert.ok(first?.budgetExceededReason != null && first.budgetExceededReason.includes('graph node budget'))
+        assert.strictEqual(provPriv.budgetExceededCache?.key, 'budget-key')
+
+        // Verify cached refusal hits immediately and both public request handlers return protocol-valid unsupported analysis
+        const second = await provPriv.getOrBuildWorkspaceSolve('budget-key', {} as never)
+        assert.strictEqual(second?.budgetExceededReason, first.budgetExceededReason)
+
+        // Run a normal shape query once to discover the exact snapshot key, then seed budgetExceededCache for that key
+        const warm = await h.provider.handleStructShapeWithStatusRequest(
+            { target: h.target(uri, 62, 10), maxDepth: 4, siteMode: 'sampled' },
+            h.documentManager
+        )
+        assert.strictEqual(warm.outcome, 'analyzed')
+        const latestKey = (h.provider as unknown as { latestSolve: { key: string } | null }).latestSolve?.key
+        assert.ok(latestKey != null)
+        provPriv.budgetExceededCache = { key: latestKey, reason: first.budgetExceededReason }
+
+        const shapeRes = await h.provider.handleStructShapeWithStatusRequest(
+            { target: h.target(uri, 62, 10), maxDepth: 4, siteMode: 'sampled' },
+            h.documentManager
+        )
+        assert.strictEqual(shapeRes.outcome, 'unsupported')
+        assert.ok(shapeRes.reason.includes('graph node budget'))
+
+        const usageRes = await h.provider.handleFieldPathUsagesWithStatusRequest(
+            { target: h.target(uri, 62, 12) },
+            h.documentManager
+        )
+        assert.strictEqual(usageRes.outcome, 'unsupported')
+        assert.ok(usageRes.reason.includes('graph node budget'))
+    })
+
+    it('keeps mid-yield workspace solve atomic when FileInfoIndex changes concurrently', async () => {
+        const FieldPathEngine = await import('../../../src/indexing/FieldPathEngine')
+        const h = createFieldAnalysisProviderHarness()
+        const helperUri = h.addFile('/repo/helper.m', 'function s = helper()\ns = struct(\'x\', 1);\nend')
+        const mainUri = h.addFile('/repo/main.m', 'function y = main()\ns = helper();\ny = s.x;\nend')
+        const eligibleKeys = new Set([canonicalFileKey(mainUri), canonicalFileKey(helperUri)])
+
+        let mutated = false
+        const solve = await FieldPathEngine.buildWorkspaceFieldSolveCache({
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            deps: {
+                fileInfoIndex: h.fileInfoIndex,
+                pathResolver: {
+                    resolvePathDetailed: async (name: string) => {
+                        if (!mutated) {
+                            mutated = true
+                            // Mutate FileInfoIndex mid-solve while awaiting path resolution
+                            const mutatedSrc = 'function s = helper()\ns = struct(\'y\', 2);\nend'
+                            h.fileInfoIndex.parseAndStoreCodeInfo(
+                                helperUri,
+                                buildFunctionCodeInfo(mutatedSrc),
+                                mutatedSrc,
+                                computeSourceDigest(mutatedSrc)
+                            )
+                        }
+                        if (name === 'helper') return makeResolvedPathResult(helperUri)
+                        return { status: 'not_found' as const }
+                    }
+                } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
+                pathEpoch: 1,
+                isUriInWorkspace: () => true,
+                inheritNestedImports: true
+            }
+        })
+        const shape = await FieldPathEngine.describeStructShape({
+            targetUri: mainUri,
+            position: { line: 2, character: 4 },
+            maxDepth: 4,
+            siteMode: 'sampled',
+            eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            cachedSolve: solve,
+            deps: {
+                fileInfoIndex: h.fileInfoIndex,
+                pathResolver: {
+                    resolvePathDetailed: async (name: string) => name === 'helper' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const }
+                } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
+                pathEpoch: 1,
+                isUriInWorkspace: () => true,
+                inheritNestedImports: true
+            }
+        })
+        assert.strictEqual(shape.outcome, 'analyzed')
+        assert.ok('x' in shape.fields && !('y' in shape.fields), 'Solve must reflect the pre-yield snapshot, not mid-solve mutations')
     })
 })

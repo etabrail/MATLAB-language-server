@@ -142,6 +142,140 @@ class PathResolver {
     }
 
     /**
+     * Batch-resolves multiple `(identifier, contextFileUri, scopeKey)` tuples in a single
+     * serialized MVM call, preserving exact per-entry caching, epoch invalidation, and
+     * error-vs-not_found semantics while avoiding per-identifier Bayeux round-trip latency.
+     */
+    async resolvePathsBatch (
+        requests: ReadonlyArray<{
+            readonly identifier: string
+            readonly contextFileUri: string
+            readonly scopeKey?: string
+        }>
+    ): Promise<PathResolutionResult[]> {
+        if (requests.length === 0) {
+            return []
+        }
+        if (!this.mvm.isReady()) {
+            return requests.map(() => ({ status: 'error', message: 'MATLAB MVM is not ready.' }))
+        }
+
+        let pathEpoch = 0
+        if (this.pathSynchronizer != null) {
+            try {
+                pathEpoch = await this.pathSynchronizer.ensurePathReady()
+            } catch (err) {
+                const message = String(err)
+                Logger.error(`Path synchronization failed before batch path resolution: ${message}`)
+                return requests.map(() => ({ status: 'error', message }))
+            }
+        }
+
+        const snapshotEpoch = this.cacheEpoch
+        const results: Array<PathResolutionResult | undefined> = new Array(requests.length)
+        const pendingKeyToIndices = new Map<string, number[]>()
+        const pendingPayloads: Array<{ readonly cacheKey: string, readonly name: string, readonly contextFile: string }> = []
+
+        for (let i = 0; i < requests.length; i++) {
+            const req = requests[i]
+            const canonicalContextKey = req.contextFileUri.length > 0 ? canonicalFileKey(req.contextFileUri) : ''
+            const cacheKey = `${pathEpoch}|${canonicalContextKey}|${req.scopeKey ?? ''}|${req.identifier}`
+            const cached = this.cache.get(cacheKey)
+            if (cached != null) {
+                results[i] = cached
+                continue
+            }
+            const existingIndices = pendingKeyToIndices.get(cacheKey)
+            if (existingIndices != null) {
+                existingIndices.push(i)
+            } else {
+                pendingKeyToIndices.set(cacheKey, [i])
+                const contextFile = req.contextFileUri.length > 0
+                    ? FileNameUtils.getFilePathFromUri(req.contextFileUri)
+                    : ''
+                pendingPayloads.push({ cacheKey, name: req.identifier, contextFile })
+            }
+        }
+
+        if (pendingPayloads.length > 0) {
+            const executeBatch = async (): Promise<PathResolutionResult[]> => {
+                try {
+                    const wire = pendingPayloads.map(p => ({ name: p.name, contextFile: p.contextFile }))
+                    const response = await this.mvm.feval(
+                        'matlabls.handlers.navigation.resolveNamesToPaths',
+                        1,
+                        [JSON.stringify(wire)]
+                    )
+                    if (response == null || 'error' in response) {
+                        const message = response?.error?.msg != null
+                            ? String(response.error.msg)
+                            : 'Unknown error received while batch-resolving paths.'
+                        Logger.error(`Error received while batch-resolving paths: ${message}`)
+                        return pendingPayloads.map(() => ({ status: 'error', message }))
+                    }
+                    const rawJson = parse(response.result[0]) as unknown
+                    if (typeof rawJson !== 'string') {
+                        const message = 'Unexpected non-string payload from resolveNamesToPaths.'
+                        Logger.error(message)
+                        return pendingPayloads.map(() => ({ status: 'error', message }))
+                    }
+                    const decoded = JSON.parse(rawJson) as { paths?: unknown, errors?: unknown }
+                    const rawPaths = Array.isArray(decoded.paths)
+                        ? decoded.paths
+                        : (typeof decoded.paths === 'string' ? [decoded.paths] : [])
+                    const rawErrors = Array.isArray(decoded.errors)
+                        ? decoded.errors
+                        : (typeof decoded.errors === 'string' ? [decoded.errors] : [])
+                    if (rawPaths.length !== pendingPayloads.length) {
+                        const message = `Batch path resolver returned ${rawPaths.length} entries for ${pendingPayloads.length} requests.`
+                        Logger.error(message)
+                        return pendingPayloads.map(() => ({ status: 'error', message }))
+                    }
+                    return pendingPayloads.map((_, idx): PathResolutionResult => {
+                        const errMsg = rawErrors[idx]
+                        if (typeof errMsg === 'string' && errMsg.length > 0) {
+                            return { status: 'error', message: errMsg }
+                        }
+                        const resolvedFsPath = rawPaths[idx]
+                        if (typeof resolvedFsPath !== 'string' || resolvedFsPath.length === 0) {
+                            return { status: 'not_found' }
+                        }
+                        const normalizedFsPath = normalizeFileSystemPath(resolvedFsPath)
+                        return {
+                            status: 'resolved',
+                            uri: toCanonicalFileUri(normalizedFsPath),
+                            canonicalKey: canonicalFileKey(normalizedFsPath),
+                            fsPath: normalizedFsPath
+                        }
+                    })
+                } catch (err) {
+                    const message = String(err)
+                    Logger.error(`Error caught while batch-resolving paths: ${message}`)
+                    return pendingPayloads.map(() => ({ status: 'error', message }))
+                }
+            }
+
+            const batchResults = this.pathSynchronizer != null
+                ? await this.pathSynchronizer.runSerializedPathOp(executeBatch)
+                : await executeBatch()
+
+            for (let j = 0; j < pendingPayloads.length; j++) {
+                const { cacheKey } = pendingPayloads[j]
+                const res = batchResults[j] ?? { status: 'error', message: 'Missing batch resolution result.' }
+                if (res.status !== 'error' && this.cacheEpoch === snapshotEpoch) {
+                    this.cache.set(cacheKey, res)
+                }
+                const indices = pendingKeyToIndices.get(cacheKey) ?? []
+                for (const idx of indices) {
+                    results[idx] = res
+                }
+            }
+        }
+
+        return results.map(r => r ?? { status: 'error', message: 'Missing batch resolution result.' })
+    }
+
+    /**
      * Batch-checks which bare identifiers are MATLAB C++ built-ins (`exist(name, 'builtin') == 5`),
      * caching results per cacheEpoch so outgoing-calls analysis does not flag MATLAB built-ins
      * (e.g. `nargin`, `error`, `size`, `zeros`) as unresolved `not_found`.

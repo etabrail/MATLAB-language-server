@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Position, Range } from 'vscode-languageserver'
+import Logger from '../logging/Logger'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates } from './FieldCandidates'
 import { classifyEvalWorkspaceCall, FieldCallAnalysis } from './FieldCallAnalysis'
@@ -77,11 +78,19 @@ import {
     MAX_FIXED_POINT_ITERS,
     MAX_SCOPE_UNROLL_STEPS,
     MAX_WORKSPACE_UNROLL_STEPS,
+    EAGER_INSTANTIATE_NODE_LIMIT,
+    MAX_TOTAL_EAGER_CLONE_NODES,
+    MAX_LAZY_CALL_DEPTH,
+    MAX_WORKSPACE_GRAPH_NODES,
+    CallBindingFrame,
+    SubstFrame,
+    pushSubstFrame,
     pathToKey,
     unionSets,
     VersionGraph,
     RecordedFieldCursor
 } from './FieldVersionGraph'
+import { CooperativeCancellation, GraphNodeBudgetExceededError } from './FieldCancellation'
 import {
     EmptyNumericState,
     FieldVarEnv,
@@ -159,7 +168,8 @@ export async function buildWorkspaceFieldSolveCache (
         skippedFiles: built.skippedFiles,
         cursorsByFileKey,
         cursorMapTruncated: built.cursorMapTruncated,
-        hadResolverErrors: built.hadResolverErrors
+        hadResolverErrors: built.hadResolverErrors,
+        budgetExceededReason: built.budgetExceededReason
     }
 }
 
@@ -189,6 +199,14 @@ async function buildWorkspaceFieldGraph (
 
     // Fast path: reuse an immutable snapshot-keyed workspace field solve without re-running fixed-point propagation
     const cached = options.cachedSolve
+    if (cached?.budgetExceededReason != null) {
+        return {
+            ok: false,
+            failedFiles: cached.failedFiles,
+            skippedFiles: cached.skippedFiles,
+            reason: cached.budgetExceededReason
+        }
+    }
     if (cached != null && !cached.cursorMapTruncated) {
         const targetIR = cached.fileIRs.get(targetKey)
         if (targetIR == null) {
@@ -227,6 +245,14 @@ async function buildWorkspaceFieldGraph (
     }
 
     const core = await buildWorkspaceFieldGraphCore(options, targetKey, cursorRequest)
+    if (core.budgetExceededReason != null) {
+        return {
+            ok: false,
+            failedFiles: core.failedFiles,
+            skippedFiles: core.skippedFiles,
+            reason: core.budgetExceededReason
+        }
+    }
     const targetIR = core.fileIRs.get(targetKey)
     if (targetIR == null) {
         return {
@@ -266,6 +292,7 @@ interface WorkspaceFieldGraphCoreResult {
     readonly skippedFiles: readonly string[]
     readonly cursorMapTruncated: boolean
     readonly hadResolverErrors: boolean
+    readonly budgetExceededReason?: string
 }
 
 async function buildWorkspaceFieldGraphCore (
@@ -274,8 +301,12 @@ async function buildWorkspaceFieldGraphCore (
     cursorRequest: FieldCursorRequest
 ): Promise<WorkspaceFieldGraphCoreResult> {
     const { eligibleKeys, deps } = options
+    const cancel = new CooperativeCancellation(options.cancellationToken)
+    const eagerInstantiateNodeLimit = options.eagerInstantiateNodeLimit ?? EAGER_INSTANTIATE_NODE_LIMIT
+    const maxWorkspaceGraphNodes = options.maxWorkspaceGraphNodes ?? MAX_WORKSPACE_GRAPH_NODES
 
-    // 1. Extract cached FileFieldPathIR for every eligible indexed workspace file
+    // 1. Capture an immutable synchronous snapshot of all eligible FileInfoIndex entries
+    //    BEFORE any async yield so incoming didChange notifications cannot tear the snapshot.
     const fileIRs = new Map<string, FileFieldPathIR>()
     const allScopesByKey = new Map<string, ScopeFieldIR>()
     const workspaceCandidates = new FieldCandidates()
@@ -284,6 +315,15 @@ async function buildWorkspaceFieldGraphCore (
     const sourcesByUri = new Map<string, SymbolSourceRecord>()
     const failed = new Map(options.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
     const skipped = new Map(options.skippedFiles.map(uri => [canonicalFileKey(uri), uri]))
+
+    interface CapturedFileEntry {
+        readonly key: string
+        readonly source: SymbolSourceRecord
+        readonly sourceText: string
+        readonly codeInfo: NonNullable<NonNullable<ReturnType<typeof deps.fileInfoIndex.getEntryByCanonicalKey>>['codeInfo']>
+        readonly entryFsPath: string
+    }
+    const capturedEntries: CapturedFileEntry[] = []
 
     for (const key of eligibleKeys) {
         const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
@@ -310,9 +350,15 @@ async function buildWorkspaceFieldGraphCore (
             if (!skipped.has(key)) failed.set(key, entry.uri)
             continue
         }
-        const ir = getCachedOrExtractFileFieldPathIR(entry.codeInfo, sourceText, entryFsPath, deps.inheritNestedImports)
-        sourcesByUri.set(ir.uri, source)
-        fileIRs.set(key, ir)
+        capturedEntries.push({ key, source, sourceText, codeInfo: entry.codeInfo, entryFsPath })
+    }
+
+    const tIrStart = Date.now()
+    for (const item of capturedEntries) {
+        await cancel.checkpointNow()
+        const ir = getCachedOrExtractFileFieldPathIR(item.codeInfo, item.sourceText, item.entryFsPath, deps.inheritNestedImports)
+        sourcesByUri.set(ir.uri, item.source)
+        fileIRs.set(item.key, ir)
         for (const sc of ir.scopes) {
             allScopesByKey.set(sc.scopeKey, sc)
             if (sc.isPrimaryFunction || (sc.isClassMethod && sc.isStaticMethod)) {
@@ -330,6 +376,8 @@ async function buildWorkspaceFieldGraphCore (
             }, 'unlinked')
         }
     }
+    const irMs = Date.now() - tIrStart
+    Logger.log(`Field solve IR extracted ${JSON.stringify({ files: fileIRs.size, scopes: allScopesByKey.size, irMs })}`)
 
     const coverage = {
         failedFiles: Array.from(failed.values()).sort(),
@@ -339,7 +387,7 @@ async function buildWorkspaceFieldGraphCore (
         return {
             sourcesByUri,
             fileIRs,
-            graph: new VersionGraph(),
+            graph: new VersionGraph(maxWorkspaceGraphNodes),
             recordedAccesses: [],
             matchingCursors: [],
             unlinkedAccesses: [],
@@ -352,7 +400,9 @@ async function buildWorkspaceFieldGraphCore (
     }
 
     // 2. Resolve calls, select specialized or ordinary statements, and evaluate definite throws.
-    const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps)
+    const tResolveStart = Date.now()
+    const fieldCalls = await FieldCallAnalysis.create(fileIRs, allScopesByKey, workspaceResolvableNamesLower, deps, cancel)
+    Logger.log(`Field solve calls resolved ${JSON.stringify({ boundScopes: fieldCalls.boundScopes.size, resolveCallsMs: Date.now() - tResolveStart, hadResolverErrors: fieldCalls.hadResolverErrors })}`)
     const keyFacts = new FieldKeyFacts(fieldCalls, fileIRs)
     const numericFacts = new FieldNumericFacts(fieldCalls)
     const structGuards = new FieldStructGuards(fieldCalls)
@@ -446,7 +496,15 @@ async function buildWorkspaceFieldGraphCore (
                     sig = `pr:${n.prefix.join('.')}(${describeVersionSetSig(g, n.base, depth + 1, memo)})`
                     break
                 case 'call_return':
-                    sig = `r:${n.calleeScopeKey}:${n.outputIndex}(${describeVersionSetSig(g, n.body, depth + 1, memo)})`
+                    if (n.lazyBinding != null) {
+                        const argSigs = n.lazyBinding.callerArgs.map(a => describeVersionSetSig(g, a, depth + 1, memo)).join(',')
+                        const omittedSig = n.lazyBinding.omittedArgIndices != null
+                            ? [...n.lazyBinding.omittedArgIndices].sort((a, b) => a - b).join(',')
+                            : ''
+                        sig = `r:${n.calleeScopeKey}:${n.outputIndex}:L(${argSigs}|${omittedSig})`
+                    } else {
+                        sig = `r:${n.calleeScopeKey}:${n.outputIndex}(${describeVersionSetSig(g, n.body, depth + 1, memo)})`
+                    }
                     break
                 case 'persistent':
                     sig = `ps:${n.varName}:${n.mode}(${describeVersionSetSig(g, n.init, depth + 1, memo)})`
@@ -482,20 +540,31 @@ async function buildWorkspaceFieldGraphCore (
         return Array.from(new Set(parts)).sort().join(';')
     }
 
-    const runFixedPointIteration = (): FieldSolverPassResult => {
+    const activeGraphRef: { current: VersionGraph | null } = { current: null }
+
+    const runFixedPointIteration = async (): Promise<FieldSolverPassResult> => {
         const initialCallerTaintCount = scopeCallerEvalTainted.size
         const initialBaseTaintCount = scopeBaseEvalTainted.size
         const initialPersistentGuardCount = persistentArgDependentGuards.size
         // A new unspecialized call only invalidates work which already
         // assumed that the helper was exclusively specialized.
         const suppressedCallees = new Set<string>()
-        const iterGraph = new VersionGraph()
+        const iterGraph = new VersionGraph(maxWorkspaceGraphNodes)
+        activeGraphRef.current = iterGraph
+        let nextLazyFrameId = 1
+        let totalEagerClonedNodes = 0
+        const symOutSizeCache = new Map<string, number>()
+        const symOutMergeIdsCache = new Map<string, readonly VersionId[]>()
+        const scopePendingMerges = new Map<string, PendingStructMerge[]>()
         const payloads = new CellPayloads(label => {
             const id = iterGraph.getOrCreateParam(label, 0, label)
             iterGraph.payloadParameters.add(id)
             return id
         },
-        (param, values) => iterGraph.linkCallArgToParam(param, values, true))
+        (param, values) => {
+            iterGraph.linkCallArgToParam(param, values, true)
+            iterGraph.linkEagerCallArgToParam(param, values)
+        })
         const nextSummaries = new Map<string, ScopeSummary>()
         const iterCallEdgeSigs = new Set<string>()
         const iterAccesses: RecordedAccess[] = []
@@ -558,6 +627,7 @@ async function buildWorkspaceFieldGraphCore (
             switchInput?: { expr: FieldExpr, value: FieldStaticValue, emptyRest?: boolean },
             omittedArgIndices?: ReadonlySet<number>
         ): { readonly outputs: VersionSet[], readonly callerEvalMutated: boolean, readonly baseEvalMutated: boolean } => {
+            cancel.checkSync()
             const recordTarget = (cursorRequest.kind === 'all' || sc.fileKey === targetKey) && switchInput == null
             const hasKeySpecParams = sc.keyParamIndices.length > 0 || sc.keyListParamIndices.length > 0 || keyFacts.domains.fallback(sc) != null
             const isUnspecializedLocalHelper =
@@ -571,18 +641,100 @@ async function buildWorkspaceFieldGraphCore (
                 iterUnspecializedHelpers.add(sc.scopeKey)
             }
             const scopeState = new ScopeExecutionState(sc, keySubst, keyListSubst, isUnspecializedLocalHelper)
-            const unwrapUnknown = (start: VersionSet | undefined): Extract<ValueVersionNode, { kind: 'unknown' }> | undefined => {
+            const activeSubstKey = (): string => {
+                const subst = scopeState.activeKeySubst
+                if (subst == null || subst.size === 0) return ''
+                return Array.from(subst.entries())
+                    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+                    .map(([k, v]) => `${k}=${v.key}`)
+                    .join(',')
+            }
+            const sortedSetKey = (vs: VersionSet | undefined): string => {
+                if (vs == null || vs.size === 0) return ''
+                if (vs.size === 1) return vs.values().next().value as string
+                return Array.from(vs).sort().join(',')
+            }
+            const siteInternMap = new Map<string, VersionId>()
+            const internProject = (base: VersionSet, prefix: readonly string[], uri: string, range: Range): VersionSet => {
+                if (prefix.length === 0 || base.size === 0) return base
+                const key = `proj|${activeSubstKey()}|${uri}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}|${pathToKey(prefix)}|${sortedSetKey(base)}`
+                const cached = siteInternMap.get(key)
+                if (cached != null) return new Set([cached])
+                const res = iterGraph.projectVersions(base, prefix, uri, range)
+                if (res.size === 1) {
+                    siteInternMap.set(key, res.values().next().value as VersionId)
+                }
+                return res
+            }
+            const internCopy = (from: VersionSet, uri: string, range: Range): VersionId => {
+                const key = `copy|${activeSubstKey()}|${uri}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}|${sortedSetKey(from)}`
+                const cached = siteInternMap.get(key)
+                if (cached != null) return cached
+                const id = iterGraph.addNode({
+                    kind: 'copy',
+                    id: iterGraph.allocId('copy'),
+                    from,
+                    uri,
+                    range
+                })
+                siteInternMap.set(key, id)
+                return id
+            }
+            const internUnknown = (key: string, create: () => VersionId): VersionId => {
+                const fullKey = `unk|${activeSubstKey()}|${key}`
+                const cached = siteInternMap.get(fullKey)
+                if (cached != null) return cached
+                const id = create()
+                siteInternMap.set(fullKey, id)
+                return id
+            }
+            const unwrapUnknownWithFrame = (
+                start: VersionSet | undefined,
+                initialFrame: SubstFrame | null = null
+            ): { readonly node: Extract<ValueVersionNode, { kind: 'unknown' }>, readonly frame: SubstFrame | null } | undefined => {
                 let ids = start
-                const seen = new Set<VersionId>()
+                let frame = initialFrame
+                const seen = new Set<string>()
                 while (ids?.size === 1) {
                     const id = [...ids][0]
-                    if (seen.has(id)) break
-                    seen.add(id)
+                    const key = frame == null ? id : `${id}|${frame.chainKey}`
+                    if (seen.has(key)) break
+                    seen.add(key)
+                    const defRes = iterGraph.resolveParamDefaultInFrame(id, frame)
+                    if (defRes != null) {
+                        ids = defRes.versions
+                        frame = defRes.nextFrame
+                        continue
+                    }
                     const node = iterGraph.nodes.get(id)
-                    if (node?.kind === 'unknown') return node
+                    if (node?.kind === 'unknown') {
+                        if (node.missingNamesSource != null && frame != null) {
+                            return {
+                                node: {
+                                    ...node,
+                                    fieldNames: iterGraph.missingFieldNames(node.missingNamesSource.src, node.missingNamesSource.dst, frame)
+                                },
+                                frame
+                            }
+                        }
+                        return { node, frame }
+                    }
                     if (node?.kind === 'copy') ids = node.from
-                    else if (node?.kind === 'call_return') ids = node.body
-                    else break
+                    else if (node?.kind === 'call_return') {
+                        if (node.lazyBinding != null) {
+                            if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) break
+                            frame = pushSubstFrame(frame, node.lazyBinding)
+                        }
+                        ids = node.body
+                    } else if (node?.kind === 'param') {
+                        const pRes = iterGraph.resolveParamInFrame(node, frame)
+                        if (pRes.kind === 'supplied') {
+                            ids = pRes.versions
+                            frame = pRes.nextFrame
+                        } else {
+                            break
+                        }
+                    } else break
                 }
                 return undefined
             }
@@ -593,12 +745,12 @@ async function buildWorkspaceFieldGraphCore (
                 if (expr?.kind === 'indexed_access' && expr.indexKind === 'brace' && expr.base.kind === 'var' &&
                     expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 &&
                     ['literal', 'var'].includes(expr.indexExprs[0].kind)) {
-                    return unwrapUnknown(env.getVersions(expr.base.name))
+                    return unwrapUnknownWithFrame(env.getVersions(expr.base.name))?.node
                 }
                 if (expr?.kind === 'var') {
-                    const elem = unwrapUnknown(env.getVersions(expr.name))
-                    if (elem?.originClass === 'aggregate_element' && elem.elementTransfer === 'read' && elem.inputVersions.size === 1) {
-                        return unwrapUnknown(elem.inputVersions)
+                    const elemRes = unwrapUnknownWithFrame(env.getVersions(expr.name))
+                    if (elemRes?.node.originClass === 'aggregate_element' && elemRes.node.elementTransfer === 'read' && elemRes.node.inputVersions.size === 1) {
+                        return unwrapUnknownWithFrame(elemRes.node.inputVersions, elemRes.frame)?.node
                     }
                 }
                 return undefined
@@ -1143,6 +1295,7 @@ async function buildWorkspaceFieldGraphCore (
             // Calls in this evaluation can share the same substituted value graph.
             // Each call still records its own argument edges and return nodes.
             const boundOutputs = new Map<string, VersionSet[]>()
+            const boundLazyOutputs = new Map<string, VersionSet[]>()
             const cacheHits = new Map<FieldExpr, VersionSet>()
             const comparedSlices = new Set<FieldExpr>()
             const callbackRows = new WeakMap<FieldExpr, VersionSet>()
@@ -1305,7 +1458,7 @@ async function buildWorkspaceFieldGraphCore (
                                 unmodeledLoopTargetFromVar(curEnv, expr.rootName)
                             )
                         }
-                        return iterGraph.projectVersions(rootVs, expr.path, sc.uri, expr.range)
+                        return internProject(rootVs, expr.path, sc.uri, expr.range)
                     }
                     case 'dynamic_field': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, true)
@@ -1629,29 +1782,32 @@ async function buildWorkspaceFieldGraphCore (
                                 reason
                             })
                         }
-                        const unkElem = iterGraph.addNode({
-                            kind: 'unknown',
-                            id: iterGraph.allocId('agg_elem'),
-                            payload,
-                            elementTransfer: elementTransfer ? (expr.indexKind === 'brace' ? 'read' : 'slice') : undefined,
-                            uri: sc.uri,
-                            range: expr.range,
-                            originClass: 'aggregate_element',
-                            container: expr.indexKind === 'paren' && expr.trailingSegments.length === 0 ? baseVs : undefined,
-                            cellSlot: expr.indexKind === 'brace' && expr.trailingSegments.length === 0 &&
-                                expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' &&
-                                expr.indexExprs[0].numericValue != null && Number.isInteger(expr.indexExprs[0].numericValue)
-                                ? expr.indexExprs[0].numericValue - 1
-                                : undefined,
-                            inputVersions: baseVs,
-                            reason
-                        })
+                        const unkElem = internUnknown(
+                            `agg_elem|${sc.uri}|${rangeKey(expr.range)}|${elementTransfer ? (expr.indexKind === 'brace' ? 'read' : 'slice') : ''}|${expr.indexKind}|${sortedSetKey(baseVs)}|${sortedSetKey(payload)}|${expr.indexKind === 'brace' && expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' && expr.indexExprs[0].numericValue != null && Number.isInteger(expr.indexExprs[0].numericValue) ? String(expr.indexExprs[0].numericValue - 1) : ''}`,
+                            () => iterGraph.addNode({
+                                kind: 'unknown',
+                                id: iterGraph.allocId('agg_elem'),
+                                payload,
+                                elementTransfer: elementTransfer ? (expr.indexKind === 'brace' ? 'read' : 'slice') : undefined,
+                                uri: sc.uri,
+                                range: expr.range,
+                                originClass: 'aggregate_element',
+                                container: expr.indexKind === 'paren' && expr.trailingSegments.length === 0 ? baseVs : undefined,
+                                cellSlot: expr.indexKind === 'brace' && expr.trailingSegments.length === 0 &&
+                                    expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' &&
+                                    expr.indexExprs[0].numericValue != null && Number.isInteger(expr.indexExprs[0].numericValue)
+                                    ? expr.indexExprs[0].numericValue - 1
+                                    : undefined,
+                                inputVersions: baseVs,
+                                reason
+                            })
+                        )
                         const last = expr.trailingSegments[staticTrail.length - 1]
                         if (elementTransfer && last?.kind === 'static') {
                             const source = new Set([unkElem])
                             const range = last.range
                             emitAccess('reader', source, staticTrail, fieldReceiver(expr.base).rootVarName, range, expr.rawText, 'dotted_read', true)
-                            return iterGraph.projectVersions(source, staticTrail, sc.uri, range)
+                            return internProject(source, staticTrail, sc.uri, range)
                         }
                         return new Set([unkElem])
                     }
@@ -1691,7 +1847,6 @@ async function buildWorkspaceFieldGraphCore (
                         const fields = new Map<string, VersionSet>()
                         const fieldWrites = new Map<string, FieldPathOccurrence>()
                         let literals: Map<string, FieldStaticValue> | undefined
-                        const slId = iterGraph.allocId('sl')
 
                         let hasDynamicKey = false
                         const dynamicOperandVersions = new Set<VersionId>()
@@ -1738,19 +1893,56 @@ async function buildWorkspaceFieldGraphCore (
                                 ? [op.knownKey.key]
                                 : [])
                             : undefined
-                        iterGraph.addNode({
-                            kind: 'struct_literal',
-                            id: slId,
-                            checkAtCall,
-                            closedKeys: !hasDynamicKey && fields.size === expr.operands.length,
-                            uri: sc.uri,
-                            range: expr.range,
-                            shape: shape.shape,
-                            literals: fields.size === expr.operands.length ? literals : undefined,
-                            fields,
-                            fieldWrites,
-                            label: `${sc.qualifiedName}#struct@${expr.range.start.line + 1}`
-                        })
+                        let slId: VersionId
+                        const closedKeys = !hasDynamicKey && fields.size === expr.operands.length
+                        if (!hasDynamicKey) {
+                            const fieldsSig = Array.from(fields.entries())
+                                .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+                                .map(([k, fv]) => `${k}=${sortedSetKey(fv)}`)
+                                .join(';')
+                            const litSig = literals != null && fields.size === expr.operands.length
+                                ? Array.from(literals.entries())
+                                    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+                                    .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+                                    .join(';')
+                                : ''
+                            const slInternKey = `sl|${activeSubstKey()}|${sc.uri}|${rangeKey(expr.range)}|${conditional ? '1' : '0'}|${shape.shape}|${closedKeys ? '1' : '0'}|${checkAtCall?.join(',') ?? ''}|${fieldsSig}|${litSig}`
+                            const existingSl = siteInternMap.get(slInternKey)
+                            if (existingSl != null) {
+                                slId = existingSl
+                            } else {
+                                slId = iterGraph.allocId('sl')
+                                iterGraph.addNode({
+                                    kind: 'struct_literal',
+                                    id: slId,
+                                    checkAtCall,
+                                    closedKeys,
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    shape: shape.shape,
+                                    literals: fields.size === expr.operands.length ? literals : undefined,
+                                    fields,
+                                    fieldWrites,
+                                    label: `${sc.qualifiedName}#struct@${expr.range.start.line + 1}`
+                                })
+                                siteInternMap.set(slInternKey, slId)
+                            }
+                        } else {
+                            slId = iterGraph.allocId('sl')
+                            iterGraph.addNode({
+                                kind: 'struct_literal',
+                                id: slId,
+                                checkAtCall,
+                                closedKeys,
+                                uri: sc.uri,
+                                range: expr.range,
+                                shape: shape.shape,
+                                literals: fields.size === expr.operands.length ? literals : undefined,
+                                fields,
+                                fieldWrites,
+                                label: `${sc.qualifiedName}#struct@${expr.range.start.line + 1}`
+                            })
+                        }
 
                         // Register cursor sites directly on StructLiteralVersion.fields/fieldWrites (not synthetic WriteVersion!)
                         for (const operand of expr.operands) {
@@ -2796,16 +2988,19 @@ async function buildWorkspaceFieldGraphCore (
                     // Independent stateless external constructor allowlist (`jsondecode(fileread(...))`)
                     // ONLY when NO tracked struct/unknown argument flows in!
                     if (INDEPENDENT_STATELESS_EXTERNAL_APIS.has(lowerName) && allInputs.size === 0) {
-                        return Array.from({ length: outCount }, () => new Set([
-                            iterGraph.addNode({
-                                kind: 'unknown',
-                                id: iterGraph.allocId('indep_ext'),
-                                uri: sc.uri,
-                                range: callExpr.range,
-                                originClass: 'independent_external_api',
-                                inputVersions: new Set(),
-                                reason: `Stateless external API call "${callExpr.calleeName}".`
-                            })
+                        return Array.from({ length: outCount }, (_, outIdx) => new Set([
+                            internUnknown(
+                                `indep_ext|${sc.uri}|${rangeKey(callExpr.range)}|${outIdx}|${callExpr.calleeName}`,
+                                () => iterGraph.addNode({
+                                    kind: 'unknown',
+                                    id: iterGraph.allocId('indep_ext'),
+                                    uri: sc.uri,
+                                    range: callExpr.range,
+                                    originClass: 'independent_external_api',
+                                    inputVersions: new Set(),
+                                    reason: `Stateless external API call "${callExpr.calleeName}".`
+                                })
+                            )
                         ]))
                     }
 
@@ -2841,31 +3036,38 @@ async function buildWorkspaceFieldGraphCore (
                             reason
                         })
                         if (newObject) return [new Set()]
-                        return Array.from({ length: outCount }, () => new Set([
-                            iterGraph.addNode({
-                                kind: 'unknown',
-                                id: iterGraph.allocId('dep_ext'),
-                                uri: sc.uri,
-                                range: callExpr.range,
-                                originClass: 'dependent_external_api',
-                                inputVersions: allInputs,
-                                reason
-                            })
+                        const inputSig = sortedSetKey(allInputs)
+                        return Array.from({ length: outCount }, (_, outIdx) => new Set([
+                            internUnknown(
+                                `dep_ext|${sc.uri}|${rangeKey(callExpr.range)}|${outIdx}|${callExpr.calleeName}|${inputSig}`,
+                                () => iterGraph.addNode({
+                                    kind: 'unknown',
+                                    id: iterGraph.allocId('dep_ext'),
+                                    uri: sc.uri,
+                                    range: callExpr.range,
+                                    originClass: 'dependent_external_api',
+                                    inputVersions: allInputs,
+                                    reason
+                                })
+                            )
                         ]))
                     }
 
                     if (newObject) return [new Set()]
                     // Zero-struct-arg external call NOT on stateless allowlist -> opaque_expr (cannot assume disjoint!)
-                    return Array.from({ length: outCount }, () => new Set([
-                        iterGraph.addNode({
-                            kind: 'unknown',
-                            id: iterGraph.allocId('ext_opaque'),
-                            uri: sc.uri,
-                            range: callExpr.range,
-                            originClass: 'opaque_expr',
-                            inputVersions: new Set(),
-                            reason: `External call "${callExpr.calleeName}" is outside the stateless allowlist.`
-                        })
+                    return Array.from({ length: outCount }, (_, outIdx) => new Set([
+                        internUnknown(
+                            `ext_opaque|${sc.uri}|${rangeKey(callExpr.range)}|${outIdx}|${callExpr.calleeName}`,
+                            () => iterGraph.addNode({
+                                kind: 'unknown',
+                                id: iterGraph.allocId('ext_opaque'),
+                                uri: sc.uri,
+                                range: callExpr.range,
+                                originClass: 'opaque_expr',
+                                inputVersions: new Set(),
+                                reason: `External call "${callExpr.calleeName}" is outside the stateless allowlist.`
+                            })
+                        )
                     ]))
                 }
 
@@ -3256,6 +3458,9 @@ async function buildWorkspaceFieldGraphCore (
                                 ) {
                                     const paramId = iterGraph.getOrCreateParam(callee.scopeKey, k, `${callee.qualifiedName}#param[${k}](${pName})`)
                                     iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional, specializedOnly)
+                                    if (!specializedOnly) {
+                                        iterGraph.linkEagerCallArgToParam(paramId, argVersions[k])
+                                    }
                                     const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${specializedOnly ? 's' : 'u'}|${describeVersionSetSig(iterGraph, argVersions[k], 0, versionSetSigMemo)}`
                                     iterCallEdgeSigs.add(edgeSig)
                                     if (!prevCallEdgeSigs.has(edgeSig)) {
@@ -3368,6 +3573,7 @@ async function buildWorkspaceFieldGraphCore (
                 }
 
                 // Normal workspace call: link caller arg versions -> callee ParamVersion nodes!
+                const boundParamIds: Array<{ readonly index: number, readonly paramId: VersionId }> = []
                 if (!isUnspecializedLocalHelper) {
                     if (callee.keyParamIndices.length > 0 || callee.keyListParamIndices.length > 0 || keyFacts.domains.fallback(callee) != null) {
                         if (!helperCalledUnspecialized.has(callee.scopeKey)) {
@@ -3387,6 +3593,7 @@ async function buildWorkspaceFieldGraphCore (
                                 iterGraph.primitiveArguments.add(paramId)
                                 continue
                             }
+                            boundParamIds.push({ index: k, paramId })
                             iterGraph.linkCallArgToParam(paramId, argVersions[k], conditional, boundTables.has(k))
                             const edgeSig = `${callSiteId}|${k}|${conditional ? '1' : '0'}|${describeVersionSetSig(iterGraph, argVersions[k], 0, versionSetSigMemo)}`
                             iterCallEdgeSigs.add(edgeSig)
@@ -3409,12 +3616,13 @@ async function buildWorkspaceFieldGraphCore (
                     if ((test?.kind === 'var' && callee.hasVarargout) || (test?.kind === 'dotted_access' && test.path.length === 1)) {
                         const name = test.kind === 'var' ? test.name : test.rootName
                         const input = callee.inputParams.indexOf(name)
-                        const record = test.kind === 'dotted_access' && argVersions[input] != null
-                            ? iterGraph.singleValue(argVersions[input])
+                        const singleRes = test.kind === 'dotted_access' && argVersions[input] != null
+                            ? iterGraph.singleValueWithFrame(argVersions[input], null)
                             : undefined
+                        const record = singleRes?.node
                         const literal = test.kind === 'var'
                             ? staticFieldValue(callExpr.args[input])
-                            : record?.kind === 'struct_literal' && record.shape === 'scalar'
+                            : record?.kind === 'struct_literal' && iterGraph.isResolvedScalarStructLiteral(record, singleRes?.frame ?? null)
                                 ? record.literals?.get(test.path[0])
                                 : undefined
                         const writes = new Set<string>()
@@ -3446,14 +3654,214 @@ async function buildWorkspaceFieldGraphCore (
                     callee.hasCallerWorkspaceMutation || prevSummary?.hasCallerEvalMutation === true || curCalleeSummary.callerEvalMutated,
                     callee.hasBaseWorkspaceMutation || prevSummary?.hasBaseEvalMutation === true || curCalleeSummary.baseEvalMutated
                 )
+
+                // Decide eager instantiation (small callees <= eagerInstantiateNodeLimit) vs lazy contextual call_return binding.
+                const restOutput = callee.outputParams.length - 1
+                let maxSymOutSize = 0
+                for (let r = 0; r < outCount; r++) {
+                    const variableOutput = callee.outputParams[restOutput] === 'varargout' && r >= restOutput
+                    const outputIndex = variableOutput ? restOutput : r
+                    const symOut = curCalleeSummary?.outputs[outputIndex]
+                    if (symOut == null || symOut.size === 0) continue
+                    const sizeKey = `${summaryKey}#${outputIndex}`
+                    let sz = symOutSizeCache.get(sizeKey)
+                    if (sz == null) {
+                        sz = iterGraph.countReachable(symOut, eagerInstantiateNodeLimit)
+                        symOutSizeCache.set(sizeKey, sz)
+                    }
+                    if (sz > maxSymOutSize) maxSymOutSize = sz
+                    if (maxSymOutSize > eagerInstantiateNodeLimit) break
+                }
+
+                const useLazyBinding =
+                    maxSymOutSize > eagerInstantiateNodeLimit ||
+                    totalEagerClonedNodes + maxSymOutSize > MAX_TOTAL_EAGER_CLONE_NODES
+
+                if (useLazyBinding) {
+                    const sortedArgSigs = argVersions.map(vs => sortedSetKey(vs))
+                    const omittedKey = omittedArgIndices.size > 0
+                        ? [...omittedArgIndices].sort((a, b) => a - b).join(',')
+                        : ''
+                    const lazyCacheKey = JSON.stringify([
+                        callSiteId,
+                        activeSubstKey(),
+                        summaryKey,
+                        conditional,
+                        isUnspecializedLocalHelper,
+                        outCount,
+                        omittedKey,
+                        sortedArgSigs
+                    ])
+                    const cachedLazy = boundLazyOutputs.get(lazyCacheKey)
+                    if (cachedLazy != null) {
+                        return cachedLazy
+                    }
+
+                    const frame: CallBindingFrame = {
+                        frameId: nextLazyFrameId++,
+                        calleeScopeKey: callee.scopeKey,
+                        callerArgs: argVersions.map(vs => new Set(vs)),
+                        omittedArgIndices: omittedArgIndices.size > 0 ? new Set(omittedArgIndices) : undefined,
+                        callSiteUri: sc.uri,
+                        callSiteRange: callExpr.range,
+                        isConditional: conditional,
+                        isUnspecializedLocalHelper,
+                        retIdsByOutput: new Map(),
+                        symOutsByOutput: new Map()
+                    }
+                    const rootFrame = pushSubstFrame(null, frame)
+
+                    const lazyResults = Array.from({ length: outCount }, (_, r): VersionSet => {
+                        const variableOutput = callee.outputParams[restOutput] === 'varargout' && r >= restOutput
+                        const outputIndex = variableOutput ? restOutput : r
+                        const symOut = curCalleeSummary?.outputs[outputIndex]
+                        const stored = retained.get(variableOutput ? r - restOutput : r)
+                        if (stored != null && r === 1) {
+                            const hit = memoized.hit(callExpr)
+                            if (hit != null) cacheHits.set(hit, stored)
+                        }
+                        if (direct != null && r === 1) {
+                            const directBody = new Set([payloads.bind(direct, undefined)])
+                            const retId = iterGraph.addNode({
+                                kind: 'call_return',
+                                id: iterGraph.allocId('ret'),
+                                callSiteId,
+                                calleeScopeKey: callee.scopeKey,
+                                outputIndex: r,
+                                body: directBody,
+                                label: `${callee.qualifiedName}#out[${r}]`
+                            })
+                            return new Set([retId])
+                        }
+                        if (symOut == null || symOut.size === 0) {
+                            if (stored == null || stored.size === 0) return new Set()
+                            const retId = iterGraph.addNode({
+                                kind: 'call_return',
+                                id: iterGraph.allocId('ret'),
+                                callSiteId,
+                                calleeScopeKey: callee.scopeKey,
+                                outputIndex: r,
+                                body: stored,
+                                label: `${callee.qualifiedName}#out[${r}]`
+                            })
+                            return new Set([retId])
+                        }
+
+                        // Mark reachable merges in symOut (and directly in callee scope) as instantiated so
+                        // formal queries stay scoped to callee while forward walks synthesize merges live under fwdStack.
+                        const mergeCacheKey = `${summaryKey}#${outputIndex}`
+                        let reachableMerges = symOutMergeIdsCache.get(mergeCacheKey)
+                        if (reachableMerges == null) {
+                            reachableMerges = iterGraph.collectReachableMergeIds(symOut)
+                            symOutMergeIdsCache.set(mergeCacheKey, reachableMerges)
+                        }
+                        if (!isUnspecializedLocalHelper) {
+                            for (const mId of reachableMerges) {
+                                const origPending = iterPendingMergesById.get(mId)
+                                if (origPending != null) {
+                                    origPending.wasInstantiated = true
+                                    origPending.wasLazilyInstantiated = true
+                                }
+                            }
+                        }
+
+                        let resultSym: VersionSet = symOut
+                        let attachFrame: CallBindingFrame | undefined = frame
+                        if (variableOutput) {
+                            const rawSlot = iterGraph.cellElement(symOut, r - restOutput)
+                            if (rawSlot != null) {
+                                resultSym = rawSlot
+                                attachFrame = frame
+                            } else {
+                                const framedSlot = iterGraph.cellElementWithFrame(symOut, r - restOutput, rootFrame)
+                                if (framedSlot != null) {
+                                    resultSym = framedSlot.versions
+                                    attachFrame = framedSlot.frame?.binding
+                                }
+                            }
+                        }
+
+                        const checkFrame = attachFrame != null ? pushSubstFrame(null, attachFrame) : null
+                        if (resultSym.size > 0 && !iterGraph.canYieldNonEmpty(resultSym, checkFrame)) {
+                            resultSym = new Set()
+                        }
+
+                        const body = stored == null ? resultSym : unionSets(resultSym, stored)
+                        if (body.size === 0) {
+                            return new Set()
+                        }
+
+                        const retId = iterGraph.addNode({
+                            kind: 'call_return',
+                            id: iterGraph.allocId('ret'),
+                            callSiteId,
+                            calleeScopeKey: callee.scopeKey,
+                            outputIndex: r,
+                            body,
+                            label: `${callee.qualifiedName}#out[${r}]`,
+                            lazyBinding: resultSym.size > 0 ? attachFrame : undefined,
+                            callerForwardInputs: stored
+                        })
+
+                        if (resultSym.size > 0 && attachFrame === frame) {
+                            frame.retIdsByOutput.set(r, retId)
+                            frame.symOutsByOutput.set(r, resultSym)
+                            iterGraph.addLazyOutputCallReturn(resultSym, retId, frame.frameId, conditional)
+                        }
+                        return new Set([retId])
+                    })
+
+                    if (!isUnspecializedLocalHelper) {
+                        const directMerges = scopePendingMerges.get(callee.scopeKey)
+                        if (directMerges != null) {
+                            for (const pm of directMerges) {
+                                pm.wasInstantiated = true
+                                pm.wasLazilyInstantiated = true
+                            }
+                        }
+                        for (const { index, paramId } of boundParamIds) {
+                            iterGraph.addLazyCallArgEdge(argVersions[index], {
+                                frame,
+                                paramId,
+                                isConditional: conditional,
+                                specializedOnly: boundTables.has(index)
+                            })
+                        }
+                    }
+
+                    boundLazyOutputs.set(lazyCacheKey, lazyResults)
+                    return lazyResults
+                }
+
+                // Eager path (small callees <= eagerInstantiateNodeLimit)
+                if (!isUnspecializedLocalHelper) {
+                    for (const { index, paramId } of boundParamIds) {
+                        if (!boundTables.has(index)) {
+                            iterGraph.linkEagerCallArgToParam(paramId, argVersions[index])
+                        }
+                    }
+                }
                 // Outputs of a single invocation share bindings. Keep the return
                 // wrappers distinct, but instantiate their common dependencies once.
                 const bindings = new Map<VersionId, VersionSet>()
                 // Omitted arguments carry caller-specific locations. For complete
-                // bindings, match the summary, control flow, arity and exact inputs.
+                // bindings within the same call site, match summary, control flow, arity and sorted inputs.
                 let shared: VersionSet[] | undefined
-                if (omittedArgIndices.size === 0 && argVersions.length >= callee.inputParams.length && argVersions.some(vs => vs.size > 0)) {
-                    const key = JSON.stringify([summaryKey, conditional, outCount, argVersions.map(vs => [...vs])])
+                if (
+                    omittedArgIndices.size === 0 &&
+                    !callee.hasVarargin &&
+                    argVersions.length >= callee.inputParams.length &&
+                    argVersions.some(vs => vs.size > 0)
+                ) {
+                    const key = JSON.stringify([
+                        callSiteId,
+                        activeSubstKey(),
+                        summaryKey,
+                        conditional,
+                        isUnspecializedLocalHelper,
+                        outCount,
+                        argVersions.map(vs => sortedSetKey(vs))
+                    ])
                     shared = boundOutputs.get(key)
                     if (shared == null) {
                         shared = []
@@ -3461,13 +3869,13 @@ async function buildWorkspaceFieldGraphCore (
                     }
                 }
                 return Array.from({ length: outCount }, (_, r) => {
-                    const restOutput = callee.outputParams.length - 1
                     const variableOutput = callee.outputParams[restOutput] === 'varargout' && r >= restOutput
                     const outputIndex = variableOutput ? restOutput : r
                     const symOut = curCalleeSummary?.outputs[outputIndex]
                     if (symOut == null || symOut.size === 0) {
                         return new Set()
                     }
+                    const nodesBefore = iterGraph.nodes.size
                     const instantiated = shared?.[outputIndex] ?? iterGraph.instantiateForCallSite(
                         symOut,
                         callee.scopeKey,
@@ -3503,9 +3911,13 @@ async function buildWorkspaceFieldGraphCore (
                             }
                             iterPendingMerges.push(clonedPending)
                             iterPendingMergesById.set(clonedMergeId, clonedPending)
+                            iterGraph.mergeMetaById.set(clonedMergeId, clonedPending)
                         },
                         omittedArgIndices
                     )
+                    if (shared?.[outputIndex] == null) {
+                        totalEagerClonedNodes += Math.max(0, iterGraph.nodes.size - nodesBefore)
+                    }
                     if (shared != null) shared[outputIndex] = instantiated
                     const result = variableOutput ? iterGraph.cellElement(instantiated, r - restOutput) ?? instantiated : instantiated
                     const stored = retained.get(variableOutput ? r - restOutput : r)
@@ -3601,13 +4013,7 @@ async function buildWorkspaceFieldGraphCore (
                             return
                         }
                         // Copy-on-assign value semantics!
-                        const cpId = iterGraph.addNode({
-                            kind: 'copy',
-                            id: iterGraph.allocId('copy'),
-                            from: rhsVs,
-                            uri: sc.uri,
-                            range: lhs.range
-                        })
+                        const cpId = internCopy(rhsVs, sc.uri, lhs.range)
                         const nextSet = new Set([cpId])
                         curEnv.assign(lhs.name, nextSet, trackedEmptyState)
                         if (shouldRecordStructCursor(lhs.range)) {
@@ -3979,29 +4385,36 @@ async function buildWorkspaceFieldGraphCore (
                             !lhs.hasTrailingDynamic && lhs.trailingStatic.length === 0 && lhs.indexExprs.length === 1 &&
                             slot.kind === 'var' && scopeState.scalarCounters.has(slot.name)
                         const previous = elementTransfer ? iterGraph.cellContents(prevVs) : undefined
-                        const aggId = iterGraph.addNode({
-                            elements: previous == null ? undefined : unionSets(previous, rhsVs),
-                            kind: 'unknown',
-                            id: iterGraph.allocId('agg_wr'),
-                            elementTransfer: elementTransfer ? 'slot' : undefined,
-                            nonCell: lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 && !lhs.hasTrailingDynamic &&
-                                (lhs.trailingStatic.length > 0 || (prevVs.size === 0 && curEnv.isDefinitelyAssigned(lhs.rootName) &&
-                                curEnv.getUnmodeledLoopInputs(lhs.rootName) == null)),
-                            uri: sc.uri,
-                            range: lhs.range,
-                            originClass: 'aggregate_element',
-                            inputVersions: aggInputs,
-                            indexedMember: lhs.indexKind === 'paren' && lhs.staticPrefix.length > 0 &&
-                                lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && rhsVs.size === 0
-                                ? lhs.staticPrefix
-                                : undefined,
-                            container: lhs.staticPrefix.length > 0
-                                ? prevVs
-                                : lhs.indexKind === 'paren' && !lhs.hasTrailingDynamic && lhs.trailingStatic.length === 0
-                                    ? aggInputs
-                                    : undefined,
-                            reason
-                        })
+                        const aggElements = previous == null ? undefined : unionSets(previous, rhsVs)
+                        const aggNonCell = lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 && !lhs.hasTrailingDynamic &&
+                            (lhs.trailingStatic.length > 0 || (prevVs.size === 0 && curEnv.isDefinitelyAssigned(lhs.rootName) &&
+                            curEnv.getUnmodeledLoopInputs(lhs.rootName) == null))
+                        const aggIndexedMember = lhs.indexKind === 'paren' && lhs.staticPrefix.length > 0 &&
+                            lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && rhsVs.size === 0
+                            ? lhs.staticPrefix
+                            : undefined
+                        const aggContainer = lhs.staticPrefix.length > 0
+                            ? prevVs
+                            : lhs.indexKind === 'paren' && !lhs.hasTrailingDynamic && lhs.trailingStatic.length === 0
+                                ? aggInputs
+                                : undefined
+                        const aggId = internUnknown(
+                            `agg_wr|${sc.uri}|${rangeKey(lhs.range)}|${elementTransfer ? 'slot' : ''}|${aggNonCell ? '1' : '0'}|${aggIndexedMember?.join('.') ?? ''}|${sortedSetKey(aggInputs)}|${sortedSetKey(aggElements)}|${sortedSetKey(aggContainer)}`,
+                            () => iterGraph.addNode({
+                                elements: aggElements,
+                                kind: 'unknown',
+                                id: iterGraph.allocId('agg_wr'),
+                                elementTransfer: elementTransfer ? 'slot' : undefined,
+                                nonCell: aggNonCell,
+                                uri: sc.uri,
+                                range: lhs.range,
+                                originClass: 'aggregate_element',
+                                inputVersions: aggInputs,
+                                indexedMember: aggIndexedMember,
+                                container: aggContainer,
+                                reason
+                            })
+                        )
                         if (rhsVs.size > 0 && previous == null) {
                             iterGraph.addTaint(rhsVs, {
                                 uri: sc.uri,
@@ -4103,7 +4516,15 @@ async function buildWorkspaceFieldGraphCore (
                                 sig = `pr:${n.prefix.join('.')}(${walkSig(n.base, d + 1)})`
                                 break
                             case 'call_return':
-                                sig = `r:${n.calleeScopeKey}:${n.outputIndex}(${walkSig(n.body, d + 1)})`
+                                if (n.lazyBinding != null) {
+                                    const argSigs = n.lazyBinding.callerArgs.map(a => walkSig(a, d + 1)).join(',')
+                                    const omittedSig = n.lazyBinding.omittedArgIndices != null
+                                        ? [...n.lazyBinding.omittedArgIndices].sort((a, b) => a - b).join(',')
+                                        : ''
+                                    sig = `r:${n.calleeScopeKey}:${n.outputIndex}:L(${argSigs}|${omittedSig})`
+                                } else {
+                                    sig = `r:${n.calleeScopeKey}:${n.outputIndex}(${walkSig(n.body, d + 1)})`
+                                }
                                 break
                             case 'persistent':
                                 sig = `ps:${n.varName}:${n.mode}(${walkSig(n.init, d + 1)})`
@@ -4300,6 +4721,13 @@ async function buildWorkspaceFieldGraphCore (
                                 }
                                 iterPendingMerges.push(pending)
                                 iterPendingMergesById.set(mergeId, pending)
+                                iterGraph.mergeMetaById.set(mergeId, pending)
+                                let scopeMerges = scopePendingMerges.get(sc.scopeKey)
+                                if (scopeMerges == null) {
+                                    scopeMerges = []
+                                    scopePendingMerges.set(sc.scopeKey, scopeMerges)
+                                }
+                                scopeMerges.push(pending)
                             }
                             break
                         }
@@ -4654,12 +5082,13 @@ async function buildWorkspaceFieldGraphCore (
             }
             for (const nvParam of sc.nameValueParams) {
                 const incoming = env.getVersions(nvParam.paramName)
-                const specializedSingleIncoming = argBindings != null && incoming != null
-                    ? iterGraph.singleValue(incoming)
+                const specializedSingleRes = argBindings != null && incoming != null
+                    ? iterGraph.singleValueWithFrame(incoming, null)
                     : undefined
+                const specializedSingleIncoming = specializedSingleRes?.node
                 const specializedClosedIncoming =
                     specializedSingleIncoming?.kind === 'struct_literal' &&
-                    specializedSingleIncoming.shape === 'scalar' &&
+                    iterGraph.isResolvedScalarStructLiteral(specializedSingleIncoming, specializedSingleRes?.frame ?? null) &&
                     specializedSingleIncoming.closedKeys === true
                         ? specializedSingleIncoming
                         : null
@@ -4823,6 +5252,7 @@ async function buildWorkspaceFieldGraphCore (
         }
 
         for (const sc of fieldCalls.boundScopes.values()) {
+            await cancel.checkpointNow()
             let res = currentIterSummaries.get(sc.scopeKey)
             if (res == null) {
                 res = evaluateScope(sc, null, null, null, null, new Set([sc.scopeKey]), 0, false)
@@ -4842,12 +5272,17 @@ async function buildWorkspaceFieldGraphCore (
             })
         }
 
+        await cancel.checkpointNow()
         iterGraph.resolveConstructors(fieldCalls.boundScopes)
-        for (const finish of finishEnumerations) finish()
+        for (const finish of finishEnumerations) {
+            await cancel.checkpointNow()
+            finish()
+        }
         // Synthesize merge-local consumption AFTER all scope call edges are populated so
         // evaluation order never affects top-level key discovery or per-call-site instantiation.
         if (iterPendingMerges.length > 0) {
             for (const pm of iterPendingMerges) {
+                await cancel.checkpointNow()
                 const onlyForScope = pm.wasInstantiated ? pm.enclosingScopeKey : undefined
                 const srcKeyInfo = iterGraph.collectKnownTopLevelKeys(pm.srcVs)
                 for (const key of srcKeyInfo.keys) {
@@ -4947,8 +5382,8 @@ async function buildWorkspaceFieldGraphCore (
                             onlyForScopeKey: onlyForScope
                         })
                     }
-                    // Preserve equivalent unknown-origin anti-exclusion records for Wave 9a when not superseded by instantiated clones
-                    if (!pm.wasInstantiated) {
+                    // Preserve equivalent unknown-origin anti-exclusion records for Wave 9a when not superseded by eager clones
+                    if (!pm.wasInstantiated || pm.wasLazilyInstantiated === true) {
                         iterUnlinked.push({
                             uri: pm.uri,
                             range: pm.range,
@@ -5035,35 +5470,61 @@ async function buildWorkspaceFieldGraphCore (
 
     // Record each candidate result with its graph so a stable pass needs no extra replay.
     let lastDirty = new Set<string>()
-    for (let iter = 0; iter < MAX_FIXED_POINT_ITERS; iter++) {
-        const res = runFixedPointIteration()
-        lastDirty = res.dirtyScopes
-        summaries = res.summaries
-        prevCallEdgeSigs = res.callEdgeSigs
-        if (
-            (iter === 0 && res.canFinishAfterFirstPass) ||
-            (iter > 0 && !res.changed && !res.persistentGuardChanged)
-        ) {
-            return successfulCoreOutcome(res)
+    const tFpStart = Date.now()
+    try {
+        for (let iter = 0; iter < MAX_FIXED_POINT_ITERS; iter++) {
+            await cancel.checkpointNow()
+            const tIter = Date.now()
+            const res = await runFixedPointIteration()
+            Logger.log(`Field solve fixed-point iter ${JSON.stringify({ iter, ms: Date.now() - tIter, nodes: res.graph.nodes.size, changed: res.changed, dirty: res.dirtyScopes.size, truncated: res.cursorMapTruncated })}`)
+            lastDirty = res.dirtyScopes
+            summaries = res.summaries
+            prevCallEdgeSigs = res.callEdgeSigs
+            if (
+                (iter === 0 && res.canFinishAfterFirstPass) ||
+                (iter > 0 && !res.changed && !res.persistentGuardChanged)
+            ) {
+                Logger.log(`Field solve converged ${JSON.stringify({ iterations: iter + 1, fixedPointMs: Date.now() - tFpStart, nodes: res.graph.nodes.size })}`)
+                return successfulCoreOutcome(res)
+            }
+            res.graph.discardVersions()
         }
-        res.graph.discardVersions()
-    }
 
-    for (const dk of lastDirty) {
-        const sc = fieldCalls.boundScopes.get(dk)
-        if (sc == null) continue
-        workspaceCandidates.add({
-            uri: sc.uri,
-            range: sc.range,
-            expression: sc.qualifiedName,
-            category: 'all',
-            kind: 'fixed_point_not_converged',
-            reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
-        }, 'unlinked')
-    }
+        for (const dk of lastDirty) {
+            const sc = fieldCalls.boundScopes.get(dk)
+            if (sc == null) continue
+            workspaceCandidates.add({
+                uri: sc.uri,
+                range: sc.range,
+                expression: sc.qualifiedName,
+                category: 'all',
+                kind: 'fixed_point_not_converged',
+                reason: `Fixed-point propagation did not converge within ${MAX_FIXED_POINT_ITERS} iterations for "${sc.qualifiedName}".`
+            }, 'unlinked')
+        }
 
-    // Preserve one final pass when the bounded solver does not converge.
-    return successfulCoreOutcome(runFixedPointIteration())
+        // Preserve one final pass when the bounded solver does not converge.
+        return successfulCoreOutcome(await runFixedPointIteration())
+    } catch (err: unknown) {
+        if (err instanceof GraphNodeBudgetExceededError) {
+            activeGraphRef.current?.discardVersions()
+            return {
+                sourcesByUri,
+                fileIRs,
+                graph: new VersionGraph(maxWorkspaceGraphNodes),
+                recordedAccesses: [],
+                matchingCursors: [],
+                unlinkedAccesses: [],
+                workspaceCandidates,
+                unspecializedLocalHelperScopes: new Set(),
+                ...coverage,
+                cursorMapTruncated: false,
+                hadResolverErrors: fieldCalls.hadResolverErrors,
+                budgetExceededReason: err.message
+            }
+        }
+        throw err
+    }
 }
 
 export async function findFieldPathUsages (

@@ -1,16 +1,23 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import { CooperativeCancellation } from './FieldCancellation'
 import { FieldCandidates, FieldPathUnresolvedCandidate } from './FieldCandidates'
 import { FieldCoverage } from './FieldCoverage'
 import { FieldMatchRole, FieldOccurrences, FieldPathOccurrence } from './FieldOccurrences'
+import { isValidMatlabFieldName } from './FieldPathExtractor'
 import {
     UnsupportedFieldAnalysis,
     FieldPathUsageAnalysis,
     VersionId,
+    SubstFrame,
+    pushSubstFrame,
+    Traversal,
+    runTraversalAsync,
     RecordedCursorSite,
     UnlinkedAccessRecord,
     MAX_TRAVERSAL_PREFIX_DEPTH,
     MAX_SAME_NODE_ACTIVE_STACK,
+    MAX_LAZY_CALL_DEPTH,
     pathToKey,
     isPathPrefix,
     pathsEqual,
@@ -41,7 +48,7 @@ import {
 export function canExcludeUnlinkedAccess (
     graph: VersionGraph,
     access: UnlinkedAccessRecord,
-    isCovered: (id: VersionId) => boolean,
+    isCovered: (id: VersionId, frame?: SubstFrame | null) => boolean,
     selectedPath?: readonly string[]
 ): boolean {
     if (access.baseVersions.size === 0) return false
@@ -60,36 +67,47 @@ export function canExcludeUnlinkedAccess (
         // A read of the parent can only carry the selected field through the remaining suffix.
         member = [...access.path.slice(0, -1), ...selectedPath]
     }
-    stack.push(access.baseVersions, member, access.isDynamic && !receiverOnly)
+    stack.push(access.baseVersions, member, access.isDynamic && !receiverOnly, null)
     for (let step = stack.pop(); step != null; step = stack.pop()) {
         if ('completedKey' in step) continue
-        const { id, path, dynamic } = step
+        const { id, path, dynamic, frame } = step
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) return false
-        const key = `${id}|${dynamic ? '*' : pathToKey(path)}`
+        const key = `${id}|${frame?.chainKey ?? ''}|${dynamic ? '*' : pathToKey(path)}`
         if (seen.has(key)) continue
         seen.add(key)
         const node = graph.nodes.get(id)
         if (node == null) return false
-        if (isCovered(id)) continue
-        if (!stack.enter(id, key)) return false
+        if (isCovered(id, frame)) continue
+        if (!stack.enter(id, key, frame)) return false
+
+        const defRes = graph.resolveParamDefaultInFrame(id, frame)
+        if (defRes != null) {
+            stack.push(defRes.versions, path, dynamic, defRes.nextFrame)
+            continue
+        }
 
         switch (node.kind) {
             case 'struct_literal': {
                 if (receiverOnly && !dynamic && path.length === 0) break
                 if (receiverOnly && path[0] === '*') {
-                    for (const child of node.fields.values()) stack.push(child, path.slice(1))
+                    for (const child of node.fields.values()) stack.push(child, path.slice(1), false, frame)
                 } else if (dynamic || path.length === 0) {
                     const fields = Array.from(node.fields.values())
-                    for (let i = fields.length - 1; i >= 0; i--) stack.push(fields[i], [], true)
+                    for (let i = fields.length - 1; i >= 0; i--) stack.push(fields[i], [], true, frame)
                 } else {
                     const child = node.fields.get(path[0])
-                    if (child != null) stack.push(child, path.slice(1))
+                    if (child != null) stack.push(child, path.slice(1), false, frame)
                 }
                 break
             }
-            case 'unknown':
+            case 'unknown': {
+                const slotRes = graph.resolveCellSlotInFrame(node, frame)
+                if (slotRes != null) {
+                    stack.push(slotRes.versions, path, dynamic, slotRes.frame)
+                    break
+                }
                 if (node.payload != null) {
-                    stack.push(node.payload, path, dynamic)
+                    stack.push(node.payload, path, dynamic, frame)
                     break
                 }
                 if (node.originClass === 'aggregate_element' && node.container?.size === 0 && node.inputVersions.size === 0) {
@@ -97,45 +115,46 @@ export function canExcludeUnlinkedAccess (
                     break
                 }
                 if (receiverOnly && !dynamic && path.length === 0 && node.container != null && node.container.size > 0) {
-                    stack.push(node.container, [])
+                    stack.push(node.container, [], false, frame)
                 } else if (node.originClass === 'opaque_expr' && node.container != null) {
-                    stack.push(node.container, path, dynamic)
+                    stack.push(node.container, path, dynamic, frame)
                 } else if (node.originClass === 'aggregate_element' && (node.cell != null || node.nonCell === true || node.inputVersions.size > 0)) {
                     // Trace the values that enter a cell or indexed aggregate. An unbound input
                     // still prevents exclusion even if all other slots are independent.
-                    if (receiverOnly && !dynamic && (node.cell != null || node.container == null)) stack.push(node.inputVersions, path)
-                    else stack.push(node.inputVersions, [], true)
+                    if (receiverOnly && !dynamic && (node.cell != null || node.container == null)) stack.push(node.inputVersions, path, false, frame)
+                    else stack.push(node.inputVersions, [], true, frame)
                 } else if (node.originClass !== 'independent_external_api') return false
                 break
+            }
             case 'copy':
                 // An empty copy has only primitive inputs after specialization.
-                stack.push(node.from, path, dynamic)
+                stack.push(node.from, path, dynamic, frame)
                 break
             case 'project':
                 if (node.base.size === 0) return false
-                stack.push(node.base, [...node.prefix, ...path], dynamic)
+                stack.push(node.base, [...node.prefix, ...path], dynamic, frame)
                 break
             case 'dynamic_project':
                 if (node.base.size === 0) return false
                 // Preserve the remaining owner path through one dynamic selection.
                 // The wildcard stands for a single field, never its descendants.
-                if (receiverOnly && !dynamic) stack.push(node.base, ['*', ...path])
-                else stack.push(node.base, [], true)
+                if (receiverOnly && !dynamic) stack.push(node.base, ['*', ...path], false, frame)
+                else stack.push(node.base, [], true, frame)
                 break
             case 'write':
                 if (receiverOnly && !dynamic && path[0] === '*') {
-                    stack.push(node.prev, path)
-                    stack.push(node.rhs, path.slice(1), node.path.length !== 1)
+                    stack.push(node.prev, path, false, frame)
+                    stack.push(node.rhs, path.slice(1), node.path.length !== 1, frame)
                 } else if (receiverOnly && !dynamic && isPathPrefix(path, node.path) && path.length < node.path.length) {
-                    stack.push(node.prev, path)
+                    stack.push(node.prev, path, false, frame)
                 } else if (dynamic || path.length === 0) {
-                    stack.push(node.rhs, [], true)
-                    stack.push(node.prev, [], true)
+                    stack.push(node.rhs, [], true, frame)
+                    stack.push(node.prev, [], true, frame)
                 } else if (isPathPrefix(node.path, path)) {
-                    stack.push(node.rhs, path.slice(node.path.length))
+                    stack.push(node.rhs, path.slice(node.path.length), false, frame)
                 } else {
-                    if (isPathPrefix(path, node.path)) stack.push(node.rhs, [], true)
-                    stack.push(node.prev, path)
+                    if (isPathPrefix(path, node.path)) stack.push(node.rhs, [], true, frame)
+                    stack.push(node.prev, path, false, frame)
                 }
                 break
             case 'kill':
@@ -144,26 +163,31 @@ export function canExcludeUnlinkedAccess (
                 if (node.prev.size === 0) return false
                 if (node.kind === 'dynamic_write') {
                     if (receiverOnly && !dynamic && path[0] === '*' && node.pathScope.kind === 'all') {
-                        stack.push(node.sourceVersions, path.slice(1))
-                    } else if (!receiverOnly || dynamic || path.length > 0) stack.push(node.sourceVersions, [], true)
+                        stack.push(node.sourceVersions, path.slice(1), false, frame)
+                    } else if (!receiverOnly || dynamic || path.length > 0) stack.push(node.sourceVersions, [], true, frame)
                 }
-                stack.push(node.prev, path, dynamic)
+                stack.push(node.prev, path, dynamic, frame)
                 break
             case 'call_return':
                 if (node.body.size === 0) return false
-                stack.push(node.body, path, dynamic)
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return false
+                    stack.push(node.body, path, dynamic, pushSubstFrame(frame, node.lazyBinding))
+                } else {
+                    stack.push(node.body, path, dynamic, frame)
+                }
                 break
             case 'branch_join':
                 if (node.branches.length === 0) return false
                 for (let i = node.branches.length - 1; i >= 0; i--) {
                     if (node.branches[i].size === 0) return false
-                    stack.push(node.branches[i], path, dynamic)
+                    stack.push(node.branches[i], path, dynamic, frame)
                 }
                 break
             case 'merge':
                 if (node.dst.size === 0 && node.src.size === 0) return false
-                stack.push(node.src, path, dynamic)
-                stack.push(node.dst, path, dynamic)
+                stack.push(node.src, path, dynamic, frame)
+                stack.push(node.dst, path, dynamic, frame)
                 break
             case 'persistent':
                 if (node.singleton === true) break
@@ -171,14 +195,20 @@ export function canExcludeUnlinkedAccess (
                     if (path.length === 0) break
                     const members = graph.dictionaryMembers.get(node.scopeKey + '::' + node.varName)
                     if (path[0] === '*' && members != null && members.size > 0) {
-                        stack.push(members, path.slice(1))
+                        stack.push(members, path.slice(1), false, null)
                         break
                     }
                 }
                 if (node.mode !== 'init_once' || node.init.size === 0) return false
-                stack.push(node.init, path, dynamic)
+                stack.push(node.init, path, dynamic, null)
                 break
             case 'param': {
+                const pRes = graph.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    stack.push(pRes.versions, path, dynamic, pRes.nextFrame)
+                    break
+                }
+                if (pRes.kind === 'omitted') return false
                 const incoming = graph.paramIncomingArgs.get(id)
                 if (incoming == null && graph.primitiveArguments.has(id)) break
                 if (incoming == null || incoming.size === 0) return false
@@ -186,9 +216,9 @@ export function canExcludeUnlinkedAccess (
                 // trace the generic selector back through those calls again.
                 if (access.isDynamic && access.baseVersions.has(id)) {
                     for (const arg of incoming) {
-                        if (!graph.isParamEdgeSpecializedOnly(id, arg)) stack.push(new Set([arg]), path, dynamic)
+                        if (!graph.isParamEdgeSpecializedOnly(id, arg)) stack.push(new Set([arg]), path, dynamic, null)
                     }
-                } else stack.push(incoming, path, dynamic)
+                } else stack.push(incoming, path, dynamic, null)
                 break
             }
         }
@@ -272,6 +302,9 @@ export async function findFieldPathUsagesFromGraph (
     }
 
     // 6. Execute Directed Value-Version Cone Queries!
+    const cancel = new CooperativeCancellation(options.cancellationToken)
+    cancel.checkSync()
+
     const selectedVersions = selected.versions
     const selectedPath = selected.path
 
@@ -283,12 +316,13 @@ export async function findFieldPathUsagesFromGraph (
 
     // (a) Backward def-use cone for producers
     const backwardVisited = new Set<string>()
-    const backwardVisitedNodes = new Set<VersionId>()
-    const backProdActive = new Map<VersionId, number>()
+    const backwardVisitedFrames = new Set<string>()
+    const backProdActive = new Map<string, number>()
     let backwardHasUncertainFieldPresence = false
 
-    const walkBackwardProducers = (nodeId: VersionId, path: readonly string[]): void => {
-        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backProdActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
+    function * walkBackwardProducers (nodeId: VersionId, path: readonly string[], frame: SubstFrame | null): Traversal<void> {
+        const activeKey = frame == null ? nodeId : `${nodeId}|${frame.chainKey}`
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backProdActive.get(activeKey) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             backwardHasUncertainFieldPresence = true
             candidates.add({
                 uri: targetIR.uri,
@@ -300,12 +334,12 @@ export async function findFieldPathUsagesFromGraph (
             })
             return
         }
-        const memoKey = `${nodeId}|${pathToKey(path)}`
+        const memoKey = `${activeKey}|${pathToKey(path)}`
         if (backwardVisited.has(memoKey)) {
             return
         }
         backwardVisited.add(memoKey)
-        backwardVisitedNodes.add(nodeId)
+        backwardVisitedFrames.add(activeKey)
 
         const node = graph.nodes.get(nodeId)
         if (node == null) {
@@ -314,6 +348,9 @@ export async function findFieldPathUsagesFromGraph (
 
         // Check taints attached to this node
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
+            if (graph.shouldSuppressNodeTaint(node, t, frame)) {
+                continue
+            }
             if (!taintAppliesToPath(t, selected.scopeKey, path)) {
                 continue
             }
@@ -332,9 +369,16 @@ export async function findFieldPathUsagesFromGraph (
             }
         }
 
-        const prevActive = backProdActive.get(nodeId) ?? 0
-        backProdActive.set(nodeId, prevActive + 1)
+        const prevActive = backProdActive.get(activeKey) ?? 0
+        backProdActive.set(activeKey, prevActive + 1)
         try {
+            const defRes = graph.resolveParamDefaultInFrame(nodeId, frame)
+            if (defRes != null) {
+                for (const v of defRes.versions) {
+                    yield walkBackwardProducers(v, path, defRes.nextFrame)
+                }
+                return
+            }
             switch (node.kind) {
                 case 'struct_literal': {
                     originLabels.add(node.label)
@@ -352,7 +396,7 @@ export async function findFieldPathUsagesFromGraph (
                             producerItems.add({ ...fw, matchRole: 'exact' })
                         } else if (childVs != null && childVs.size > 0) {
                             for (const c of childVs) {
-                                walkBackwardProducers(c, path.slice(1))
+                                yield walkBackwardProducers(c, path.slice(1), frame)
                             }
                         } else {
                             producerItems.add({ ...fw, matchRole: 'ancestor_write' })
@@ -368,11 +412,11 @@ export async function findFieldPathUsagesFromGraph (
                         return
                     }
                     if (isPathPrefix(node.path, path)) {
-                    // Ancestor write replaces the whole subtree: switch into rhs with remaining path and STOP on prev!
+                        // Ancestor write replaces the whole subtree: switch into rhs with remaining path and STOP on prev!
                         const rem = path.slice(node.path.length)
                         if (node.rhs.size > 0) {
                             for (const r of node.rhs) {
-                                walkBackwardProducers(r, rem)
+                                yield walkBackwardProducers(r, rem, frame)
                             }
                         } else {
                             producerItems.add({ ...node.occurrence, matchRole: 'ancestor_write' })
@@ -380,26 +424,26 @@ export async function findFieldPathUsagesFromGraph (
                         return
                     }
                     if (isPathPrefix(path, node.path)) {
-                    // Querying an intermediate struct: descendant write contributes descendant_write AND continue into prev
+                        // Querying an intermediate struct: descendant write contributes descendant_write AND continue into prev
                         producerItems.add({ ...node.occurrence, matchRole: 'descendant_write' })
                         for (const p of node.prev) {
-                            walkBackwardProducers(p, path)
+                            yield walkBackwardProducers(p, path, frame)
                         }
                         return
                     }
                     // Disjoint write: continue into prev
                     for (const p of node.prev) {
-                        walkBackwardProducers(p, path)
+                        yield walkBackwardProducers(p, path, frame)
                     }
                     break
                 }
                 case 'kill': {
                     if (isPathPrefix(node.path, path)) {
-                    // Killed on this branch -> STOP!
+                        // Killed on this branch -> STOP!
                         return
                     }
                     for (const p of node.prev) {
-                        walkBackwardProducers(p, path)
+                        yield walkBackwardProducers(p, path, frame)
                     }
                     break
                 }
@@ -416,7 +460,7 @@ export async function findFieldPathUsagesFromGraph (
                         })
                     }
                     for (const p of node.prev) {
-                        walkBackwardProducers(p, path)
+                        yield walkBackwardProducers(p, path, frame)
                     }
                     break
                 }
@@ -433,7 +477,7 @@ export async function findFieldPathUsagesFromGraph (
                         })
                     }
                     for (const p of node.prev) {
-                        walkBackwardProducers(p, path)
+                        yield walkBackwardProducers(p, path, frame)
                     }
                     break
                 }
@@ -451,48 +495,48 @@ export async function findFieldPathUsagesFromGraph (
                 }
                 case 'copy':
                     for (const p of node.from) {
-                        walkBackwardProducers(p, path)
+                        yield walkBackwardProducers(p, path, frame)
                     }
                     break
                 case 'project':
                     for (const b of node.base) {
-                        walkBackwardProducers(b, [...node.prefix, ...path])
+                        yield walkBackwardProducers(b, [...node.prefix, ...path], frame)
                     }
                     break
                 case 'branch_join':
                     for (const br of node.branches) {
                         for (const b of br) {
-                            walkBackwardProducers(b, path)
+                            yield walkBackwardProducers(b, path, frame)
                         }
                     }
                     break
                 case 'merge': {
                     if (path.length === 0) {
                         for (const d of node.dst) {
-                            walkBackwardProducers(d, [])
+                            yield walkBackwardProducers(d, [], frame)
                         }
                         for (const s of node.src) {
-                            walkBackwardProducers(s, [])
+                            yield walkBackwardProducers(s, [], frame)
                         }
                         break
                     }
                     const topKey = path[0]
                     const { primary, secondary, primaryLabel } = getMergePrecedence(node)
-                    const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                    const pP = graph.getTopLevelKeyPresence(primary, topKey, undefined, frame)
                     if (pP === 'always') {
                         for (const p of primary) {
-                            walkBackwardProducers(p, path)
+                            yield walkBackwardProducers(p, path, frame)
                         }
                     } else if (pP === 'never') {
                         for (const s of secondary) {
-                            walkBackwardProducers(s, path)
+                            yield walkBackwardProducers(s, path, frame)
                         }
                     } else {
                         for (const p of primary) {
-                            walkBackwardProducers(p, path)
+                            yield walkBackwardProducers(p, path, frame)
                         }
                         for (const s of secondary) {
-                            walkBackwardProducers(s, path)
+                            yield walkBackwardProducers(s, path, frame)
                         }
                         if (pP === 'unknown') {
                             backwardHasUncertainFieldPresence = true
@@ -510,18 +554,54 @@ export async function findFieldPathUsagesFromGraph (
                 }
                 case 'call_return':
                     originLabels.add(node.label)
-                    for (const b of node.body) {
-                        walkBackwardProducers(b, path)
+                    if (node.lazyBinding != null) {
+                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                            backwardHasUncertainFieldPresence = true
+                            candidates.add({
+                                uri: targetIR.uri,
+                                range: selected.range,
+                                expression: selected.rootVarName,
+                                category: 'producer',
+                                kind: 'recursive_cycle',
+                                reason: 'Recursive or deep lazy call chain encountered during backward producer walk.'
+                            })
+                            return
+                        }
+                        const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                        for (const b of node.body) {
+                            yield walkBackwardProducers(b, path, nextFrame)
+                        }
+                    } else {
+                        for (const b of node.body) {
+                            yield walkBackwardProducers(b, path, frame)
+                        }
                     }
                     break
                 case 'param': {
-                    const incoming = graph.paramIncomingArgs.get(node.id)
-                    if (incoming != null && incoming.size > 0) {
-                        for (const argId of incoming) {
-                            walkBackwardProducers(argId, path)
+                    const pRes = graph.resolveParamInFrame(node, frame)
+                    if (pRes.kind === 'supplied') {
+                        for (const argId of pRes.versions) {
+                            yield walkBackwardProducers(argId, path, pRes.nextFrame)
                         }
+                    } else if (pRes.kind === 'omitted') {
+                        backwardHasUncertainFieldPresence = true
+                        candidates.add({
+                            uri: pRes.uri,
+                            range: pRes.range,
+                            expression: 'opaque_expr',
+                            category: 'producer',
+                            kind: 'unknown_origin_access',
+                            reason: pRes.reason
+                        })
                     } else {
-                        originLabels.add(node.label)
+                        const incoming = graph.paramIncomingArgs.get(node.id)
+                        if (incoming != null && incoming.size > 0) {
+                            for (const argId of incoming) {
+                                yield walkBackwardProducers(argId, path, null)
+                            }
+                        } else {
+                            originLabels.add(node.label)
+                        }
                     }
                     break
                 }
@@ -539,11 +619,18 @@ export async function findFieldPathUsagesFromGraph (
                         })
                     }
                     for (const i of node.init) {
-                        walkBackwardProducers(i, path)
+                        yield walkBackwardProducers(i, path, null)
                     }
                     break
                 }
                 case 'unknown': {
+                    const slotRes = graph.resolveCellSlotInFrame(node, frame)
+                    if (slotRes != null) {
+                        for (const v of slotRes.versions) {
+                            yield walkBackwardProducers(v, path, slotRes.frame)
+                        }
+                        break
+                    }
                     if (node.originClass !== 'independent_external_api') {
                         backwardHasUncertainFieldPresence = true
                         candidates.add({
@@ -556,19 +643,19 @@ export async function findFieldPathUsagesFromGraph (
                         })
                         // Also trace into aggregate/dependent inputs to report possible producers while staying partial
                         for (const inp of node.inputVersions) {
-                            walkBackwardProducers(inp, path)
+                            yield walkBackwardProducers(inp, path, frame)
                         }
                     }
                     break
                 }
             }
         } finally {
-            popActiveNode(backProdActive, nodeId, prevActive)
+            popActiveNode(backProdActive, activeKey, prevActive)
         }
     }
 
     for (const v of selectedVersions) {
-        walkBackwardProducers(v, selectedPath)
+        await runTraversalAsync(walkBackwardProducers(v, selectedPath, null), cancel)
     }
 
     // (b) Separate Backward & Forward Version-Preserving Walks for Readers & Existence Checks
@@ -577,8 +664,20 @@ export async function findFieldPathUsagesFromGraph (
     //     - Never enter a BranchJoin from one branch and exit backward into another
     //     - Treat overlapping DynamicWrite/DynamicKill as non-traversable taint boundaries
     const slicePairs = new Map<VersionId, Set<string>>() // nodeId -> set of pathKeys reachable in slice
-    const addToSlice = (nodeId: VersionId, path: readonly string[]): boolean => {
+    const formalSlicePairs = new Map<VersionId, Set<string>>() // nodeId -> pathKeys reached with frame == null
+    const sliceVisitedFrames = new Set<string>()
+    const addToSlice = (nodeId: VersionId, path: readonly string[], frame: SubstFrame | null): boolean => {
+        const frameKey = frame == null ? nodeId : `${nodeId}|${frame.chainKey}`
+        sliceVisitedFrames.add(frameKey)
         const pk = pathToKey(path)
+        if (frame == null) {
+            let fs = formalSlicePairs.get(nodeId)
+            if (fs == null) {
+                fs = new Set()
+                formalSlicePairs.set(nodeId, fs)
+            }
+            fs.add(pk)
+        }
         let s = slicePairs.get(nodeId)
         if (s == null) {
             s = new Set()
@@ -599,8 +698,12 @@ export async function findFieldPathUsagesFromGraph (
     // Wait for the version-preserving slice before checking whether both
     // sites of an enumerator have concrete occurrences for this exact path.
     const deferredVisits = new Map<RecursiveVisit, FieldCandidates>()
-    const collectSliceNodeTaints = (nodeId: VersionId, path: readonly string[]): void => {
+    const collectSliceNodeTaints = (nodeId: VersionId, path: readonly string[], frame: SubstFrame | null): void => {
+        const node = graph.nodes.get(nodeId)
         for (const t of graph.nodeTaints.get(nodeId) ?? []) {
+            if (graph.shouldSuppressNodeTaint(node, t, frame)) {
+                continue
+            }
             if (!taintAppliesToPath(t, selected.scopeKey, path)) {
                 continue
             }
@@ -634,11 +737,12 @@ export async function findFieldPathUsagesFromGraph (
     // Separate backward version-preserving walk (only for non-write cursors so we reach the owning version anchor
     // without crossing any overlapping write/kill or bouncing across BranchJoin branches)
     const backVpVisited = new Set<string>()
-    const backVpActive = new Map<VersionId, number>()
-    const backVpAnchors: Array<{ readonly nodeId: VersionId, readonly path: readonly string[] }> = []
+    const backVpActive = new Map<string, number>()
+    const backVpAnchors: Array<{ readonly nodeId: VersionId, readonly path: readonly string[], readonly frame: SubstFrame | null }> = []
 
-    const walkBackwardVersionPreserving = (nodeId: VersionId, path: readonly string[]): void => {
-        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
+    function * walkBackwardVersionPreserving (nodeId: VersionId, path: readonly string[], frame: SubstFrame | null): Traversal<void> {
+        const activeKey = frame == null ? nodeId : `${nodeId}|${frame.chainKey}`
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (backVpActive.get(activeKey) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             addConsumerCandidate({
                 uri: targetIR.uri,
                 range: selected.range,
@@ -648,39 +752,46 @@ export async function findFieldPathUsagesFromGraph (
             })
             return
         }
-        const key = `${nodeId}|${pathToKey(path)}`
+        const key = `${activeKey}|${pathToKey(path)}`
         if (backVpVisited.has(key)) {
             return
         }
         backVpVisited.add(key)
-        addToSlice(nodeId, path)
-        collectSliceNodeTaints(nodeId, path)
+        addToSlice(nodeId, path, frame)
+        collectSliceNodeTaints(nodeId, path, frame)
 
         const node = graph.nodes.get(nodeId)
         if (node == null) {
             return
         }
 
-        const prevActive = backVpActive.get(nodeId) ?? 0
-        backVpActive.set(nodeId, prevActive + 1)
+        const prevActive = backVpActive.get(activeKey) ?? 0
+        backVpActive.set(activeKey, prevActive + 1)
         try {
+            const defRes = graph.resolveParamDefaultInFrame(nodeId, frame)
+            if (defRes != null) {
+                for (const v of defRes.versions) {
+                    yield walkBackwardVersionPreserving(v, path, defRes.nextFrame)
+                }
+                return
+            }
             switch (node.kind) {
                 case 'write':
                     if (pathsOverlap(node.path, path)) {
-                    // Stop at EVERY overlapping write (ancestor, exact, OR descendant)!
-                    // Record this node itself as a forward anchor ONLY if it is exact (the selected value's direct writer).
+                        // Stop at EVERY overlapping write (ancestor, exact, OR descendant)!
+                        // Record this node itself as a forward anchor ONLY if it is exact (the selected value's direct writer).
                         if (pathsEqual(node.path, path)) {
-                            backVpAnchors.push({ nodeId, path })
+                            backVpAnchors.push({ nodeId, path, frame })
                         } else if (isPathPrefix(node.path, path) && node.rhs.size > 0) {
                             const rem = path.slice(node.path.length)
                             for (const r of node.rhs) {
-                                walkBackwardVersionPreserving(r, rem)
+                                yield walkBackwardVersionPreserving(r, rem, frame)
                             }
                         }
                         return
                     }
                     for (const p of node.prev) {
-                        walkBackwardVersionPreserving(p, path)
+                        yield walkBackwardVersionPreserving(p, path, frame)
                     }
                     break
                 case 'kill':
@@ -688,7 +799,7 @@ export async function findFieldPathUsagesFromGraph (
                         return
                     }
                     for (const p of node.prev) {
-                        walkBackwardVersionPreserving(p, path)
+                        yield walkBackwardVersionPreserving(p, path, frame)
                     }
                     break
                 case 'dynamic_write':
@@ -704,29 +815,53 @@ export async function findFieldPathUsagesFromGraph (
                         return
                     }
                     for (const p of node.prev) {
-                        walkBackwardVersionPreserving(p, path)
+                        yield walkBackwardVersionPreserving(p, path, frame)
                     }
                     break
                 case 'copy':
                     for (const p of node.from) {
-                        walkBackwardVersionPreserving(p, path)
+                        yield walkBackwardVersionPreserving(p, path, frame)
                     }
                     break
                 case 'project':
                     for (const b of node.base) {
-                        walkBackwardVersionPreserving(b, [...node.prefix, ...path])
+                        yield walkBackwardVersionPreserving(b, [...node.prefix, ...path], frame)
                     }
                     break
                 case 'call_return':
-                    for (const b of node.body) {
-                        walkBackwardVersionPreserving(b, path)
+                    if (node.lazyBinding != null) {
+                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                            addConsumerCandidate({
+                                uri: targetIR.uri,
+                                range: selected.range,
+                                expression: selected.rootVarName,
+                                kind: 'recursive_cycle',
+                                reason: 'Recursive or deep lazy call chain encountered during version-preserving walk.'
+                            })
+                            return
+                        }
+                        const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                        for (const b of node.body) {
+                            yield walkBackwardVersionPreserving(b, path, nextFrame)
+                        }
+                    } else {
+                        for (const b of node.body) {
+                            yield walkBackwardVersionPreserving(b, path, frame)
+                        }
                     }
                     break
                 case 'param': {
-                    const incoming = graph.paramIncomingArgs.get(node.id)
-                    if (incoming != null && incoming.size > 0) {
-                        for (const argId of incoming) {
-                            walkBackwardVersionPreserving(argId, path)
+                    const pRes = graph.resolveParamInFrame(node, frame)
+                    if (pRes.kind === 'supplied') {
+                        for (const argId of pRes.versions) {
+                            yield walkBackwardVersionPreserving(argId, path, pRes.nextFrame)
+                        }
+                    } else if (pRes.kind === 'unmatched') {
+                        const incoming = graph.paramIncomingArgs.get(node.id)
+                        if (incoming != null && incoming.size > 0) {
+                            for (const argId of incoming) {
+                                yield walkBackwardVersionPreserving(argId, path, null)
+                            }
                         }
                     }
                     break
@@ -734,7 +869,7 @@ export async function findFieldPathUsagesFromGraph (
                 case 'persistent':
                     if (node.mode === 'init_once') {
                         for (const i of node.init) {
-                            walkBackwardVersionPreserving(i, path)
+                            yield walkBackwardVersionPreserving(i, path, null)
                         }
                     }
                     break
@@ -743,48 +878,48 @@ export async function findFieldPathUsagesFromGraph (
                         const child = node.fields.get(path[0])
                         if (child != null && child.size > 0) {
                             for (const c of child) {
-                                walkBackwardVersionPreserving(c, path.slice(1))
+                                yield walkBackwardVersionPreserving(c, path.slice(1), frame)
                             }
                             break
                         }
                     }
-                    backVpAnchors.push({ nodeId, path })
+                    backVpAnchors.push({ nodeId, path, frame })
                     break
                 case 'branch_join':
-                // Walk backward into incoming branches (never bouncing forward out of sibling branches)
+                    // Walk backward into incoming branches (never bouncing forward out of sibling branches)
                     for (const br of node.branches) {
                         for (const b of br) {
-                            walkBackwardVersionPreserving(b, path)
+                            yield walkBackwardVersionPreserving(b, path, frame)
                         }
                     }
                     break
                 case 'merge': {
                     if (path.length === 0) {
                         for (const d of node.dst) {
-                            walkBackwardVersionPreserving(d, [])
+                            yield walkBackwardVersionPreserving(d, [], frame)
                         }
                         for (const s of node.src) {
-                            walkBackwardVersionPreserving(s, [])
+                            yield walkBackwardVersionPreserving(s, [], frame)
                         }
                         break
                     }
                     const topKey = path[0]
                     const { primary, secondary, primaryLabel } = getMergePrecedence(node)
-                    const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                    const pP = graph.getTopLevelKeyPresence(primary, topKey, undefined, frame)
                     if (pP === 'always') {
                         for (const p of primary) {
-                            walkBackwardVersionPreserving(p, path)
+                            yield walkBackwardVersionPreserving(p, path, frame)
                         }
                     } else if (pP === 'never') {
                         for (const s of secondary) {
-                            walkBackwardVersionPreserving(s, path)
+                            yield walkBackwardVersionPreserving(s, path, frame)
                         }
                     } else if (pP === 'conditional') {
                         for (const p of primary) {
-                            walkBackwardVersionPreserving(p, path)
+                            yield walkBackwardVersionPreserving(p, path, frame)
                         }
                         for (const s of secondary) {
-                            walkBackwardVersionPreserving(s, path)
+                            yield walkBackwardVersionPreserving(s, path, frame)
                         }
                     } else {
                         addConsumerCandidate({
@@ -797,23 +932,81 @@ export async function findFieldPathUsagesFromGraph (
                     }
                     break
                 }
+                case 'unknown': {
+                    const slotRes = graph.resolveCellSlotInFrame(node, frame)
+                    if (slotRes != null) {
+                        for (const v of slotRes.versions) {
+                            yield walkBackwardVersionPreserving(v, path, slotRes.frame)
+                        }
+                    }
+                    break
+                }
                 default:
                     break
             }
         } finally {
-            popActiveNode(backVpActive, nodeId, prevActive)
+            popActiveNode(backVpActive, activeKey, prevActive)
         }
     }
 
     // Separate forward version-preserving walk
     const fwdVpVisited = new Set<string>()
-    const fwdVpActive = new Map<VersionId, number>()
-    const walkForwardVersionPreserving = (
+    const fwdVpActive = new Map<string, number>()
+    const seenLazyMergeSynthKeys = new Set<string>()
+    const synthesizedLazyMergeAccesses = new Map<string, {
+        readonly role: 'reader' | 'existence_check'
+        readonly occurrence: FieldPathOccurrence
+        readonly siteKey: string
+        matchedRole: FieldMatchRole
+        matchedMandatory: boolean
+    }>()
+    const recordSynthesizedMergeMatch = (
+        siteKey: string,
+        role: 'reader' | 'existence_check',
+        occurrence: FieldPathOccurrence,
+        slicePath: readonly string[],
+        accPath: readonly string[],
+        conditional: boolean
+    ): void => {
+        let visitRole: FieldMatchRole | null = null
+        if (pathsEqual(slicePath, accPath)) {
+            visitRole = 'exact'
+        } else if (isPathPrefix(slicePath, accPath)) {
+            visitRole = 'descendant_access'
+        } else if (accPath.length > 0 && isPathPrefix(accPath, slicePath)) {
+            visitRole = 'ancestor_access'
+        }
+        if (visitRole == null) return
+        const existing = synthesizedLazyMergeAccesses.get(siteKey)
+        if (existing == null) {
+            synthesizedLazyMergeAccesses.set(siteKey, {
+                role,
+                occurrence,
+                siteKey,
+                matchedRole: visitRole,
+                matchedMandatory: !conditional
+            })
+            return
+        }
+        const strictlyHigher =
+            (visitRole === 'exact' && existing.matchedRole !== 'exact') ||
+            (visitRole === 'descendant_access' && existing.matchedRole === 'ancestor_access')
+        if (strictlyHigher) {
+            existing.matchedRole = visitRole
+            existing.matchedMandatory = !conditional
+        } else if (visitRole === existing.matchedRole && !conditional) {
+            existing.matchedMandatory = true
+        }
+    }
+
+    function * walkForwardVersionPreserving (
         nodeId: VersionId,
         path: readonly string[],
-        canCrossSymbolicOutput = true
-    ): void => {
-        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (fwdVpActive.get(nodeId) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
+        canCrossSymbolicOutput = true,
+        fwdStack: SubstFrame | null = null
+    ): Traversal<void> {
+        const activeKey = fwdStack == null ? nodeId : `${nodeId}|${fwdStack.chainKey}`
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || (fwdVpActive.get(activeKey) ?? 0) >= MAX_SAME_NODE_ACTIVE_STACK) {
             addConsumerCandidate({
                 uri: targetIR.uri,
                 range: selected.range,
@@ -823,23 +1016,56 @@ export async function findFieldPathUsagesFromGraph (
             })
             return
         }
-        const key = `${nodeId}|${pathToKey(path)}|${canCrossSymbolicOutput ? '1' : '0'}`
+        const key = `${activeKey}|${pathToKey(path)}|${canCrossSymbolicOutput ? '1' : '0'}`
         if (fwdVpVisited.has(key)) {
             return
         }
         fwdVpVisited.add(key)
-        addToSlice(nodeId, path)
-        collectSliceNodeTaints(nodeId, path)
+        addToSlice(nodeId, path, fwdStack)
+        collectSliceNodeTaints(nodeId, path, fwdStack)
 
-        const prevActive = fwdVpActive.get(nodeId) ?? 0
-        fwdVpActive.set(nodeId, prevActive + 1)
+        const prevActive = fwdVpActive.get(activeKey) ?? 0
+        fwdVpActive.set(activeKey, prevActive + 1)
         try {
-            if (canCrossSymbolicOutput) {
+            if (fwdStack != null) {
+                for (const [outIdx, symOut] of fwdStack.binding.symOutsByOutput.entries()) {
+                    if (symOut.has(nodeId)) {
+                        const retId = fwdStack.binding.retIdsByOutput.get(outIdx)
+                        if (retId != null) {
+                            yield walkForwardVersionPreserving(retId, path, canCrossSymbolicOutput, fwdStack.parent)
+                        }
+                    }
+                }
+            } else if (canCrossSymbolicOutput) {
                 const symInsts = graph.symbolicOutputInstances.get(nodeId)
                 if (symInsts != null) {
                     for (const instId of symInsts.keys()) {
-                        walkForwardVersionPreserving(instId, path, true)
+                        yield walkForwardVersionPreserving(instId, path, true, null)
                     }
+                }
+                const lazyRets = graph.lazyOutputCallReturns.get(nodeId)
+                if (lazyRets != null) {
+                    for (const retId of lazyRets.keys()) {
+                        yield walkForwardVersionPreserving(retId, path, true, null)
+                    }
+                }
+            }
+
+            const lazyEdges = graph.lazyCallArgEdges.get(nodeId)
+            if (lazyEdges != null) {
+                for (const edge of lazyEdges) {
+                    if (edge.specializedOnly) continue
+                    if ((fwdStack?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                        addConsumerCandidate({
+                            uri: targetIR.uri,
+                            range: selected.range,
+                            expression: selected.rootVarName,
+                            kind: 'recursive_cycle',
+                            reason: 'Recursive or deep lazy call chain encountered during forward version-preserving walk.'
+                        })
+                        break
+                    }
+                    yield walkForwardVersionPreserving(edge.paramId, path, canCrossSymbolicOutput, pushSubstFrame(fwdStack, edge.frame))
                 }
             }
 
@@ -853,57 +1079,77 @@ export async function findFieldPathUsagesFromGraph (
                 if (child == null) {
                     continue
                 }
+                if (child.kind === 'call_return' && child.lazyBinding != null && child.callerForwardInputs?.has(nodeId) !== true) {
+                    continue
+                }
                 if (child.kind === 'copy' && child.cellInput === true &&
-                    (path.length > 0 ? path[0] !== '{}' : graph.isNonCellValue(new Set([nodeId])))) continue
+                    (path.length > 0 ? path[0] !== '{}' : graph.isNonCellValue(new Set([nodeId]), undefined, fwdStack))) continue
                 switch (child.kind) {
                     case 'copy':
                     case 'call_return':
-                    case 'branch_join':
-                        walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                        yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                         break
+                    case 'branch_join': {
+                        if (fwdStack != null) {
+                            const defSpec = graph.paramDefaultBranches.get(childId)
+                            if (defSpec != null && defSpec.scopeKey === fwdStack.binding.calleeScopeKey) {
+                                const isOmitted = defSpec.paramIndex >= fwdStack.binding.callerArgs.length ||
+                                    fwdStack.binding.omittedArgIndices?.has(defSpec.paramIndex) === true
+                                const paramId = graph.paramNodes.get(`${defSpec.scopeKey}::param::${defSpec.paramIndex}`)
+                                if (!isOmitted && nodeId !== paramId) {
+                                    break
+                                }
+                                if (isOmitted && nodeId === paramId) {
+                                    break
+                                }
+                            }
+                        }
+                        yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
+                        break
+                    }
                     case 'param':
                         if (
-                            graph.paramIncomingArgs.get(childId)?.has(nodeId) === true &&
+                            graph.eagerParamIncomingArgs.get(childId)?.has(nodeId) === true &&
                             !graph.isParamEdgeSpecializedOnly(childId, nodeId)
                         ) {
-                            walkForwardVersionPreserving(childId, path, false)
+                            yield walkForwardVersionPreserving(childId, path, false, fwdStack)
                         }
                         break
                     case 'persistent':
                         if (child.mode === 'init_once') {
-                            walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, null)
                         }
                         break
                     case 'struct_literal': {
                         // Parent struct wraps this value under one of its fields
                         for (const [fieldName, fv] of child.fields.entries()) {
                             if (fv.has(nodeId)) {
-                                walkForwardVersionPreserving(childId, [fieldName, ...path], canCrossSymbolicOutput)
+                                yield walkForwardVersionPreserving(childId, [fieldName, ...path], canCrossSymbolicOutput, fwdStack)
                             }
                         }
                         break
                     }
                     case 'project': {
                         if (isPathPrefix(child.prefix, path)) {
-                            walkForwardVersionPreserving(childId, path.slice(child.prefix.length), canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, path.slice(child.prefix.length), canCrossSymbolicOutput, fwdStack)
                         } else if (isPathPrefix(path, child.prefix)) {
                             // Querying an intermediate struct, e.g. `cfg.jammer`, and code extracts `cfg.jammer.follower`:
                             // propagate with remaining `[]` to capture descendant accesses
-                            walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput, fwdStack)
                         }
                         break
                     }
                     case 'write': {
                         // If this node is the RHS of `parent.k = node`, track under `[...child.path, ...path]`
                         if (child.rhs.has(nodeId) && !child.prev.has(nodeId)) {
-                            walkForwardVersionPreserving(childId, [...child.path, ...path], canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, [...child.path, ...path], canCrossSymbolicOutput, fwdStack)
                         } else if (child.prev.has(nodeId)) {
                             // STOP at EVERY overlapping write (ancestor, exact, OR descendant)!
                             if (pathsOverlap(child.path, path)) {
                                 break
                             }
                             // Strictly disjoint write: version of `path` is preserved!
-                            walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                         }
                         break
                     }
@@ -912,25 +1158,108 @@ export async function findFieldPathUsagesFromGraph (
                         if (pathsOverlap(child.path, path)) {
                             break
                         }
-                        walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                        yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                         break
                     }
                     case 'merge': {
+                        const mergeFrame = fwdStack
+                        const synthesizeLazyMerge = (fromDst: boolean): void => {
+                            if (mergeFrame == null) return
+                            const meta = graph.mergeMetaById.get(childId)
+                            if (meta == null) return
+                            const synthKey = `${childId}|${mergeFrame.chainKey}|${fromDst ? 'd' : 's'}|${pathToKey(path)}`
+                            if (seenLazyMergeSynthKeys.has(synthKey)) return
+                            seenLazyMergeSynthKeys.add(synthKey)
+                            const srcKeyInfo = graph.collectKnownTopLevelKeys(child.src, [], undefined, mergeFrame)
+                            const mergeCond = meta.conditional || mergeFrame.binding.isConditional
+                            const viaHelper = meta.viaHelper ?? meta.enclosingScope
+                            if (!fromDst) {
+                                for (const k of srcKeyInfo.keys) {
+                                    if (!isValidMatlabFieldName(k)) continue
+                                    if (meta.mode === 'overwrite' || graph.getTopLevelKeyPresence(child.dst, k, undefined, mergeFrame) !== 'always') {
+                                        recordSynthesizedMergeMatch(
+                                            `merge|${childId}|${mergeFrame.chainKey}|reader|${k}`,
+                                            'reader',
+                                            {
+                                                uri: meta.uri,
+                                                range: meta.range,
+                                                expression: meta.expression,
+                                                enclosingScope: meta.enclosingScope,
+                                                syntaxKind: 'helper_read',
+                                                matchRole: 'exact',
+                                                conditional: true,
+                                                viaHelper
+                                            },
+                                            path,
+                                            [k],
+                                            true
+                                        )
+                                    }
+                                }
+                                if (!srcKeyInfo.isComplete) {
+                                    candidates.add({
+                                        uri: meta.uri,
+                                        range: meta.range,
+                                        expression: meta.expression,
+                                        category: 'reader',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Struct merge "${meta.expression}" copies fields from a source struct with statically unknown or dynamic keys.`
+                                    })
+                                }
+                            } else if (meta.mode === 'fill_missing') {
+                                for (const k of srcKeyInfo.keys) {
+                                    if (!isValidMatlabFieldName(k)) continue
+                                    recordSynthesizedMergeMatch(
+                                        `merge|${childId}|${mergeFrame.chainKey}|check|${k}`,
+                                        'existence_check',
+                                        {
+                                            uri: meta.uri,
+                                            range: meta.range,
+                                            expression: meta.expression,
+                                            enclosingScope: meta.enclosingScope,
+                                            syntaxKind: 'helper_existence_check',
+                                            matchRole: 'exact',
+                                            conditional: mergeCond,
+                                            viaHelper
+                                        },
+                                        path,
+                                        [k],
+                                        mergeCond
+                                    )
+                                }
+                                if (!srcKeyInfo.isComplete) {
+                                    candidates.add({
+                                        uri: meta.uri,
+                                        range: meta.range,
+                                        expression: meta.expression,
+                                        category: 'existence_check',
+                                        kind: 'fieldnames_introspection',
+                                        reason: `Struct merge "${meta.expression}" copies fields from a source struct with statically unknown or dynamic keys.`
+                                    })
+                                }
+                            }
+                        }
+                        if (child.dst.has(nodeId)) {
+                            synthesizeLazyMerge(true)
+                        }
+                        if (child.src.has(nodeId)) {
+                            synthesizeLazyMerge(false)
+                        }
                         if (path.length === 0) {
                             if (child.dst.has(nodeId)) {
-                                walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput)
+                                yield walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput, mergeFrame)
                             }
                             if (child.src.has(nodeId)) {
-                                const srcKeys = graph.collectKnownTopLevelKeys(child.src)
+                                const srcKeys = graph.collectKnownTopLevelKeys(child.src, [], undefined, mergeFrame)
                                 if (srcKeys.isComplete) {
                                     for (const k of srcKeys.keys) {
-                                        if (child.mode === 'fill_missing' && graph.getTopLevelKeyPresence(child.dst, k) === 'always') {
+                                        if (child.mode === 'fill_missing' && graph.getTopLevelKeyPresence(child.dst, k, undefined, mergeFrame) === 'always') {
                                             continue
                                         }
-                                        walkForwardVersionPreserving(childId, [k], canCrossSymbolicOutput)
+                                        yield walkForwardVersionPreserving(childId, [k], canCrossSymbolicOutput, mergeFrame)
                                     }
                                 } else {
-                                    walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput)
+                                    yield walkForwardVersionPreserving(childId, [], canCrossSymbolicOutput, mergeFrame)
                                 }
                             }
                             break
@@ -939,11 +1268,11 @@ export async function findFieldPathUsagesFromGraph (
                         const { primary, primaryLabel } = getMergePrecedence(child)
                         if (child.dst.has(nodeId)) {
                             if (child.mode === 'fill_missing') {
-                                walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, mergeFrame)
                             } else {
-                                const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                                const pP = graph.getTopLevelKeyPresence(primary, topKey, undefined, mergeFrame)
                                 if (pP === 'never' || pP === 'conditional') {
-                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                    yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, mergeFrame)
                                 } else if (pP === 'unknown') {
                                     addConsumerCandidate({
                                         uri: child.uri,
@@ -952,20 +1281,20 @@ export async function findFieldPathUsagesFromGraph (
                                         kind: 'fieldnames_introspection',
                                         reason: unknownMergePresenceReason(primaryLabel, topKey, child.expression)
                                     })
-                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                    yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, mergeFrame)
                                 }
                             }
                         }
                         if (child.src.has(nodeId)) {
                             if (child.mode === 'overwrite') {
-                                if (graph.getTopLevelKeyPresence(child.src, topKey) !== 'never') {
-                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                if (graph.getTopLevelKeyPresence(child.src, topKey, undefined, mergeFrame) !== 'never') {
+                                    yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, mergeFrame)
                                 }
                             } else {
-                                const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                                const pP = graph.getTopLevelKeyPresence(primary, topKey, undefined, mergeFrame)
                                 if (pP === 'never' || pP === 'conditional') {
-                                    if (graph.getTopLevelKeyPresence(child.src, topKey) !== 'never') {
-                                        walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                    if (graph.getTopLevelKeyPresence(child.src, topKey, undefined, mergeFrame) !== 'never') {
+                                        yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, mergeFrame)
                                     }
                                 } else if (pP === 'unknown') {
                                     addConsumerCandidate({
@@ -975,7 +1304,7 @@ export async function findFieldPathUsagesFromGraph (
                                         kind: 'fieldnames_introspection',
                                         reason: unknownMergePresenceReason(primaryLabel, topKey, child.expression)
                                     })
-                                    walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                    yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, mergeFrame)
                                 }
                             }
                         }
@@ -1004,7 +1333,7 @@ export async function findFieldPathUsagesFromGraph (
                                     reason: child.reason
                                 })
                             } else {
-                                walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                                yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                             }
                         }
                         break
@@ -1031,11 +1360,11 @@ export async function findFieldPathUsagesFromGraph (
                             const next = child.elementTransfer === 'read' && path[0] === '{}'
                                 ? path.slice(1)
                                 : child.elementTransfer === 'slot' && path[0] !== '{}' ? ['{}', ...path] : path
-                            walkForwardVersionPreserving(childId, next, canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, next, canCrossSymbolicOutput, fwdStack)
                         } else if (child.cell != null) {
                             // Exact brace reads link directly to their source versions.
                             // Follow the container as well for unmodelled uses and escapes.
-                            walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput)
+                            yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                         } else if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
                             addConsumerCandidate({
                                 uri: child.uri,
@@ -1050,23 +1379,23 @@ export async function findFieldPathUsagesFromGraph (
                 }
             }
         } finally {
-            popActiveNode(fwdVpActive, nodeId, prevActive)
+            popActiveNode(fwdVpActive, activeKey, prevActive)
         }
     }
 
     // Run separate backward & forward walks starting directly at `(selectedVersions, selectedPath)`!
     for (const v of selectedVersions) {
         if (selected.cursorKind !== 'write' && selected.cursorKind !== 'struct_key') {
-            walkBackwardVersionPreserving(v, selectedPath)
+            await runTraversalAsync(walkBackwardVersionPreserving(v, selectedPath, null), cancel)
         }
-        walkForwardVersionPreserving(v, selectedPath)
+        await runTraversalAsync(walkForwardVersionPreserving(v, selectedPath, true, null), cancel)
     }
     // For read/existence cursors on a leaf field, also walk forward from exact-write / struct-literal
     // anchors reached without crossing any overlapping write/kill (so sibling consumers of the exact
     // same version are discovered, while linear intermediate versions like `x = s; s.b = 2; y = s` stay isolated!)
     if (selected.cursorKind !== 'write' && selected.cursorKind !== 'struct_key') {
         for (const anchor of backVpAnchors) {
-            walkForwardVersionPreserving(anchor.nodeId, anchor.path)
+            await runTraversalAsync(walkForwardVersionPreserving(anchor.nodeId, anchor.path, true, anchor.frame), cancel)
         }
     }
 
@@ -1080,12 +1409,13 @@ export async function findFieldPathUsagesFromGraph (
         if (acc.onlyForFormalQueryScope != null && acc.onlyForFormalQueryScope !== selected.scopeKey) {
             continue
         }
+        const pairsLookup = acc.onlyForFormalQueryScope != null ? formalSlicePairs : slicePairs
         let matchedRole: FieldMatchRole | null = null
         let matchedMandatory = false
         for (const visit of acc.visits) {
             let visitRole: FieldMatchRole | null = null
             for (const bv of visit.baseVersions) {
-                const pKeys = slicePairs.get(bv)
+                const pKeys = pairsLookup.get(bv)
                 if (pKeys == null) {
                     continue
                 }
@@ -1133,13 +1463,29 @@ export async function findFieldPathUsagesFromGraph (
         }
     }
 
+    for (const synth of synthesizedLazyMergeAccesses.values()) {
+        const occ: FieldPathOccurrence = {
+            ...synth.occurrence,
+            conditional: !synth.matchedMandatory,
+            matchRole: synth.matchedRole
+        }
+        if (synth.role === 'reader') {
+            readerItems.add(occ, synth.siteKey)
+        } else {
+            existenceItems.add(occ, synth.siteKey)
+        }
+    }
+
     for (const [visit, findings] of deferredVisits) {
         if (![...readerItems.values()].some(r => r.range === visit.read && r.matchRole === 'exact') ||
             ![...existenceItems.values()].some(r => r.range === visit.names && r.matchRole === 'exact')) candidates.addAll(findings)
     }
 
     // Check path overlap before tracing the origins of an unlinked access.
-    const isCovered = (id: VersionId): boolean => slicePairs.has(id) || backwardVisitedNodes.has(id)
+    const isCovered = (id: VersionId, frame: SubstFrame | null = null): boolean => {
+        const key = frame == null ? id : `${id}|${frame.chainKey}`
+        return sliceVisitedFrames.has(key) || backwardVisitedFrames.has(key)
+    }
 
     const targetLeaf = selectedPath[selectedPath.length - 1]
     for (const ul of unlinkedAccesses) {

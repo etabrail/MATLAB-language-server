@@ -15,6 +15,7 @@ import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
 import PathResolver from '../providers/navigation/PathResolver'
 import { BoundScopeFieldIR, FieldExpr } from './FieldPathExtractor'
 import { FieldStaticValue } from './FieldControlFlow'
+import { CooperativeCancellation, GraphNodeBudgetExceededError } from './FieldCancellation'
 
 // ============================================================================
 // Public Response & Engine Types
@@ -122,6 +123,83 @@ export function runTraversal<T> (step: Traversal<T>): T {
             next = step.next(next.value)
         }
     }
+}
+
+export async function runTraversalAsync<T> (
+    step: Traversal<T>,
+    cancel?: CooperativeCancellation
+): Promise<T> {
+    const parents: Array<Traversal<T>> = []
+    let next = step.next()
+    while (true) {
+        if (cancel != null) {
+            await cancel.checkpoint()
+        }
+        if (next.done !== true) {
+            parents.push(step)
+            step = next.value
+            next = step.next()
+        } else {
+            const parent = parents.pop()
+            if (parent == null) return next.value
+            step = parent
+            next = step.next(next.value)
+        }
+    }
+}
+
+export interface CallBindingFrame {
+    readonly frameId: number
+    readonly calleeScopeKey: string
+    readonly callerArgs: readonly VersionSet[]
+    readonly omittedArgIndices?: ReadonlySet<number>
+    readonly callSiteUri: string
+    readonly callSiteRange: Range
+    readonly isConditional: boolean
+    readonly isUnspecializedLocalHelper: boolean
+    readonly retIdsByOutput: Map<number, VersionId>
+    readonly symOutsByOutput: Map<number, VersionSet>
+}
+
+export interface SubstFrame {
+    readonly frameId: number
+    readonly binding: CallBindingFrame
+    readonly parent: SubstFrame | null
+    readonly depth: number
+    readonly chainKey: string
+}
+
+export function pushSubstFrame (parent: SubstFrame | null, binding: CallBindingFrame): SubstFrame {
+    return {
+        frameId: binding.frameId,
+        binding,
+        parent,
+        depth: (parent?.depth ?? 0) + 1,
+        chainKey: parent == null ? String(binding.frameId) : `${parent.chainKey}>${binding.frameId}`
+    }
+}
+
+export interface LazyCallArgEdge {
+    readonly frame: CallBindingFrame
+    readonly paramId: VersionId
+    readonly isConditional: boolean
+    readonly specializedOnly: boolean
+}
+
+export interface LazyMergeMeta {
+    readonly mergeId: VersionId
+    readonly dstVs: VersionSet
+    readonly srcVs: VersionSet
+    readonly mode: 'fill_missing' | 'overwrite'
+    readonly dstVar: string
+    readonly srcRootName: string
+    readonly uri: string
+    readonly range: Range
+    readonly expression: string
+    readonly enclosingScope: string
+    readonly enclosingScopeKey: string
+    readonly conditional: boolean
+    readonly viaHelper?: string
 }
 
 export type VersionId = string
@@ -268,6 +346,8 @@ export type ValueVersionNode =
         readonly outputIndex: number
         readonly body: VersionSet
         readonly label: string
+        readonly lazyBinding?: CallBindingFrame
+        readonly callerForwardInputs?: VersionSet
     }
     | {
         readonly kind: 'branch_join'
@@ -320,7 +400,7 @@ export type ValueVersionNode =
         readonly reason: string
     }
 
-interface NodeTaint {
+export interface NodeTaint {
     readonly uri: string
     readonly range: Range
     readonly expression: string
@@ -399,6 +479,7 @@ export interface PendingStructMerge {
     readonly conditional: boolean
     readonly viaHelper?: string
     wasInstantiated: boolean
+    wasLazilyInstantiated?: boolean
 }
 
 export interface UnmodeledLoopTarget {
@@ -511,6 +592,10 @@ export const MAX_SAME_NODE_ACTIVE_STACK = 4
 export const MAX_SCOPE_UNROLL_STEPS = 256
 export const MAX_WORKSPACE_UNROLL_STEPS = 2_048
 export const MAX_SCOPE_LOOP_ITERS = 64
+export const EAGER_INSTANTIATE_NODE_LIMIT = 128
+export const MAX_TOTAL_EAGER_CLONE_NODES = 150_000
+export const MAX_LAZY_CALL_DEPTH = 32
+export const MAX_WORKSPACE_GRAPH_NODES = 1_000_000
 
 // ============================================================================
 // Path Utilities
@@ -630,8 +715,8 @@ export function rangeSpanSize (r: Range): number {
 // ============================================================================
 
 type VersionPathStep =
-    | { id: VersionId, path: readonly string[], dynamic: boolean }
-    | { id: VersionId, completedKey: string, previousDepth: number }
+    | { id: VersionId, path: readonly string[], dynamic: boolean, frame: SubstFrame | null }
+    | { activeKey: string, completedKey: string, previousDepth: number }
 
 /**
  * Walk value versions in depth-first order without using one call frame per assignment.
@@ -639,22 +724,23 @@ type VersionPathStep =
  */
 export class VersionPathStack {
     private readonly pending: VersionPathStep[] = []
-    private readonly activeCounts = new Map<VersionId, number>()
+    private readonly activeCounts = new Map<string, number>()
 
-    push (versions: VersionSet, path: readonly string[], dynamic = false): void {
+    push (versions: VersionSet, path: readonly string[], dynamic = false, frame: SubstFrame | null = null): void {
         if (versions.size === 0) return
         // Reverse each group to visit the versions in insertion order.
         const ids = Array.from(versions)
         for (let i = ids.length - 1; i >= 0; i--) {
-            this.pending.push({ id: ids[i], path, dynamic })
+            this.pending.push({ id: ids[i], path, dynamic, frame })
         }
     }
 
-    enter (id: VersionId, key: string): boolean {
-        const previousDepth = this.activeCounts.get(id) ?? 0
+    enter (id: VersionId, key: string, frame: SubstFrame | null = null): boolean {
+        const activeKey = frame == null ? id : `${id}|${frame.chainKey}`
+        const previousDepth = this.activeCounts.get(activeKey) ?? 0
         if (previousDepth >= MAX_SAME_NODE_ACTIVE_STACK) return false
-        this.activeCounts.set(id, previousDepth + 1)
-        this.pending.push({ id, completedKey: key, previousDepth })
+        this.activeCounts.set(activeKey, previousDepth + 1)
+        this.pending.push({ activeKey, completedKey: key, previousDepth })
         return true
     }
 
@@ -662,9 +748,9 @@ export class VersionPathStack {
         const step = this.pending.pop()
         if (step != null && 'completedKey' in step) {
             if (step.previousDepth === 0) {
-                this.activeCounts.delete(step.id)
+                this.activeCounts.delete(step.activeKey)
             } else {
-                this.activeCounts.set(step.id, step.previousDepth)
+                this.activeCounts.set(step.activeKey, step.previousDepth)
             }
         }
         return step
@@ -677,6 +763,7 @@ export class VersionGraph {
     readonly nodeTaints = new Map<VersionId, NodeTaint[]>()
     readonly paramNodes = new Map<string, VersionId>() // `${scopeKey}::param::${idx}` -> VersionId
     readonly paramIncomingArgs = new Map<VersionId, Set<VersionId>>()
+    readonly eagerParamIncomingArgs = new Map<VersionId, Set<VersionId>>()
     readonly primitiveArguments = new Set<VersionId>()
     readonly paramDefaultBranches = new Map<VersionId, { readonly scopeKey: string, readonly paramIndex: number, readonly defaultVs: VersionSet }>()
     readonly payloadParameters = new Set<VersionId>()
@@ -686,12 +773,18 @@ export class VersionGraph {
     readonly paramIncomingEdgeConditional = new Map<VersionId, Map<VersionId, boolean>>()
     readonly paramIncomingEdgeFromSpecializedOnly = new Map<VersionId, Map<VersionId, boolean>>()
     readonly symbolicOutputInstances = new Map<VersionId, Map<VersionId, boolean>>()
+    readonly lazyCallArgEdges = new Map<VersionId, LazyCallArgEdge[]>()
+    readonly lazyOutputCallReturns = new Map<VersionId, Map<VersionId, { readonly frameId: number, readonly isConditional: boolean }>>()
+    readonly mergeMetaById = new Map<VersionId, LazyMergeMeta>()
     readonly persistentNodes = new Map<string, VersionId>() // `${scopeKey}::pers::${varName}` -> VersionId
     // Most versions have one consumer. Allocate a set only when the value branches.
     private readonly forwardAdj = new Map<VersionId, VersionId | Set<VersionId>>()
     private readonly pathPresenceMemo = new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>()
     private readonly knownKeysMemo = new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>()
     private readonly projectNonScalarFalseMemo = new Set<string>()
+    private readonly hasParamDepCache = new Map<VersionId, boolean>()
+
+    constructor (readonly maxNodes: number = MAX_WORKSPACE_GRAPH_NODES) {}
 
     // A further fixed-point pass consumes only summaries and call edges.
     // Drop the previous graph before allocating the next set of instances.
@@ -699,7 +792,22 @@ export class VersionGraph {
         this.nodes.clear()
         this.forwardAdj.clear()
         this.nodeTaints.clear()
+        this.paramNodes.clear()
+        this.paramIncomingArgs.clear()
+        this.eagerParamIncomingArgs.clear()
+        this.primitiveArguments.clear()
         this.paramDefaultBranches.clear()
+        this.payloadParameters.clear()
+        this.dictionaryMembers.clear()
+        this.recursiveVisits.clear()
+        this.excludedKeys.clear()
+        this.paramIncomingEdgeConditional.clear()
+        this.paramIncomingEdgeFromSpecializedOnly.clear()
+        this.symbolicOutputInstances.clear()
+        this.lazyCallArgEdges.clear()
+        this.lazyOutputCallReturns.clear()
+        this.mergeMetaById.clear()
+        this.persistentNodes.clear()
         this.clearQueryCaches()
     }
 
@@ -712,6 +820,9 @@ export class VersionGraph {
         }
         if (this.projectNonScalarFalseMemo.size > 0) {
             this.projectNonScalarFalseMemo.clear()
+        }
+        if (this.hasParamDepCache.size > 0) {
+            this.hasParamDepCache.clear()
         }
     }
 
@@ -737,6 +848,9 @@ export class VersionGraph {
     addNode (node: ValueVersionNode): VersionId {
         if (this.frozen) {
             throw new Error(`Cannot mutate frozen VersionGraph by adding node "${node.id}".`)
+        }
+        if (this.nodes.size >= this.maxNodes) {
+            throw new GraphNodeBudgetExceededError(this.nodes.size, this.maxNodes)
         }
         this.nodes.set(node.id, node)
         this.indexNodeEdges(node)
@@ -768,20 +882,61 @@ export class VersionGraph {
     }
 
     cellLayout (versions: VersionSet): CellLayout | undefined {
-        const value = this.singleValue(versions)
-        return value?.kind === 'unknown' ? value.cell : undefined
+        const res = this.singleValueWithFrame(versions, null)
+        if (res?.node.kind !== 'unknown' || res.node.cell == null) return undefined
+        if (res.frame != null && res.node.cell.slots.some(slot => this.hasParamDependency(slot, null))) {
+            return undefined
+        }
+        return res.node.cell
     }
 
     singleValue (versions: VersionSet): ValueVersionNode | undefined {
-        const seen = new Set<VersionId>()
+        const res = this.singleValueWithFrame(versions, null)
+        return res?.frame == null ? res?.node : undefined
+    }
+
+    /**
+     * Read-only single-node inspection that traverses through lazy `call_return` frames
+     * and resolves `param` / `paramDefaultBranches` without detaching the active frame.
+     */
+    singleValueWithFrame (
+        versions: VersionSet,
+        initialFrame: SubstFrame | null = null
+    ): { readonly node: ValueVersionNode, readonly frame: SubstFrame | null } | undefined {
+        const seen = new Set<string>()
+        let frame = initialFrame
         while (versions.size === 1) {
             const id: VersionId = versions.values().next().value as VersionId
-            if (seen.has(id)) break
-            seen.add(id)
+            const key = frame == null ? id : `${id}|${frame.chainKey}`
+            if (seen.has(key)) break
+            seen.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                versions = defRes.versions
+                frame = defRes.nextFrame
+                continue
+            }
             const node = this.nodes.get(id)
-            if (node?.kind === 'copy') versions = node.from
-            else if (node?.kind === 'call_return') versions = node.body
-            else return node
+            if (node == null) return undefined
+            if (node.kind === 'copy') {
+                versions = node.from
+            } else if (node.kind === 'call_return') {
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return undefined
+                    frame = pushSubstFrame(frame, node.lazyBinding)
+                }
+                versions = node.body
+            } else if (node.kind === 'param') {
+                const pRes = this.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    versions = pRes.versions
+                    frame = pRes.nextFrame
+                } else {
+                    return { node, frame }
+                }
+            } else {
+                return { node, frame }
+            }
         }
         return undefined
     }
@@ -789,19 +944,29 @@ export class VersionGraph {
     /** Join possible payloads from a preallocated cell, without treating a
      * missing element or the allocation itself as a struct producer. */
     cellContents (versions: VersionSet): VersionSet | undefined {
-        const pending = [...versions]
-        const seen = new Set<VersionId>()
+        const pending: Array<{ readonly id: VersionId, readonly inLazy: boolean }> =
+            Array.from(versions, id => ({ id, inLazy: false }))
+        const seen = new Set<string>()
         const values = new Set<VersionId>()
         while (pending.length > 0) {
-            const id = pending.pop() as VersionId
-            if (seen.has(id)) continue
-            seen.add(id)
+            const { id, inLazy } = pending.pop() as { readonly id: VersionId, readonly inLazy: boolean }
+            const key = `${id}|${inLazy ? '1' : '0'}`
+            if (seen.has(key)) continue
+            seen.add(key)
             const node = this.nodes.get(id)
-            if (node?.kind === 'copy') pending.push(...node.from)
-            else if (node?.kind === 'call_return') pending.push(...node.body)
-            else if (node?.kind === 'branch_join') {
-                for (const branch of node.branches) pending.push(...branch)
+            if (node?.kind === 'copy') {
+                for (const f of node.from) pending.push({ id: f, inLazy })
+            } else if (node?.kind === 'call_return') {
+                const nextLazy = inLazy || node.lazyBinding != null
+                for (const b of node.body) pending.push({ id: b, inLazy: nextLazy })
+            } else if (node?.kind === 'branch_join') {
+                for (const branch of node.branches) {
+                    for (const b of branch) pending.push({ id: b, inLazy })
+                }
             } else if (node?.kind === 'unknown' && node.elements != null) {
+                if (inLazy && this.hasParamDependency(node.elements, null)) {
+                    return undefined
+                }
                 for (const v of node.elements) values.add(v)
             } else return undefined
         }
@@ -810,79 +975,230 @@ export class VersionGraph {
 
     /** Read a linear cell subscript in each returning branch, in MATLAB column order. */
     cellElement (versions: VersionSet, index: number): VersionSet | undefined {
-        const pending = [...versions]
-        const seen = new Set<VersionId>()
+        const res = this.cellElementWithFrame(versions, index, null)
+        if (res == null) return undefined
+        if (res.frame != null && this.hasParamDependency(res.versions, null)) {
+            return undefined
+        }
+        return res.versions
+    }
+
+    cellElementWithFrame (
+        versions: VersionSet,
+        index: number,
+        initialFrame: SubstFrame | null = null
+    ): { readonly versions: VersionSet, readonly frame: SubstFrame | null } | undefined {
+        const pending: Array<{ readonly id: VersionId, readonly frame: SubstFrame | null }> =
+            Array.from(versions, id => ({ id, frame: initialFrame }))
+        const seen = new Set<string>()
         const values = new Set<VersionId>()
         let found = false
+        let resultFrame: SubstFrame | null | undefined
         while (pending.length > 0) {
-            const id = pending.pop() as VersionId
-            if (seen.has(id)) continue
-            seen.add(id)
+            const { id, frame } = pending.pop() as { readonly id: VersionId, readonly frame: SubstFrame | null }
+            const key = frame == null ? id : `${id}|${frame.chainKey}`
+            if (seen.has(key)) continue
+            seen.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                for (const v of defRes.versions) pending.push({ id: v, frame: defRes.nextFrame })
+                continue
+            }
             const node = this.nodes.get(id)
-            if (node?.kind === 'copy') pending.push(...node.from)
-            else if (node?.kind === 'call_return') pending.push(...node.body)
-            else if (node?.kind === 'branch_join') {
-                for (const branch of node.branches) pending.push(...branch)
+            if (node?.kind === 'copy') {
+                for (const f of node.from) pending.push({ id: f, frame })
+            } else if (node?.kind === 'call_return') {
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return undefined
+                    const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                    for (const b of node.body) pending.push({ id: b, frame: nextFrame })
+                } else {
+                    for (const b of node.body) pending.push({ id: b, frame })
+                }
+            } else if (node?.kind === 'param') {
+                const pRes = this.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    for (const v of pRes.versions) pending.push({ id: v, frame: pRes.nextFrame })
+                } else {
+                    return undefined
+                }
+            } else if (node?.kind === 'branch_join') {
+                for (const branch of node.branches) {
+                    for (const b of branch) pending.push({ id: b, frame })
+                }
             } else if (node?.kind === 'unknown' && node.cell != null) {
                 const { rows, columns, slots } = node.cell
                 if (index < 0 || index >= slots.length) continue
                 const slot = slots[(index % rows) * columns + Math.floor(index / rows)]
+                if (resultFrame === undefined) {
+                    resultFrame = frame
+                } else if ((resultFrame?.chainKey ?? '') !== (frame?.chainKey ?? '')) {
+                    // Branches extracted slots from distinct lazy frames; remain conservative.
+                    return undefined
+                }
                 found = true
                 for (const v of slot) values.add(v)
             } else return undefined
         }
-        return found ? values : undefined
+        return found ? { versions: values, frame: resultFrame ?? null } : undefined
+    }
+
+    resolveParamDefaultInFrame (
+        id: VersionId,
+        frame: SubstFrame | null
+    ): { readonly versions: VersionSet, readonly nextFrame: SubstFrame | null } | null {
+        if (frame == null) return null
+        const defaultSpec = this.paramDefaultBranches.get(id)
+        if (defaultSpec == null || defaultSpec.scopeKey !== frame.binding.calleeScopeKey) {
+            return null
+        }
+        const isOmitted = defaultSpec.paramIndex >= frame.binding.callerArgs.length ||
+            frame.binding.omittedArgIndices?.has(defaultSpec.paramIndex) === true
+        if (isOmitted) {
+            return { versions: defaultSpec.defaultVs, nextFrame: frame }
+        }
+        return { versions: frame.binding.callerArgs[defaultSpec.paramIndex], nextFrame: frame.parent }
+    }
+
+    resolveParamInFrame (
+        node: Extract<ValueVersionNode, { readonly kind: 'param' }>,
+        frame: SubstFrame | null
+    ): { readonly kind: 'supplied', readonly versions: VersionSet, readonly nextFrame: SubstFrame | null }
+        | { readonly kind: 'omitted', readonly uri: string, readonly range: Range, readonly reason: string }
+        | { readonly kind: 'unmatched' } {
+        if (frame == null || node.scopeKey !== frame.binding.calleeScopeKey) {
+            return { kind: 'unmatched' }
+        }
+        const isOmitted = node.paramIndex >= frame.binding.callerArgs.length ||
+            frame.binding.omittedArgIndices?.has(node.paramIndex) === true
+        if (isOmitted) {
+            return {
+                kind: 'omitted',
+                uri: frame.binding.callSiteUri,
+                range: frame.binding.callSiteRange,
+                reason: `Missing argument #${node.paramIndex + 1} at call site.`
+            }
+        }
+        return {
+            kind: 'supplied',
+            versions: frame.binding.callerArgs[node.paramIndex],
+            nextFrame: frame.parent
+        }
+    }
+
+    isResolvedScalarStructLiteral (
+        node: Extract<ValueVersionNode, { readonly kind: 'struct_literal' }>,
+        frame: SubstFrame | null
+    ): boolean {
+        if (node.shape === 'scalar') return true
+        if (node.shape !== 'unknown_cell' || node.checkAtCall == null || frame == null) return false
+        return node.checkAtCall.every(k => {
+            const ids = node.fields.get(k)
+            return ids != null && (ids.size === 0 || this.checkValue(ids, [], false, this.finalScopes, new Set(), frame))
+        })
+    }
+
+    shouldSuppressNodeTaint (
+        node: ValueVersionNode | undefined,
+        taint: NodeTaint,
+        frame: SubstFrame | null
+    ): boolean {
+        return node?.kind === 'struct_literal' &&
+            taint.kind === 'non_scalar_indexing' &&
+            taint.range === node.range &&
+            this.isResolvedScalarStructLiteral(node, frame)
+    }
+
+    resolveCellSlotInFrame (
+        node: Extract<ValueVersionNode, { readonly kind: 'unknown' }>,
+        frame: SubstFrame | null
+    ): { readonly versions: VersionSet, readonly frame: SubstFrame | null } | undefined {
+        if (node.cellSlot == null || frame == null || node.inputVersions.size === 0) {
+            return undefined
+        }
+        return this.cellElementWithFrame(node.inputVersions, node.cellSlot, frame)
     }
 
     /** A struct used as a value argument to struct() does not expand the constructor.
      * A cell, an unknown parameter or a result with no known origin can expand it. */
-    isNonCellValue (versions: VersionSet, localScopes?: ReadonlyMap<string, BoundScopeFieldIR>): boolean {
-        return this.checkValue(versions, [], false, localScopes ?? this.finalScopes)
+    isNonCellValue (
+        versions: VersionSet,
+        localScopes?: ReadonlyMap<string, BoundScopeFieldIR>,
+        frame: SubstFrame | null = null
+    ): boolean {
+        return this.checkValue(versions, [], false, localScopes ?? this.finalScopes, new Set(), frame)
     }
 
     private finalScopes?: ReadonlyMap<string, BoundScopeFieldIR>
 
-    isPrimitiveField (versions: VersionSet, path: readonly string[]): boolean {
-        return this.checkValue(versions, path, true, this.finalScopes)
+    isPrimitiveField (versions: VersionSet, path: readonly string[], frame: SubstFrame | null = null): boolean {
+        return this.checkValue(versions, path, true, this.finalScopes, new Set(), frame)
     }
 
     private checkValue (
-        versions: VersionSet, prefix: readonly string[], primitive: boolean, localScopes?: ReadonlyMap<string, BoundScopeFieldIR>,
-        seen = new Set<string>()
+        versions: VersionSet,
+        prefix: readonly string[],
+        primitive: boolean,
+        localScopes?: ReadonlyMap<string, BoundScopeFieldIR>,
+        seen = new Set<string>(),
+        initialFrame: SubstFrame | null = null
     ): boolean {
         if (versions.size === 0) return false
         const pending = new VersionPathStack()
         const active = new Set<string>()
-        pending.push(versions, prefix)
+        pending.push(versions, prefix, false, initialFrame)
         for (let step = pending.pop(); step != null; step = pending.pop()) {
             if ('completedKey' in step) {
                 active.delete(step.completedKey)
                 seen.add(step.completedKey)
                 continue
             }
-            const { id, path } = step
-            const key = id + '|' + pathToKey(path)
+            const { id, path, frame } = step
+            const frameKey = frame == null ? '' : frame.chainKey
+            const key = frameKey.length === 0 ? `${id}|${pathToKey(path)}` : `${id}|${frameKey}|${pathToKey(path)}`
             if (seen.has(key)) continue
-            if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || active.has(key) || !pending.enter(id, key)) return false
+            if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || active.has(key) || !pending.enter(id, key, frame)) return false
             active.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                if (defRes.versions.size === 0) continue
+                pending.push(defRes.versions, path, false, defRes.nextFrame)
+                continue
+            }
             const node = this.nodes.get(id)
             if (node?.kind === 'copy') {
                 if (!primitive && node.structPaths?.has(pathToKey(path)) === true) continue
-                pending.push(node.from, path)
-            } else if (node?.kind === 'call_return' && node.body.size > 0) pending.push(node.body, path)
-            // Versions include cells and unknown values. An absent branch
-            // either supplies a primitive or cannot return this output.
-            else if (node?.kind === 'branch_join' && node.unmodeledAlternative !== true) {
-                for (const branch of node.branches) pending.push(branch, path)
-            } else if (node?.kind === 'param' && (localScopes != null || this.payloadParameters.has(id))) {
-                const scope = localScopes?.get(node.scopeKey)
-                // This proof covers the indexed workspace. Unbound formals remain open.
-                if (!this.payloadParameters.has(id) && (scope == null || scope.hasCallerWorkspaceMutation || scope.isScriptGlobal)) return false
-                const args = this.paramIncomingArgs.get(id)
-                if (args == null || args.size === 0) {
-                    if (!this.primitiveArguments.has(id)) return false
-                } else pending.push(args, path)
-            } else if (node?.kind === 'project') pending.push(node.base, [...node.prefix, ...path])
+                pending.push(node.from, path, false, frame)
+            } else if (node?.kind === 'call_return' && node.body.size > 0) {
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return false
+                    pending.push(node.body, path, false, pushSubstFrame(frame, node.lazyBinding))
+                } else {
+                    pending.push(node.body, path, false, frame)
+                }
+            } else if (node?.kind === 'branch_join' && node.unmodeledAlternative !== true) {
+                // Versions include cells and unknown values. An absent branch
+                // either supplies a primitive or cannot return this output.
+                for (const branch of node.branches) pending.push(branch, path, false, frame)
+            } else if (node?.kind === 'param') {
+                const pRes = this.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    if (pRes.versions.size === 0) continue
+                    pending.push(pRes.versions, path, false, pRes.nextFrame)
+                } else if (pRes.kind === 'omitted') {
+                    return false
+                } else if (localScopes != null || this.payloadParameters.has(id)) {
+                    const scope = localScopes?.get(node.scopeKey)
+                    // This proof covers the indexed workspace. Unbound formals remain open.
+                    if (!this.payloadParameters.has(id) && (scope == null || scope.hasCallerWorkspaceMutation || scope.isScriptGlobal)) return false
+                    const args = this.paramIncomingArgs.get(id)
+                    if (args == null || args.size === 0) {
+                        if (!this.primitiveArguments.has(id)) return false
+                    } else pending.push(args, path, false, null)
+                } else {
+                    return false
+                }
+            } else if (node?.kind === 'project') pending.push(node.base, [...node.prefix, ...path], false, frame)
             else if (node?.kind === 'struct_literal') {
                 if (path.length === 0) {
                     if (primitive) return false
@@ -896,7 +1212,7 @@ export class VersionGraph {
                     if (!primitive && node.closedKeys === true) continue
                     return false
                 }
-                pending.push(field, path.slice(1))
+                pending.push(field, path.slice(1), false, frame)
             } else if (node?.kind === 'write' || node?.kind === 'kill') {
                 if (path.length === 0) {
                     if (primitive) return false
@@ -907,18 +1223,28 @@ export class VersionGraph {
                         if (primitive) return false
                         continue
                     }
-                    pending.push(node.rhs, path.slice(node.path.length))
-                } else if (!isPathPrefix(path, node.path)) pending.push(node.prev, path)
+                    pending.push(node.rhs, path.slice(node.path.length), false, frame)
+                } else if (!isPathPrefix(path, node.path)) pending.push(node.prev, path, false, frame)
                 else if (primitive) return false
             } else if (node?.kind === 'dynamic_write' && !pathScopeOverlaps(node.pathScope, path)) {
-                pending.push(node.prev, path)
+                pending.push(node.prev, path, false, frame)
+            } else if (node?.kind === 'unknown' && node.cellSlot != null && frame != null) {
+                const slotRes = this.resolveCellSlotInFrame(node, frame)
+                if (slotRes != null) {
+                    if (slotRes.versions.size === 0) continue
+                    pending.push(slotRes.versions, path, false, slotRes.frame)
+                } else if (!primitive && node.elementTransfer === 'read' && node.inputVersions.size > 0) {
+                    pending.push(node.inputVersions, ['{}', ...path], false, frame)
+                } else {
+                    return false
+                }
             } else if (!primitive && node?.kind === 'unknown' && node.elementTransfer === 'read' && node.inputVersions.size > 0) {
-                pending.push(node.inputVersions, ['{}', ...path])
+                pending.push(node.inputVersions, ['{}', ...path], false, frame)
             } else if (!primitive && node?.kind === 'unknown' && node.cell != null && path[0] === '{}') {
-                for (const slot of node.cell.slots) pending.push(slot, path.slice(1))
+                for (const slot of node.cell.slots) pending.push(slot, path.slice(1), false, frame)
             } else if (node?.kind === 'unknown' && node.container != null && path.length === 0) {
                 // Parenthesis indexing preserves the class of an array.
-                pending.push(node.container, [])
+                pending.push(node.container, [], false, frame)
             } else if (node?.kind === 'unknown' && node.stream === true && path.length === 1 &&
                 ['State', 'Seed', 'FullPrecision', 'Type', 'NormalTransform', 'Antithetic', 'Substream'].includes(path[0])) {
                 continue
@@ -987,8 +1313,17 @@ export class VersionGraph {
                 }
                 break
             case 'call_return':
-                for (const b of node.body) {
-                    this.addEdge(b, node.id)
+                if (node.lazyBinding != null) {
+                    // Omit symOut -> lazyRetId from forwardAdj so callers stay strictly isolated via FwdCallStack.
+                    if (node.callerForwardInputs != null) {
+                        for (const c of node.callerForwardInputs) {
+                            this.addEdge(c, node.id)
+                        }
+                    }
+                } else {
+                    for (const b of node.body) {
+                        this.addEdge(b, node.id)
+                    }
                 }
                 break
             case 'branch_join':
@@ -1102,6 +1437,269 @@ export class VersionGraph {
         return this.paramIncomingEdgeFromSpecializedOnly.get(paramId)?.get(argId) === true
     }
 
+    linkEagerCallArgToParam (paramId: VersionId, argVersions: VersionSet): void {
+        let incoming = this.eagerParamIncomingArgs.get(paramId)
+        if (incoming == null) {
+            incoming = new Set()
+            this.eagerParamIncomingArgs.set(paramId, incoming)
+        }
+        for (const v of argVersions) {
+            incoming.add(v)
+        }
+    }
+
+    addLazyCallArgEdge (argVersions: VersionSet, edge: LazyCallArgEdge): void {
+        for (const v of argVersions) {
+            let list = this.lazyCallArgEdges.get(v)
+            if (list == null) {
+                list = []
+                this.lazyCallArgEdges.set(v, list)
+            }
+            const dup = list.some(e =>
+                e.frame.frameId === edge.frame.frameId &&
+                e.paramId === edge.paramId &&
+                e.isConditional === edge.isConditional &&
+                e.specializedOnly === edge.specializedOnly
+            )
+            if (!dup) {
+                list.push(edge)
+            }
+        }
+    }
+
+    addLazyOutputCallReturn (origIds: VersionSet, retId: VersionId, frameId: number, isConditional: boolean): void {
+        for (const origId of origIds) {
+            let map = this.lazyOutputCallReturns.get(origId)
+            if (map == null) {
+                map = new Map()
+                this.lazyOutputCallReturns.set(origId, map)
+            }
+            const prev = map.get(retId)
+            const nextCond = prev == null ? isConditional : (prev.isConditional && isConditional)
+            if (prev == null || prev.isConditional !== nextCond) {
+                map.set(retId, { frameId, isConditional: nextCond })
+            }
+        }
+    }
+
+    /**
+     * Counts reachable nodes from `roots`, stopping at `limit + 1`.
+     * Immediately returns `limit + 1` upon encountering any lazy `call_return` so
+     * eager callers never wrap and fail to substitute a lazy child binding.
+     */
+    countReachable (roots: VersionSet, limit: number): number {
+        if (roots.size === 0) return 0
+        const seen = new Set<VersionId>()
+        const stack: VersionId[] = [...roots]
+        while (stack.length > 0) {
+            const id = stack.pop() as VersionId
+            if (seen.has(id)) continue
+            seen.add(id)
+            if (seen.size > limit) return limit + 1
+            const node = this.nodes.get(id)
+            if (node == null) continue
+            switch (node.kind) {
+                case 'copy':
+                    for (const f of node.from) stack.push(f)
+                    break
+                case 'project':
+                case 'dynamic_project':
+                    for (const b of node.base) stack.push(b)
+                    break
+                case 'write':
+                    for (const p of node.prev) stack.push(p)
+                    for (const r of node.rhs) stack.push(r)
+                    break
+                case 'kill':
+                case 'dynamic_kill':
+                    for (const p of node.prev) stack.push(p)
+                    break
+                case 'dynamic_write':
+                    for (const p of node.prev) stack.push(p)
+                    for (const s of node.sourceVersions) stack.push(s)
+                    break
+                case 'branch_join':
+                    for (const br of node.branches) {
+                        for (const b of br) stack.push(b)
+                    }
+                    break
+                case 'merge':
+                    for (const d of node.dst) stack.push(d)
+                    for (const s of node.src) stack.push(s)
+                    break
+                case 'struct_literal':
+                    for (const fv of node.fields.values()) {
+                        for (const f of fv) stack.push(f)
+                    }
+                    break
+                case 'call_return':
+                    if (node.lazyBinding != null) {
+                        return limit + 1
+                    }
+                    for (const b of node.body) stack.push(b)
+                    break
+                case 'persistent':
+                    for (const i of node.init) stack.push(i)
+                    break
+                case 'unknown':
+                    for (const i of node.inputVersions) stack.push(i)
+                    if (node.cell != null) {
+                        for (const sl of node.cell.slots) {
+                            for (const x of sl) stack.push(x)
+                        }
+                    }
+                    if (node.container != null) for (const x of node.container) stack.push(x)
+                    if (node.elements != null) for (const x of node.elements) stack.push(x)
+                    if (node.payload != null) for (const x of node.payload) stack.push(x)
+                    if (node.missingNamesSource != null) {
+                        for (const x of node.missingNamesSource.dst) stack.push(x)
+                        for (const x of node.missingNamesSource.src) stack.push(x)
+                    }
+                    break
+                case 'param':
+                    break
+            }
+        }
+        return seen.size
+    }
+
+    collectReachableMergeIds (roots: VersionSet): readonly VersionId[] {
+        if (roots.size === 0) return []
+        const seen = new Set<VersionId>()
+        const merges: VersionId[] = []
+        const stack: VersionId[] = [...roots]
+        while (stack.length > 0) {
+            const id = stack.pop() as VersionId
+            if (seen.has(id)) continue
+            seen.add(id)
+            const node = this.nodes.get(id)
+            if (node == null) continue
+            switch (node.kind) {
+                case 'merge':
+                    merges.push(id)
+                    for (const d of node.dst) stack.push(d)
+                    for (const s of node.src) stack.push(s)
+                    break
+                case 'copy':
+                    for (const f of node.from) stack.push(f)
+                    break
+                case 'project':
+                case 'dynamic_project':
+                    for (const b of node.base) stack.push(b)
+                    break
+                case 'write':
+                    for (const p of node.prev) stack.push(p)
+                    for (const r of node.rhs) stack.push(r)
+                    break
+                case 'kill':
+                case 'dynamic_kill':
+                    for (const p of node.prev) stack.push(p)
+                    break
+                case 'dynamic_write':
+                    for (const p of node.prev) stack.push(p)
+                    for (const s of node.sourceVersions) stack.push(s)
+                    break
+                case 'branch_join':
+                    for (const br of node.branches) {
+                        for (const b of br) stack.push(b)
+                    }
+                    break
+                case 'struct_literal':
+                    for (const fv of node.fields.values()) {
+                        for (const f of fv) stack.push(f)
+                    }
+                    break
+                case 'call_return':
+                    for (const b of node.body) stack.push(b)
+                    break
+                case 'persistent':
+                    for (const i of node.init) stack.push(i)
+                    break
+                case 'unknown':
+                    for (const i of node.inputVersions) stack.push(i)
+                    if (node.cell != null) {
+                        for (const sl of node.cell.slots) {
+                            for (const x of sl) stack.push(x)
+                        }
+                    }
+                    if (node.container != null) for (const x of node.container) stack.push(x)
+                    if (node.elements != null) for (const x of node.elements) stack.push(x)
+                    if (node.payload != null) for (const x of node.payload) stack.push(x)
+                    if (node.missingNamesSource != null) {
+                        for (const x of node.missingNamesSource.dst) stack.push(x)
+                        for (const x of node.missingNamesSource.src) stack.push(x)
+                    }
+                    break
+                case 'param':
+                    break
+            }
+        }
+        return merges
+    }
+
+    /**
+     * Checks whether substituting `vs` under `initialFrame` can yield a non-empty VersionSet
+     * (matching the exact collapse conditions of eager `instantiateForCallSite`: supplied empty
+     * `param`, `paramDefaultBranches`, pruned `project`, and `unknown.cellSlot`).
+     */
+    canYieldNonEmpty (vs: VersionSet, initialFrame: SubstFrame | null): boolean {
+        if (vs.size === 0) return false
+        const stack: Array<{ readonly id: VersionId, readonly frame: SubstFrame | null }> =
+            Array.from(vs, id => ({ id, frame: initialFrame }))
+        const seen = new Set<string>()
+        while (stack.length > 0) {
+            const { id, frame } = stack.pop() as { readonly id: VersionId, readonly frame: SubstFrame | null }
+            const key = frame == null ? id : `${id}|${frame.chainKey}`
+            if (seen.has(key)) continue
+            seen.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                for (const v of defRes.versions) stack.push({ id: v, frame: defRes.nextFrame })
+                continue
+            }
+            const node = this.nodes.get(id)
+            if (node == null) continue
+            switch (node.kind) {
+                case 'param': {
+                    const pRes = this.resolveParamInFrame(node, frame)
+                    if (pRes.kind === 'supplied') {
+                        for (const v of pRes.versions) stack.push({ id: v, frame: pRes.nextFrame })
+                    } else {
+                        return true
+                    }
+                    break
+                }
+                case 'project':
+                    if (this.canProjectAsNonScalar(node.base, node.prefix, frame)) {
+                        return true
+                    }
+                    break
+                case 'unknown': {
+                    if (node.cellSlot != null && frame != null) {
+                        const slotRes = this.resolveCellSlotInFrame(node, frame)
+                        if (slotRes != null) {
+                            for (const v of slotRes.versions) stack.push({ id: v, frame: slotRes.frame })
+                            break
+                        }
+                    }
+                    return true
+                }
+                case 'call_return':
+                    if (node.lazyBinding != null) {
+                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return true
+                        const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                        for (const b of node.body) stack.push({ id: b, frame: nextFrame })
+                    } else {
+                        for (const b of node.body) stack.push({ id: b, frame })
+                    }
+                    break
+                default:
+                    return true
+            }
+        }
+        return false
+    }
+
     linkSymbolicOutputInstance (origId: VersionId, instId: VersionId, isConditional = false): void {
         let instMap = this.symbolicOutputInstances.get(origId)
         if (instMap == null) {
@@ -1118,26 +1716,31 @@ export class VersionGraph {
     getTopLevelKeyPresence (
         vs: VersionSet,
         key: string,
-        seen?: Set<string>
+        seen?: Set<string>,
+        frame: SubstFrame | null = null
     ): 'always' | 'conditional' | 'never' | 'unknown' {
-        return this.getPathPresence(vs, [key], seen)
+        return this.getPathPresence(vs, [key], seen, frame)
     }
 
     getPathPresence (
         vs: VersionSet,
         path: readonly string[],
-        seen?: Set<string>
+        seen?: Set<string>,
+        frame: SubstFrame | null = null
     ): 'always' | 'conditional' | 'never' | 'unknown' {
         const inProgress = seen ?? new Set<string>()
-        return this.getPathPresenceInner(vs, path, inProgress, new Map()).val
+        const localMemo = frame != null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : undefined
+        return this.getPathPresenceInner(vs, path, inProgress, new Map(), false, frame, localMemo).val
     }
 
     private getPathPresenceInner (
         vs: VersionSet,
         path: readonly string[],
         inProgress: Set<string>,
-        activeNodeCounts: Map<VersionId, number>,
-        witnessOnly = false
+        activeNodeCounts: Map<string, number>,
+        witnessOnly = false,
+        frame: SubstFrame | null = null,
+        localMemo?: Map<string, 'always' | 'conditional' | 'never' | 'unknown'>
     ): { readonly val: 'always' | 'conditional' | 'never' | 'unknown', readonly hitCycle: boolean } {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             return { val: 'unknown', hitCycle: true }
@@ -1170,19 +1773,41 @@ export class VersionGraph {
         }
 
         const pathKey = pathToKey(path)
+        const frameKey = frame == null ? '' : frame.chainKey
+        const memoStore = frame == null ? this.pathPresenceMemo : (localMemo ?? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>())
         const nodeOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
         let anyCycle = false
         for (const id of vs) {
-            const memoKey = (witnessOnly ? 'witness:' : '') + `${id}|${pathKey}`
-            const cached = this.pathPresenceMemo.get(memoKey)
+            const activeKey = frameKey.length === 0 ? id : `${id}|${frameKey}`
+            const memoKey = (witnessOnly ? 'witness:' : '') + `${activeKey}|${pathKey}`
+            const cached = memoStore.get(memoKey)
             if (cached != null) {
                 nodeOutcomes.push(cached)
                 continue
             }
-            const curStackCount = activeNodeCounts.get(id) ?? 0
+            const curStackCount = activeNodeCounts.get(activeKey) ?? 0
             if (inProgress.has(memoKey) || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
                 nodeOutcomes.push('unknown')
                 anyCycle = true
+                continue
+            }
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                inProgress.add(memoKey)
+                activeNodeCounts.set(activeKey, curStackCount + 1)
+                let defVal: 'always' | 'conditional' | 'never' | 'unknown' = 'never'
+                let defCycle = false
+                try {
+                    const sub = this.getPathPresenceInner(defRes.versions, path, inProgress, activeNodeCounts, witnessOnly, defRes.nextFrame, memoStore)
+                    defVal = sub.val
+                    defCycle = sub.hitCycle
+                } finally {
+                    inProgress.delete(memoKey)
+                    popActiveNode(activeNodeCounts, activeKey, curStackCount)
+                }
+                if (!defCycle) memoStore.set(memoKey, defVal)
+                else anyCycle = true
+                nodeOutcomes.push(defVal)
                 continue
             }
             const node = this.nodes.get(id)
@@ -1196,21 +1821,22 @@ export class VersionGraph {
                 t.onlyForScopeKey == null &&
                 (t.role === 'producer' || t.role === 'all') &&
                 pathScopeOverlaps(t.pathScope, path) &&
-                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind)
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind) &&
+                !this.shouldSuppressNodeTaint(node, t, frame)
             ) === true) {
-                this.pathPresenceMemo.set(memoKey, 'unknown')
+                memoStore.set(memoKey, 'unknown')
                 nodeOutcomes.push('unknown')
                 continue
             }
 
             inProgress.add(memoKey)
-            activeNodeCounts.set(id, curStackCount + 1)
+            activeNodeCounts.set(activeKey, curStackCount + 1)
             let nodeVal: 'always' | 'conditional' | 'never' | 'unknown' = 'unknown'
             let nodeCycle = false
             try {
                 switch (node.kind) {
                     case 'struct_literal': {
-                        if (node.shape !== 'scalar') {
+                        if (!this.isResolvedScalarStructLiteral(node, frame)) {
                             nodeVal = 'unknown'
                             break
                         }
@@ -1221,7 +1847,7 @@ export class VersionGraph {
                         } else if (path.length === 1) {
                             nodeVal = 'always'
                         } else {
-                            const sub = this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts, witnessOnly)
+                            const sub = this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -1231,11 +1857,11 @@ export class VersionGraph {
                         if (pathsEqual(node.path, path) || isPathPrefix(path, node.path)) {
                             nodeVal = 'always'
                         } else if (isPathPrefix(node.path, path)) {
-                            const sub = this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts, witnessOnly)
+                            const sub = this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
-                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly)
+                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -1245,34 +1871,47 @@ export class VersionGraph {
                         if (isPathPrefix(node.path, path)) {
                             nodeVal = 'never'
                         } else {
-                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly)
+                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
                         break
                     }
                     case 'copy': {
-                        const sub = this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts, witnessOnly)
+                        const sub = this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
                     }
                     case 'project': {
-                        const sub = this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts, witnessOnly)
+                        const sub = this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
                     }
                     case 'call_return': {
-                        const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly)
-                        nodeVal = sub.val
-                        nodeCycle = sub.hitCycle
+                        if (node.lazyBinding != null) {
+                            if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                                nodeVal = 'unknown'
+                                nodeCycle = true
+                                break
+                            }
+                            const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                            const nextMemo = frame == null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : memoStore
+                            const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly, nextFrame, nextMemo)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        } else {
+                            const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        }
                         break
                     }
                     case 'branch_join': {
                         const brOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
                         for (const br of node.branches) {
-                            const sub = this.getPathPresenceInner(br, path, inProgress, activeNodeCounts, witnessOnly)
+                            const sub = this.getPathPresenceInner(br, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             brOutcomes.push(sub.val)
                             if (sub.hitCycle) {
                                 nodeCycle = true
@@ -1286,8 +1925,8 @@ export class VersionGraph {
                     }
                     case 'merge': {
                         const topKey = path[0]
-                        const dTopRes = this.getPathPresenceInner(node.dst, [topKey], inProgress, activeNodeCounts)
-                        const sTopRes = this.getPathPresenceInner(node.src, [topKey], inProgress, activeNodeCounts)
+                        const dTopRes = this.getPathPresenceInner(node.dst, [topKey], inProgress, activeNodeCounts, false, frame, memoStore)
+                        const sTopRes = this.getPathPresenceInner(node.src, [topKey], inProgress, activeNodeCounts, false, frame, memoStore)
                         nodeCycle = dTopRes.hitCycle || sTopRes.hitCycle
                         const dTop = dTopRes.val
                         const sTop = sTopRes.val
@@ -1305,16 +1944,16 @@ export class VersionGraph {
                             const { primary, secondary } = getMergePrecedence(node)
                             const pTop = node.mode === 'fill_missing' ? dTop : sTop
                             if (pTop === 'always') {
-                                const sub = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly)
+                                const sub = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
                             } else if (pTop === 'never') {
-                                const sub = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly)
+                                const sub = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
                             } else if (pTop === 'conditional') {
-                                const subP = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly)
-                                const subS = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly)
+                                const subP = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                const subS = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = combineOutcomes([subP.val, subS.val])
                                 nodeCycle = nodeCycle || subP.hitCycle || subS.hitCycle
                             } else {
@@ -1325,7 +1964,7 @@ export class VersionGraph {
                     }
                     case 'persistent': {
                         if (node.mode === 'init_once') {
-                            const sub = this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts, witnessOnly)
+                            const sub = this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts, witnessOnly, null)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
@@ -1334,13 +1973,22 @@ export class VersionGraph {
                         break
                     }
                     case 'param': {
-                        const incoming = this.paramIncomingArgs.get(node.id)
-                        if (incoming != null && incoming.size > 0) {
-                            const sub = this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts, witnessOnly)
+                        const pRes = this.resolveParamInFrame(node, frame)
+                        if (pRes.kind === 'supplied') {
+                            const sub = this.getPathPresenceInner(pRes.versions, path, inProgress, activeNodeCounts, witnessOnly, pRes.nextFrame, pRes.nextFrame == null ? undefined : memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
-                        } else {
+                        } else if (pRes.kind === 'omitted') {
                             nodeVal = 'unknown'
+                        } else {
+                            const incoming = this.paramIncomingArgs.get(node.id)
+                            if (incoming != null && incoming.size > 0) {
+                                const sub = this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts, witnessOnly, null)
+                                nodeVal = sub.val
+                                nodeCycle = sub.hitCycle
+                            } else {
+                                nodeVal = 'unknown'
+                            }
                         }
                         break
                     }
@@ -1349,20 +1997,26 @@ export class VersionGraph {
                     case 'dynamic_project':
                         nodeVal = 'unknown'
                         break
-                    case 'unknown':
-                        if (node.cell != null || node.payload != null) {
-                            const sub = this.getPathPresenceInner(node.payload ?? node.inputVersions, path, inProgress, activeNodeCounts, witnessOnly)
+                    case 'unknown': {
+                        const slotRes = this.resolveCellSlotInFrame(node, frame)
+                        if (slotRes != null) {
+                            const sub = this.getPathPresenceInner(slotRes.versions, path, inProgress, activeNodeCounts, witnessOnly, slotRes.frame, slotRes.frame == null ? undefined : memoStore)
+                            nodeVal = sub.val
+                            nodeCycle = sub.hitCycle
+                        } else if (node.cell != null || node.payload != null) {
+                            const sub = this.getPathPresenceInner(node.payload ?? node.inputVersions, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else nodeVal = node.numericProduct === true ? 'never' : 'unknown'
                         break
+                    }
                 }
             } finally {
                 inProgress.delete(memoKey)
-                popActiveNode(activeNodeCounts, id, curStackCount)
+                popActiveNode(activeNodeCounts, activeKey, curStackCount)
             }
             if (!nodeCycle) {
-                this.pathPresenceMemo.set(memoKey, nodeVal)
+                memoStore.set(memoKey, nodeVal)
             } else {
                 anyCycle = true
             }
@@ -1418,69 +2072,99 @@ export class VersionGraph {
         }
     }
 
-    hasParamDependency (vs: VersionSet): boolean {
-        const seen = new Set<VersionId>()
-        const stack: VersionId[] = [...vs]
+    hasNodeParamDependency (id: VersionId): boolean {
+        const cached = this.hasParamDepCache.get(id)
+        if (cached != null) return cached
+        const dep = this.hasParamDependency(new Set([id]), null)
+        this.hasParamDepCache.set(id, dep)
+        return dep
+    }
+
+    hasParamDependency (vs: VersionSet, initialFrame: SubstFrame | null = null): boolean {
+        const seen = new Set<string>()
+        const stack: Array<{ readonly id: VersionId, readonly frame: SubstFrame | null }> =
+            Array.from(vs, id => ({ id, frame: initialFrame }))
         while (stack.length > 0) {
-            const id = stack.pop() as VersionId
-            if (seen.has(id)) {
+            const { id, frame } = stack.pop() as { readonly id: VersionId, readonly frame: SubstFrame | null }
+            const key = frame == null ? id : `${id}|${frame.chainKey}`
+            if (seen.has(key)) {
                 continue
             }
-            seen.add(id)
+            seen.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                for (const dep of defRes.versions) stack.push({ id: dep, frame: defRes.nextFrame })
+                continue
+            }
             const node = this.nodes.get(id)
             if (node == null) {
                 continue
             }
             switch (node.kind) {
-                case 'param':
-                    return true
+                case 'param': {
+                    const pRes = this.resolveParamInFrame(node, frame)
+                    if (pRes.kind === 'supplied') {
+                        for (const dep of pRes.versions) stack.push({ id: dep, frame: pRes.nextFrame })
+                    } else if (pRes.kind === 'omitted') {
+                        // Omitted argument yields unk_missing_arg (no param dependency)
+                    } else {
+                        return true
+                    }
+                    break
+                }
                 case 'copy':
-                    for (const dep of node.from) stack.push(dep)
+                    for (const dep of node.from) stack.push({ id: dep, frame })
                     break
                 case 'project':
                 case 'dynamic_project':
-                    for (const dep of node.base) stack.push(dep)
+                    for (const dep of node.base) stack.push({ id: dep, frame })
                     break
                 case 'write':
-                    for (const dep of node.prev) stack.push(dep)
-                    for (const dep of node.rhs) stack.push(dep)
+                    for (const dep of node.prev) stack.push({ id: dep, frame })
+                    for (const dep of node.rhs) stack.push({ id: dep, frame })
                     break
                 case 'kill':
                 case 'dynamic_kill':
-                    for (const dep of node.prev) stack.push(dep)
+                    for (const dep of node.prev) stack.push({ id: dep, frame })
                     break
                 case 'dynamic_write':
-                    for (const dep of node.prev) stack.push(dep)
-                    for (const dep of node.sourceVersions) stack.push(dep)
+                    for (const dep of node.prev) stack.push({ id: dep, frame })
+                    for (const dep of node.sourceVersions) stack.push({ id: dep, frame })
                     break
                 case 'struct_literal':
                     for (const fv of node.fields.values()) {
-                        for (const dep of fv) stack.push(dep)
+                        for (const dep of fv) stack.push({ id: dep, frame })
                     }
                     break
                 case 'call_return':
-                    for (const dep of node.body) stack.push(dep)
+                    if (node.lazyBinding != null) {
+                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return true
+                        const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                        for (const dep of node.body) stack.push({ id: dep, frame: nextFrame })
+                    } else {
+                        for (const dep of node.body) stack.push({ id: dep, frame })
+                    }
                     break
                 case 'branch_join':
                     for (const br of node.branches) {
-                        for (const dep of br) stack.push(dep)
+                        for (const dep of br) stack.push({ id: dep, frame })
                     }
                     break
                 case 'merge':
-                    for (const dep of node.dst) stack.push(dep)
-                    for (const dep of node.src) stack.push(dep)
+                    for (const dep of node.dst) stack.push({ id: dep, frame })
+                    for (const dep of node.src) stack.push({ id: dep, frame })
                     break
                 case 'persistent':
                     if (node.mode === 'mutated') return true
-                    for (const dep of node.init) stack.push(dep)
+                    for (const dep of node.init) stack.push({ id: dep, frame: null })
                     break
                 case 'unknown':
                     if (node.missingNamesSource != null) {
-                        for (const dep of node.missingNamesSource.dst) stack.push(dep)
-                        for (const dep of node.missingNamesSource.src) stack.push(dep)
+                        for (const dep of node.missingNamesSource.dst) stack.push({ id: dep, frame })
+                        for (const dep of node.missingNamesSource.src) stack.push({ id: dep, frame })
                     }
                     if (node.originClass !== 'independent_external_api') {
-                        for (const dep of node.inputVersions) stack.push(dep)
+                        for (const dep of node.inputVersions) stack.push({ id: dep, frame })
                     }
                     break
             }
@@ -1488,15 +2172,15 @@ export class VersionGraph {
         return false
     }
 
-    missingFieldNames (src: VersionSet, dst: VersionSet): string[] | undefined {
-        if (src.size === 0 || dst.size === 0 || this.hasParamDependency(src) || this.hasParamDependency(dst)) return
-        const source = this.collectKnownTopLevelKeys(src)
+    missingFieldNames (src: VersionSet, dst: VersionSet, frame: SubstFrame | null = null): string[] | undefined {
+        if (src.size === 0 || dst.size === 0 || this.hasParamDependency(src, frame) || this.hasParamDependency(dst, frame)) return
+        const source = this.collectKnownTopLevelKeys(src, [], undefined, frame)
         if (!source.isComplete) return
         const missing: string[] = []
         for (const key of source.keys) {
-            const presence = this.getTopLevelKeyPresence(dst, key)
+            const presence = this.getTopLevelKeyPresence(dst, key, undefined, frame)
             if (presence === 'always') continue
-            if (presence !== 'never' || this.getTopLevelKeyPresence(src, key) !== 'always') return
+            if (presence !== 'never' || this.getTopLevelKeyPresence(src, key, undefined, frame) !== 'always') return
             missing.push(key)
         }
         return missing
@@ -1505,10 +2189,12 @@ export class VersionGraph {
     collectKnownTopLevelKeys (
         vs: VersionSet,
         prefix: readonly string[] = [],
-        seen?: Set<string>
+        seen?: Set<string>,
+        frame: SubstFrame | null = null
     ): { readonly keys: Set<string>, readonly isComplete: boolean } {
         const inProgress = seen ?? new Set<string>()
-        const res = this.collectKnownTopLevelKeysInner(vs, prefix, inProgress, new Map())
+        const localMemo = frame != null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : undefined
+        const res = this.collectKnownTopLevelKeysInner(vs, prefix, inProgress, new Map(), frame, localMemo)
         return { keys: new Set(res.keys), isComplete: res.isComplete }
     }
 
@@ -1516,7 +2202,9 @@ export class VersionGraph {
         vs: VersionSet,
         prefix: readonly string[],
         inProgress: Set<string>,
-        activeNodeCounts: Map<VersionId, number>
+        activeNodeCounts: Map<string, number>,
+        frame: SubstFrame | null = null,
+        localMemo?: Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>
     ): { readonly keys: Set<string>, readonly isComplete: boolean, readonly hitCycle: boolean } {
         if (prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             return { keys: new Set(), isComplete: false, hitCycle: true }
@@ -1525,10 +2213,15 @@ export class VersionGraph {
         let isComplete = true
         let anyCycle = false
         const prefixKey = pathToKey(prefix)
+        const frameKey = frame == null ? '' : frame.chainKey
+        const memoStore = frame == null
+            ? this.knownKeysMemo
+            : (localMemo ?? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>())
 
         for (const id of vs) {
-            const visitKey = `${id}|${prefixKey}`
-            const cached = this.knownKeysMemo.get(visitKey)
+            const activeKey = frameKey.length === 0 ? id : `${id}|${frameKey}`
+            const visitKey = `${activeKey}|${prefixKey}`
+            const cached = memoStore.get(visitKey)
             if (cached != null) {
                 for (const k of cached.keys) {
                     keys.add(k)
@@ -1538,10 +2231,31 @@ export class VersionGraph {
                 }
                 continue
             }
-            const curStackCount = activeNodeCounts.get(id) ?? 0
+            const curStackCount = activeNodeCounts.get(activeKey) ?? 0
             if (inProgress.has(visitKey) || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
                 isComplete = false
                 anyCycle = true
+                continue
+            }
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                inProgress.add(visitKey)
+                activeNodeCounts.set(activeKey, curStackCount + 1)
+                let subRes: { readonly keys: Set<string>, readonly isComplete: boolean, readonly hitCycle: boolean } =
+                    { keys: new Set(), isComplete: true, hitCycle: false }
+                try {
+                    subRes = this.collectKnownTopLevelKeysInner(defRes.versions, prefix, inProgress, activeNodeCounts, defRes.nextFrame, defRes.nextFrame == null ? undefined : memoStore)
+                } finally {
+                    inProgress.delete(visitKey)
+                    popActiveNode(activeNodeCounts, activeKey, curStackCount)
+                }
+                if (!subRes.hitCycle) {
+                    memoStore.set(visitKey, { keys: subRes.keys, isComplete: subRes.isComplete })
+                } else {
+                    anyCycle = true
+                }
+                for (const k of subRes.keys) keys.add(k)
+                if (!subRes.isComplete) isComplete = false
                 continue
             }
             const node = this.nodes.get(id)
@@ -1558,13 +2272,14 @@ export class VersionGraph {
                 t.onlyForScopeKey == null &&
                 (t.role === 'producer' || t.role === 'all') &&
                 pathScopeOverlaps(t.pathScope, prefix) &&
-                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind)
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind) &&
+                !this.shouldSuppressNodeTaint(node, t, frame)
             ) === true) {
                 nodeComplete = false
             }
 
             inProgress.add(visitKey)
-            activeNodeCounts.set(id, curStackCount + 1)
+            activeNodeCounts.set(activeKey, curStackCount + 1)
             try {
                 const mergeSub = (sub: { readonly keys: ReadonlySet<string>, readonly isComplete: boolean, readonly hitCycle: boolean }): void => {
                     for (const k of sub.keys) {
@@ -1580,7 +2295,7 @@ export class VersionGraph {
 
                 switch (node.kind) {
                     case 'struct_literal': {
-                        if (node.shape !== 'scalar') {
+                        if (!this.isResolvedScalarStructLiteral(node, frame)) {
                             nodeComplete = false
                         }
                         if (prefix.length === 0) {
@@ -1590,24 +2305,24 @@ export class VersionGraph {
                         } else {
                             const child = node.fields.get(prefix[0])
                             if (child != null && child.size > 0) {
-                                mergeSub(this.collectKnownTopLevelKeysInner(child, prefix.slice(1), inProgress, activeNodeCounts))
+                                mergeSub(this.collectKnownTopLevelKeysInner(child, prefix.slice(1), inProgress, activeNodeCounts, frame, memoStore))
                             }
                         }
                         break
                     }
                     case 'write': {
                         if (pathsEqual(node.path, prefix)) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, [], inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, [], inProgress, activeNodeCounts, frame, memoStore))
                         } else if (isPathPrefix(node.path, prefix)) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts, frame, memoStore))
                         } else if (isPathPrefix(prefix, node.path)) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             const rel = node.path.slice(prefix.length)
                             if (rel.length > 0) {
                                 nodeKeys.add(rel[0])
                             }
                         } else {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     }
@@ -1616,7 +2331,7 @@ export class VersionGraph {
                             // Killed completely
                         } else if (isPathPrefix(prefix, node.path)) {
                             const rel = node.path.slice(prefix.length)
-                            const prevSub = this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts)
+                            const prevSub = this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore)
                             for (const k of prevSub.keys) {
                                 if (rel.length === 1 && rel[0] === k) {
                                     continue
@@ -1630,37 +2345,48 @@ export class VersionGraph {
                                 nodeCycle = true
                             }
                         } else {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     }
                     case 'copy':
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.from, prefix, inProgress, activeNodeCounts))
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.from, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         break
                     case 'project':
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts))
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts, frame, memoStore))
                         break
                     case 'call_return':
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts))
+                        if (node.lazyBinding != null) {
+                            if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                                nodeComplete = false
+                                nodeCycle = true
+                                break
+                            }
+                            const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                            const nextMemo = frame == null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : memoStore
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts, nextFrame, nextMemo))
+                        } else {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                        }
                         break
                     case 'branch_join':
                         for (const br of node.branches) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(br, prefix, inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(br, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     case 'merge': {
                         if (prefix.length === 0) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.dst, [], inProgress, activeNodeCounts))
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.src, [], inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.dst, [], inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.src, [], inProgress, activeNodeCounts, frame, memoStore))
                         } else {
                             const k = prefix[0]
                             const { primary, secondary } = getMergePrecedence(node)
-                            const pP = this.getTopLevelKeyPresence(primary, k)
+                            const pP = this.getTopLevelKeyPresence(primary, k, undefined, frame)
                             if (pP !== 'never') {
-                                mergeSub(this.collectKnownTopLevelKeysInner(primary, prefix, inProgress, activeNodeCounts))
+                                mergeSub(this.collectKnownTopLevelKeysInner(primary, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             }
                             if (pP !== 'always') {
-                                mergeSub(this.collectKnownTopLevelKeysInner(secondary, prefix, inProgress, activeNodeCounts))
+                                mergeSub(this.collectKnownTopLevelKeysInner(secondary, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             }
                             if (pP === 'unknown') {
                                 nodeComplete = false
@@ -1673,14 +2399,23 @@ export class VersionGraph {
                             nodeComplete = false
                             break
                         }
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.init, prefix, inProgress, activeNodeCounts))
+                        mergeSub(this.collectKnownTopLevelKeysInner(node.init, prefix, inProgress, activeNodeCounts, null))
                         break
                     case 'param': {
-                        const incoming = this.paramIncomingArgs.get(node.id)
-                        if (incoming != null && incoming.size > 0) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(incoming, prefix, inProgress, activeNodeCounts))
-                        } else {
+                        const pRes = this.resolveParamInFrame(node, frame)
+                        if (pRes.kind === 'supplied') {
+                            if (pRes.versions.size > 0) {
+                                mergeSub(this.collectKnownTopLevelKeysInner(pRes.versions, prefix, inProgress, activeNodeCounts, pRes.nextFrame, pRes.nextFrame == null ? undefined : memoStore))
+                            }
+                        } else if (pRes.kind === 'omitted') {
                             nodeComplete = false
+                        } else {
+                            const incoming = this.paramIncomingArgs.get(node.id)
+                            if (incoming != null && incoming.size > 0) {
+                                mergeSub(this.collectKnownTopLevelKeysInner(incoming, prefix, inProgress, activeNodeCounts, null))
+                            } else {
+                                nodeComplete = false
+                            }
                         }
                         break
                     }
@@ -1689,21 +2424,28 @@ export class VersionGraph {
                     case 'dynamic_project':
                         nodeComplete = false
                         if (node.kind !== 'dynamic_project') {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts))
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
-                    case 'unknown':
-                        if (node.cell != null || node.payload != null) mergeSub(this.collectKnownTopLevelKeysInner(node.payload ?? node.inputVersions, prefix, inProgress, activeNodeCounts))
-                        else nodeComplete = nodeComplete && node.numericProduct === true
+                    case 'unknown': {
+                        const slotRes = this.resolveCellSlotInFrame(node, frame)
+                        if (slotRes != null) {
+                            if (slotRes.versions.size > 0) {
+                                mergeSub(this.collectKnownTopLevelKeysInner(slotRes.versions, prefix, inProgress, activeNodeCounts, slotRes.frame, slotRes.frame == null ? undefined : memoStore))
+                            }
+                        } else if (node.cell != null || node.payload != null) {
+                            mergeSub(this.collectKnownTopLevelKeysInner(node.payload ?? node.inputVersions, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                        } else nodeComplete = nodeComplete && node.numericProduct === true
                         break
+                    }
                 }
             } finally {
                 inProgress.delete(visitKey)
-                popActiveNode(activeNodeCounts, id, curStackCount)
+                popActiveNode(activeNodeCounts, activeKey, curStackCount)
             }
 
             if (!nodeCycle) {
-                this.knownKeysMemo.set(visitKey, { keys: nodeKeys, isComplete: nodeComplete })
+                memoStore.set(visitKey, { keys: nodeKeys, isComplete: nodeComplete })
             } else {
                 anyCycle = true
             }
@@ -1744,77 +2486,109 @@ export class VersionGraph {
         }
     }
 
-    canProjectAsNonScalar (baseSet: VersionSet, prefix: readonly string[]): boolean {
+    canProjectAsNonScalar (baseSet: VersionSet, prefix: readonly string[], initialFrame: SubstFrame | null = null): boolean {
         const stack = new VersionPathStack()
         const inProgress = new Set<string>()
-        stack.push(baseSet, prefix)
+        const localFalseMemo = new Set<string>()
+        stack.push(baseSet, prefix, false, initialFrame)
         for (let step = stack.pop(); step != null; step = stack.pop()) {
             if ('completedKey' in step) {
                 // Only a fully checked subtree can establish a scalar result.
                 inProgress.delete(step.completedKey)
-                this.projectNonScalarFalseMemo.add(step.completedKey)
+                if (step.activeKey.includes('|')) localFalseMemo.add(step.completedKey)
+                else this.projectNonScalarFalseMemo.add(step.completedKey)
                 continue
             }
 
-            const { id, path } = step
+            const { id, path, frame } = step
             if (path.length === 0 || path.length > MAX_TRAVERSAL_PREFIX_DEPTH) return true
-            const key = `${id}|${pathToKey(path)}`
-            if (this.projectNonScalarFalseMemo.has(key)) continue
+            const frameKey = frame == null ? '' : frame.chainKey
+            const key = frameKey.length === 0 ? `${id}|${pathToKey(path)}` : `${id}|${frameKey}|${pathToKey(path)}`
+            if (frame == null ? this.projectNonScalarFalseMemo.has(key) : localFalseMemo.has(key)) continue
+            if (inProgress.has(key) || !stack.enter(id, key, frame)) return true
+            inProgress.add(key)
+
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                stack.push(defRes.versions, path, false, defRes.nextFrame)
+                continue
+            }
             const node = this.nodes.get(id)
             if (node == null) continue
-            if (inProgress.has(key) || !stack.enter(id, key)) return true
-            inProgress.add(key)
 
             switch (node.kind) {
                 case 'struct_literal': {
-                    if (node.shape !== 'scalar') return true
+                    if (!this.isResolvedScalarStructLiteral(node, frame)) return true
                     const child = node.fields.get(path[0])
-                    if (child != null) stack.push(child, path.slice(1))
+                    if (child != null) stack.push(child, path.slice(1), false, frame)
                     break
                 }
                 case 'write':
                     if (isPathPrefix(node.path, path)) {
-                        stack.push(node.rhs, path.slice(node.path.length))
+                        stack.push(node.rhs, path.slice(node.path.length), false, frame)
                     } else if (isPathPrefix(path, node.path)) {
                         return true
                     } else {
-                        stack.push(node.prev, path)
+                        stack.push(node.prev, path, false, frame)
                     }
                     break
                 case 'kill':
                     if (isPathPrefix(node.path, path)) break
                     if (isPathPrefix(path, node.path)) return true
-                    stack.push(node.prev, path)
+                    stack.push(node.prev, path, false, frame)
                     break
                 case 'copy':
-                    stack.push(node.from, path)
+                    stack.push(node.from, path, false, frame)
                     break
                 case 'project':
-                    stack.push(node.base, [...node.prefix, ...path])
+                    stack.push(node.base, [...node.prefix, ...path], false, frame)
                     break
                 case 'call_return':
-                    stack.push(node.body, path)
+                    if (node.lazyBinding != null) {
+                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return true
+                        stack.push(node.body, path, false, pushSubstFrame(frame, node.lazyBinding))
+                    } else {
+                        stack.push(node.body, path, false, frame)
+                    }
                     break
                 case 'branch_join':
-                    for (let i = node.branches.length - 1; i >= 0; i--) stack.push(node.branches[i], path)
+                    for (let i = node.branches.length - 1; i >= 0; i--) stack.push(node.branches[i], path, false, frame)
                     break
                 case 'merge':
                     // Symbolic summaries are still being built. Check both inputs independently of caller order.
-                    stack.push(node.src, path)
-                    stack.push(node.dst, path)
+                    stack.push(node.src, path, false, frame)
+                    stack.push(node.dst, path, false, frame)
                     break
                 case 'persistent':
                     if (node.mode === 'mutated') return true
-                    stack.push(node.init, path)
+                    stack.push(node.init, path, false, null)
                     break
                 case 'dynamic_write':
                     if (pathScopeOverlaps(node.pathScope, path)) return true
-                    stack.push(node.prev, path)
+                    stack.push(node.prev, path, false, frame)
                     break
-                case 'param':
+                case 'param': {
+                    const pRes = this.resolveParamInFrame(node, frame)
+                    if (pRes.kind === 'supplied') {
+                        if (pRes.versions.size > 0) {
+                            stack.push(pRes.versions, path, false, pRes.nextFrame)
+                        }
+                        break
+                    }
+                    return true
+                }
+                case 'unknown': {
+                    const slotRes = this.resolveCellSlotInFrame(node, frame)
+                    if (slotRes != null) {
+                        if (slotRes.versions.size > 0) {
+                            stack.push(slotRes.versions, path, false, slotRes.frame)
+                        }
+                        break
+                    }
+                    return true
+                }
                 case 'dynamic_kill':
                 case 'dynamic_project':
-                case 'unknown':
                     return true
             }
         }
@@ -2062,7 +2836,7 @@ export class VersionGraph {
             case 'call_return': {
                 const b = yield * bindInputs(node.body)
                 if (b.changed) {
-                    res = new Set([this.addNode({ ...node, id: this.allocId('ret_i'), callSiteId: `${callSiteId}>${node.callSiteId}`, body: b.set })])
+                    res = new Set([this.addNode({ ...node, id: this.allocId('ret_i'), body: b.set })])
                 }
                 break
             }

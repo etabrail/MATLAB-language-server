@@ -146,4 +146,48 @@ describe('PathResolver', () => {
         assert.strictEqual(res.uri, 'file://server/share/pkg/target.m')
         assert.ok(res.fsPath.startsWith('\\\\server\\share'))
     })
+
+    it('batch-resolves paths in one MVM call, populates cache for subsequent single lookups, and never caches per-item errors', async () => {
+        let batchCalls = 0
+        mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
+            if (fn === 'matlabls.handlers.navigation.resolveNamesToPaths') {
+                batchCalls += 1
+                const reqs = JSON.parse(args[0]) as Array<{ name: string, contextFile: string }>
+                const paths = reqs.map(r => r.name === 'aa.compile' ? 'C:\\repo\\+aa\\compile.m' : '')
+                const errors = reqs.map(r => r.name === 'badDir' ? 'MATLAB:cd:NonExistentFolder' : '')
+                return { result: [JSON.stringify({ paths, errors })] }
+            }
+            if (fn === 'matlabls.handlers.navigation.resolveNameToPath') {
+                return { result: ['C:\\repo\\recovered.m'] }
+            }
+            return { result: [] }
+        })
+
+        const out = await pathResolver.resolvePathsBatch([
+            { identifier: 'aa.compile', contextFileUri: 'file:///C:/repo/caller.m' },
+            { identifier: 'aa.compile', contextFileUri: 'file:///c%3A/repo/CALLER.m' },
+            { identifier: 'missingFn', contextFileUri: 'file:///C:/repo/caller.m' },
+            { identifier: 'badDir', contextFileUri: 'file:///C:/missing/caller.m' }
+        ])
+
+        assert.strictEqual(batchCalls, 1)
+        assert.strictEqual(out[0].status, 'resolved')
+        assert.deepStrictEqual(out[1], out[0])
+        assert.deepStrictEqual(out[2], { status: 'not_found' })
+        assert.strictEqual(out[3].status, 'error')
+
+        // Subsequent single lookups for resolved and not_found hit cache without calling resolveNameToPath
+        const singleHit = await pathResolver.resolvePathDetailed('aa.compile', 'file:///C:/repo/caller.m')
+        const singleNf = await pathResolver.resolvePathDetailed('missingFn', 'file:///C:/repo/caller.m')
+        assert.deepStrictEqual(singleHit, out[0])
+        assert.deepStrictEqual(singleNf, { status: 'not_found' })
+        const singleCallsBefore = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
+        assert.strictEqual(singleCallsBefore.length, 0)
+
+        // Error item was NOT cached, so retrying invokes single resolution
+        const retryErr = await pathResolver.resolvePathDetailed('badDir', 'file:///C:/missing/caller.m')
+        assert.strictEqual(retryErr.status, 'resolved')
+        const singleCallsAfter = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
+        assert.strictEqual(singleCallsAfter.length, 1)
+    })
 })

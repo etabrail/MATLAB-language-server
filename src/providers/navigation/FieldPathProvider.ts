@@ -2,6 +2,8 @@
 
 import * as crypto from 'crypto'
 import {
+    CancellationToken,
+    CancellationTokenSource,
     ErrorCodes,
     LSPErrorCodes,
     ResponseError,
@@ -27,6 +29,7 @@ import {
     makeUnsupportedResult,
     UnsupportedFieldAnalysis
 } from '../../indexing/FieldPathEngine'
+import { raceWithCancellation, throwIfTokenCancelled } from '../../indexing/FieldCancellation'
 import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -64,17 +67,34 @@ export interface FieldPathProviderDependencies {
     readonly workspaceIndexTimeoutMs?: number
 }
 
+interface LatestSolveEntry {
+    readonly key: string
+    readonly promise: Promise<CachedWorkspaceFieldSolve>
+    readonly cts?: CancellationTokenSource
+    activeWaiters: number
+    settled: boolean
+    cancelled: boolean
+    invalidated: boolean
+}
+
 class FieldPathProvider {
-    private latestSolve: { readonly key: string, readonly promise: Promise<CachedWorkspaceFieldSolve> } | null = null
+    private latestSolve: LatestSolveEntry | null = null
     private truncatedCacheKey: string | null = null
+    private budgetExceededCache: { readonly key: string, readonly reason: string } | null = null
     private cacheGeneration = 0
 
     constructor (private readonly deps: FieldPathProviderDependencies) {}
 
     invalidateCache (): void {
+        const inFlight = this.latestSolve
+        if (inFlight != null && !inFlight.settled) {
+            inFlight.invalidated = true
+            inFlight.cts?.cancel()
+        }
         this.cacheGeneration += 1
         this.latestSolve = null
         this.truncatedCacheKey = null
+        this.budgetExceededCache = null
     }
 
     private computeSnapshotSolveKey (
@@ -116,39 +136,120 @@ class FieldPathProvider {
 
     private async getOrBuildWorkspaceSolve (
         cacheKey: string,
-        solveOptions: Parameters<typeof buildWorkspaceFieldSolveCache>[0]
-    ): Promise<CachedWorkspaceFieldSolve | undefined> {
+        solveOptions: Parameters<typeof buildWorkspaceFieldSolveCache>[0],
+        callerToken?: CancellationToken
+    ): Promise<CachedWorkspaceFieldSolve | { readonly budgetExceededReason: string } | undefined> {
+        throwIfTokenCancelled(callerToken)
+        if (this.budgetExceededCache?.key === cacheKey) {
+            return { budgetExceededReason: this.budgetExceededCache.reason }
+        }
         if (this.truncatedCacheKey === cacheKey) {
             return undefined
         }
         const gen = this.cacheGeneration
         const current = this.latestSolve
-        if (current != null && current.key === cacheKey) {
-            const existing = await current.promise
-            return this.cacheGeneration === gen && !existing.hadResolverErrors && !existing.cursorMapTruncated ? existing : undefined
-        }
-        const promise = buildWorkspaceFieldSolveCache(solveOptions).then(
-            solved => {
-                if (this.cacheGeneration === gen && this.latestSolve?.promise === promise) {
-                    if (solved.cursorMapTruncated) {
-                        this.truncatedCacheKey = cacheKey
-                        this.latestSolve = null
-                    } else if (solved.hadResolverErrors) {
+        let entry: LatestSolveEntry
+        if (current != null && current.key === cacheKey && !current.cancelled && !current.invalidated) {
+            entry = current
+        } else {
+            const cts = new CancellationTokenSource()
+            const created: LatestSolveEntry = {
+                key: cacheKey,
+                promise: undefined as unknown as Promise<CachedWorkspaceFieldSolve>,
+                cts,
+                activeWaiters: 0,
+                settled: false,
+                cancelled: false,
+                invalidated: false
+            }
+            const promise = buildWorkspaceFieldSolveCache({
+                ...solveOptions,
+                cancellationToken: cts.token
+            }).then(
+                solved => {
+                    created.settled = true
+                    cts.dispose()
+                    if (this.cacheGeneration === gen && this.latestSolve === created) {
+                        if (solved.budgetExceededReason != null) {
+                            this.budgetExceededCache = { key: cacheKey, reason: solved.budgetExceededReason }
+                            this.latestSolve = null
+                        } else if (solved.cursorMapTruncated) {
+                            this.truncatedCacheKey = cacheKey
+                            this.latestSolve = null
+                        } else if (solved.hadResolverErrors) {
+                            this.latestSolve = null
+                        }
+                    }
+                    return solved
+                },
+                err => {
+                    created.settled = true
+                    cts.dispose()
+                    if (this.latestSolve === created) {
                         this.latestSolve = null
                     }
+                    throw err
                 }
-                return solved
-            },
-            err => {
-                if (this.latestSolve?.promise === promise) {
+            )
+            // Sink rejections on the shared promise so cancelling all waiters never triggers UnhandledPromiseRejection.
+            void promise.catch(() => undefined)
+            entry = Object.assign(created, { promise })
+            this.latestSolve = entry
+        }
+
+        // Normalize legacy injected test entries without ref-count fields cleanly
+        if (typeof entry.activeWaiters !== 'number' || Number.isNaN(entry.activeWaiters)) {
+            entry.activeWaiters = 0
+        }
+        entry.activeWaiters += 1
+        let released = false
+        const releaseWaiter = (dueToCallerCancel: boolean): void => {
+            if (released) return
+            released = true
+            entry.activeWaiters = Math.max(0, entry.activeWaiters - 1)
+            if (dueToCallerCancel && entry.activeWaiters === 0 && !entry.settled) {
+                entry.cancelled = true
+                if (this.latestSolve === entry) {
                     this.latestSolve = null
                 }
-                throw err
+                entry.cts?.cancel()
             }
-        )
-        this.latestSolve = { key: cacheKey, promise }
-        const solved = await promise
-        return this.cacheGeneration === gen && !solved.hadResolverErrors && !solved.cursorMapTruncated ? solved : undefined
+        }
+
+        let cancelDisposable: { dispose: () => void } | undefined
+        try {
+            let solved: CachedWorkspaceFieldSolve
+            if (callerToken != null) {
+                const cancelPromise = new Promise<never>((_resolve, reject) => {
+                    cancelDisposable = callerToken.onCancellationRequested(() => {
+                        releaseWaiter(true)
+                        reject(new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.'))
+                    })
+                })
+                if (callerToken.isCancellationRequested) {
+                    releaseWaiter(true)
+                    throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')
+                }
+                solved = await Promise.race([entry.promise, cancelPromise])
+            } else {
+                solved = await entry.promise
+            }
+            if (solved.budgetExceededReason != null) {
+                return { budgetExceededReason: solved.budgetExceededReason }
+            }
+            if (this.cacheGeneration === gen && !solved.hadResolverErrors && !solved.cursorMapTruncated) {
+                return solved
+            }
+            return undefined
+        } catch (err: unknown) {
+            if (entry.invalidated && callerToken?.isCancellationRequested !== true) {
+                return undefined
+            }
+            throw err
+        } finally {
+            cancelDisposable?.dispose()
+            releaseWaiter(callerToken?.isCancellationRequested === true)
+        }
     }
 
     async handleFieldPathUsagesWithStatusRequest (
@@ -217,12 +318,16 @@ class FieldPathProvider {
 
             let wsState: WorkspaceIndexState
             try {
-                wsState = await workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
+                wsState = await raceWithCancellation(
+                    workspaceIndexer.ensureWorkspaceIndexed(timeoutMs),
+                    options?.cancellationToken
+                )
             } catch (err: unknown) {
                 if (err instanceof ResponseError) throw err
                 const msg = err instanceof Error ? err.message : String(err)
                 throw new ResponseError(ErrorCodes.InternalError, msg)
             }
+            guard.throwIfCancelled()
 
             if (wsState.state === 'failed') {
                 throw new ResponseError(
@@ -301,7 +406,7 @@ class FieldPathProvider {
                 missingReleaseEnv,
                 workspaceDiscoveryIncomplete
             )
-            const cachedSolve = eligible.keysToIndex.has(targetKey)
+            const solveResult = eligible.keysToIndex.has(targetKey)
                 ? await this.getOrBuildWorkspaceSolve(cacheKey, {
                     eligibleKeys: eligible.keysToIndex,
                     failedFiles: eligible.failedFiles,
@@ -309,8 +414,21 @@ class FieldPathProvider {
                     workspaceDiscoveryIncomplete,
                     missingReleaseEnv,
                     deps: solveDeps
-                })
+                }, options?.cancellationToken)
                 : undefined
+
+            guard.throwIfCancelled()
+            if (solveResult?.budgetExceededReason != null) {
+                return makeUnsupportedResult(
+                    solveResult.budgetExceededReason,
+                    eligible.failedFiles,
+                    eligible.skippedFiles
+                )
+            }
+            const cachedSolve = solveResult != null && 'graph' in solveResult ? solveResult : undefined
+            if (cachedSolve == null && !isWorkspaceAnalysisSnapshotUnchanged(snapshot, snapshotDeps)) {
+                throw new ConsistencyInvalidatedError('Workspace files or MATLAB search path changed during field analysis.')
+            }
 
             return await execute({
                 targetUri: canonicalUri,
@@ -321,6 +439,7 @@ class FieldPathProvider {
                 workspaceDiscoveryIncomplete,
                 missingReleaseEnv,
                 cachedSolve,
+                cancellationToken: options?.cancellationToken,
                 deps: solveDeps
             })
         })

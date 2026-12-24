@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Position } from 'vscode-languageserver'
+import { CancellationToken, Position } from 'vscode-languageserver'
 import Logger from '../logging/Logger'
 import { SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates } from './FieldCandidates'
@@ -992,8 +992,15 @@ export class ScopeExecutionState {
         let hitDepthCap = false
         const allVars = new Set<string>([...prevEnv.versionKeys(), ...nextEnv.versionKeys()])
         for (const v of allVars) {
-            const sPrev = computeEnvVarSig(prevEnv.getVersions(v))
-            const sNext = computeEnvVarSig(nextEnv.getVersions(v))
+            const prevVs = prevEnv.getVersions(v)
+            const nextVs = nextEnv.getVersions(v)
+            const prevEmpty = prevVs == null || prevVs.size === 0
+            const nextEmpty = nextVs == null || nextVs.size === 0
+            if ((prevEmpty && nextEmpty) || (prevVs != null && nextVs != null && (prevVs === nextVs || setsEqual(prevVs, nextVs)))) {
+                continue
+            }
+            const sPrev = computeEnvVarSig(prevVs)
+            const sNext = computeEnvVarSig(nextVs)
             if (sNext.truncated) {
                 hitDepthCap = true
             }
@@ -1181,8 +1188,15 @@ export class ScopeExecutionState {
                     const allVars = new Set<string>([...preLoopEnv.versionKeys(), ...exitEnv.versionKeys()])
                     for (const v of allVars) {
                         if (local.has(v)) continue
-                        const preSig = runtime.computeEnvVarSig(preLoopEnv.getVersions(v)).sig
-                        const postSig = runtime.computeEnvVarSig(exitEnv.getVersions(v)).sig
+                        const preVs = preLoopEnv.getVersions(v)
+                        const postVs = exitEnv.getVersions(v)
+                        const preEmpty = preVs == null || preVs.size === 0
+                        const postEmpty = postVs == null || postVs.size === 0
+                        if ((preEmpty && postEmpty) || (preVs != null && postVs != null && (preVs === postVs || setsEqual(preVs, postVs)))) {
+                            continue
+                        }
+                        const preSig = runtime.computeEnvVarSig(preVs).sig
+                        const postSig = runtime.computeEnvVarSig(postVs).sig
                         if (preSig !== postSig) {
                             const vs = exitEnv.getVersions(v)
                             if (vs != null && vs.size > 0) {
@@ -1209,6 +1223,9 @@ export class ScopeExecutionState {
 export interface WorkspaceFieldSolveOptions extends WorkspaceCoverage {
     readonly eligibleKeys: ReadonlySet<string>
     readonly deps: FieldPathEngineDependencies
+    readonly cancellationToken?: CancellationToken
+    readonly eagerInstantiateNodeLimit?: number
+    readonly maxWorkspaceGraphNodes?: number
 }
 
 export interface CachedWorkspaceFieldSolve {
@@ -1227,6 +1244,7 @@ export interface CachedWorkspaceFieldSolve {
     }>
     readonly cursorMapTruncated: boolean
     readonly hadResolverErrors: boolean
+    readonly budgetExceededReason?: string
 }
 
 export interface FindFieldPathUsagesOptions extends WorkspaceFieldSolveOptions {
@@ -1240,7 +1258,7 @@ export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
     readonly siteMode: StructShapeSiteMode
 }
 
-const MAX_CACHED_WORKSPACE_CURSORS = 50_000
+const MAX_CACHED_WORKSPACE_CURSORS = 200_000
 
 /**
  * Collects recorded field/struct cursors for a solver pass.

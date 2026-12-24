@@ -4,6 +4,7 @@ import { MatlabFunctionScopeInfo } from './FileInfoIndex'
 import PathResolver from '../providers/navigation/PathResolver'
 import { namedHandleAt } from './NamedHandle'
 import { FieldCallSelection } from './FieldCallSelection'
+import { CooperativeCancellation, raceWithCancellation } from './FieldCancellation'
 import {
     AssignLhsTarget,
     BoundScopeFieldIR,
@@ -57,7 +58,7 @@ export function classifyEvalWorkspaceCall (calleeName: string, args: readonly Fi
 }
 
 export interface FieldCallAnalysisDependencies {
-    readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'>
+    readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'> & Partial<Pick<PathResolver, 'resolvePathsBatch'>>
     readonly isUriInWorkspace: (uri: string) => boolean
 }
 
@@ -88,17 +89,20 @@ export class FieldCallAnalysis {
     private constructor (
         private readonly fileIRs: ReadonlyMap<string, FileFieldPathIR>,
         private readonly workspaceResolvableNamesLower: ReadonlySet<string>,
-        private readonly deps: FieldCallAnalysisDependencies
+        private readonly deps: FieldCallAnalysisDependencies,
+        private readonly cancel?: CooperativeCancellation
     ) {}
 
     static async create (
         fileIRs: ReadonlyMap<string, FileFieldPathIR>,
         scopes: ReadonlyMap<string, ScopeFieldIR>,
         workspaceResolvableNamesLower: ReadonlySet<string>,
-        deps: FieldCallAnalysisDependencies
+        deps: FieldCallAnalysisDependencies,
+        cancel?: CooperativeCancellation
     ): Promise<FieldCallAnalysis> {
-        const analysis = new FieldCallAnalysis(fileIRs, workspaceResolvableNamesLower, deps)
+        const analysis = new FieldCallAnalysis(fileIRs, workspaceResolvableNamesLower, deps, cancel)
         await analysis.resolveCalls(scopes)
+        cancel?.checkSync()
         analysis.selectedScopes = new FieldCallSelection(analysis).selectScopes(scopes)
         analysis.computeWorkspaceMutationScopes(analysis.selectedScopes)
         analysis.computeAlwaysThrows(analysis.selectedScopes)
@@ -354,7 +358,62 @@ export class FieldCallAnalysis {
         if (typeof target === 'object') return target
     }
 
+    private collectCandidateExprs (callerScope: ScopeFieldIR, calleeName: string): {
+        readonly localMatch?: FieldCallTarget
+        readonly candidateExprs: readonly string[]
+    } {
+        const fileScopes = this.fileIRs.get(callerScope.fileKey)?.scopes ?? []
+
+        if (!calleeName.includes('.')) {
+            const nestedMatch = fileScopes.find(s => s.parentScopeKey === callerScope.scopeKey && s.shortName === calleeName)
+            if (nestedMatch != null) {
+                return { localMatch: nestedMatch, candidateExprs: [] }
+            }
+            if (callerScope.parentScopeKey != null) {
+                const siblingNested = fileScopes.find(s => s.parentScopeKey === callerScope.parentScopeKey && s.shortName === calleeName)
+                if (siblingNested != null) {
+                    return { localMatch: siblingNested, candidateExprs: [] }
+                }
+            }
+            const localMatch = fileScopes.find(s => s.parentScopeKey == null && !s.isScriptGlobal && !s.isClassMethod && s.shortName === calleeName)
+            if (localMatch != null) {
+                return { localMatch, candidateExprs: [] }
+            }
+        }
+
+        const imports = callerScope.importTable.getScopeImports()
+        const parts = calleeName.split('.')
+        const rawExprs: string[] = []
+        const exact = imports.exactByAlias.get(parts[0])
+        if (exact != null) {
+            rawExprs.push(parts.length > 1 ? `${exact}.${parts.slice(1).join('.')}` : exact)
+        } else {
+            if (imports.wildcardPrefixes.length > 0) {
+                for (const prefix of imports.wildcardPrefixes) {
+                    rawExprs.push(`${prefix}.${calleeName}`)
+                }
+            }
+            rawExprs.push(calleeName)
+        }
+
+        const candidateExprs: string[] = []
+        for (const expr of rawExprs) {
+            const exprParts = expr.split('.')
+            const lastLower = exprParts[exprParts.length - 1].toLowerCase()
+            const prevLower = exprParts.length >= 2 ? exprParts[exprParts.length - 2].toLowerCase() : null
+            if (
+                !this.workspaceResolvableNamesLower.has(lastLower) &&
+                (prevLower == null || !this.workspaceResolvableNamesLower.has(prevLower))
+            ) {
+                continue
+            }
+            candidateExprs.push(expr)
+        }
+        return { candidateExprs }
+    }
+
     private async resolveCalls (scopes: ReadonlyMap<string, ScopeFieldIR>): Promise<void> {
+        const scopeCallLists: Array<{ readonly sc: ScopeFieldIR, readonly names: Set<string> }> = []
         for (const sc of scopes.values()) {
             const names = new Set<string>()
             this.collectCallsInStmts(sc.statements, sc.localVarNames, names)
@@ -368,7 +427,45 @@ export class FieldCallAnalysis {
                     }
                 }
             }
+            scopeCallLists.push({ sc, names })
+        }
+
+        // Pre-warm PathResolver in bounded batches when batch resolution is available
+        // so large workspaces avoid O(files * identifiers) sequential MVM round-trips.
+        const batchResolver = this.deps.pathResolver?.resolvePathsBatch
+        if (batchResolver != null) {
+            const seenBatchKeys = new Set<string>()
+            const batchReqs: Array<{ readonly identifier: string, readonly contextFileUri: string, readonly scopeKey: string }> = []
+            for (const { sc, names } of scopeCallLists) {
+                for (const name of names) {
+                    const { localMatch, candidateExprs } = this.collectCandidateExprs(sc, name)
+                    if (localMatch != null) continue
+                    for (const expr of candidateExprs) {
+                        const dedupKey = `${sc.uri}|${expr}`
+                        if (seenBatchKeys.has(dedupKey)) continue
+                        seenBatchKeys.add(dedupKey)
+                        batchReqs.push({ identifier: expr, contextFileUri: sc.uri, scopeKey: '' })
+                    }
+                }
+            }
+            const BATCH_CHUNK_SIZE = 250
+            for (let start = 0; start < batchReqs.length; start += BATCH_CHUNK_SIZE) {
+                if (this.cancel != null) {
+                    await this.cancel.checkpointNow()
+                }
+                const chunk = batchReqs.slice(start, start + BATCH_CHUNK_SIZE)
+                await raceWithCancellation(
+                    batchResolver.call(this.deps.pathResolver, chunk),
+                    this.cancel?.cancellationToken
+                )
+            }
+        }
+
+        for (const { sc, names } of scopeCallLists) {
             for (const name of names) {
+                if (this.cancel != null) {
+                    await this.cancel.checkpointNow()
+                }
                 const resolved = await this.resolveCallTarget(sc, name)
                 this.resolvedCalls.set(FieldCallAnalysis.key(sc, name), resolved)
             }
@@ -376,55 +473,20 @@ export class FieldCallAnalysis {
     }
 
     private async resolveCallTarget (callerScope: ScopeFieldIR, calleeName: string): Promise<FieldCallTarget> {
-        const fileScopes = this.fileIRs.get(callerScope.fileKey)?.scopes ?? []
-
-        if (!calleeName.includes('.')) {
-            const nestedMatch = fileScopes.find(s => s.parentScopeKey === callerScope.scopeKey && s.shortName === calleeName)
-            if (nestedMatch != null) {
-                return nestedMatch
-            }
-            if (callerScope.parentScopeKey != null) {
-                const siblingNested = fileScopes.find(s => s.parentScopeKey === callerScope.parentScopeKey && s.shortName === calleeName)
-                if (siblingNested != null) {
-                    return siblingNested
-                }
-            }
-            const localMatch = fileScopes.find(s => s.parentScopeKey == null && !s.isScriptGlobal && !s.isClassMethod && s.shortName === calleeName)
-            if (localMatch != null) {
-                return localMatch
-            }
+        const { localMatch, candidateExprs } = this.collectCandidateExprs(callerScope, calleeName)
+        if (localMatch != null) {
+            return localMatch
         }
 
         const cacheKey = FieldCallAnalysis.key(callerScope, calleeName)
-        const imports = callerScope.importTable.getScopeImports()
-        const parts = calleeName.split('.')
-        const candidateExprs: string[] = []
-        const exact = imports.exactByAlias.get(parts[0])
-        if (exact != null) {
-            candidateExprs.push(parts.length > 1 ? `${exact}.${parts.slice(1).join('.')}` : exact)
-        } else {
-            if (imports.wildcardPrefixes.length > 0) {
-                for (const prefix of imports.wildcardPrefixes) {
-                    candidateExprs.push(`${prefix}.${calleeName}`)
-                }
-            }
-            candidateExprs.push(calleeName)
-        }
-
         const resolvedTargets: ScopeFieldIR[] = []
         const seenScopeKeys = new Set<string>()
         let sawUnavailableWorkspaceTarget = false
         for (const expr of candidateExprs) {
-            const exprParts = expr.split('.')
-            const lastLower = exprParts[exprParts.length - 1].toLowerCase()
-            const prevLower = exprParts.length >= 2 ? exprParts[exprParts.length - 2].toLowerCase() : null
-            if (
-                !this.workspaceResolvableNamesLower.has(lastLower) &&
-                (prevLower == null || !this.workspaceResolvableNamesLower.has(prevLower))
-            ) {
-                continue
-            }
-            const res = await this.deps.pathResolver.resolvePathDetailed(expr, callerScope.uri, '')
+            const res = await raceWithCancellation(
+                this.deps.pathResolver.resolvePathDetailed(expr, callerScope.uri, ''),
+                this.cancel?.cancellationToken
+            )
             if (res.status === 'error') {
                 this._hadResolverErrors = true
                 this.shadowedWorkspaceBuiltins.add(cacheKey)

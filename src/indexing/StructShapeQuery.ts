@@ -19,9 +19,11 @@ import {
     AnalyzedShapeNode,
     StructShapeAnalysis,
     Traversal,
-    runTraversal,
+    runTraversalAsync,
     VersionId,
     VersionSet,
+    SubstFrame,
+    pushSubstFrame,
     RecordedStructCursorSite,
     UnlinkedAccessRecord,
     STRUCT_INTROSPECTION_TAINT_KINDS,
@@ -32,6 +34,7 @@ import {
     MAX_MATERIALIZED_FIELD_NODES,
     MAX_TRAVERSAL_PREFIX_DEPTH,
     MAX_SAME_NODE_ACTIVE_STACK,
+    MAX_LAZY_CALL_DEPTH,
     pathToKey,
     isPathPrefix,
     pathsEqual,
@@ -47,6 +50,7 @@ import {
     RecursiveVisit,
     makeUnsupportedResult
 } from './FieldVersionGraph'
+import { CooperativeCancellation } from './FieldCancellation'
 import {
     DescribeStructShapeOptions,
     FieldGraphOutcome,
@@ -142,27 +146,42 @@ function hasTransitiveStructProvenanceAt (
     vs: VersionSet,
     prefix: readonly string[] = [],
     seen: Set<string> = new Set(),
-    activeNodeCounts: Map<VersionId, number> = new Map()
+    activeNodeCounts: Map<string, number> = new Map(),
+    frame: SubstFrame | null = null
 ): boolean {
     if (prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
         return true
     }
     const pKey = pathToKey(prefix)
+    const frameKey = frame == null ? '' : frame.chainKey
     for (const id of vs) {
-        const visitKey = `${id}|${pKey}`
+        const activeKey = frameKey.length === 0 ? id : `${id}|${frameKey}`
+        const visitKey = `${activeKey}|${pKey}`
         if (seen.has(visitKey)) {
             continue
         }
-        const curStack = activeNodeCounts.get(id) ?? 0
+        const curStack = activeNodeCounts.get(activeKey) ?? 0
         if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
             return true
         }
         seen.add(visitKey)
+        const defRes = graph.resolveParamDefaultInFrame(id, frame)
+        if (defRes != null) {
+            activeNodeCounts.set(activeKey, curStack + 1)
+            try {
+                if (hasTransitiveStructProvenanceAt(graph, defRes.versions, prefix, seen, activeNodeCounts, defRes.nextFrame)) {
+                    return true
+                }
+            } finally {
+                popActiveNode(activeNodeCounts, activeKey, curStack)
+            }
+            continue
+        }
         const node = graph.nodes.get(id)
         if (node == null) {
             continue
         }
-        activeNodeCounts.set(id, curStack + 1)
+        activeNodeCounts.set(activeKey, curStack + 1)
         let found = false
         try {
             switch (node.kind) {
@@ -171,7 +190,7 @@ function hasTransitiveStructProvenanceAt (
                         found = true
                     } else {
                         const child = node.fields.get(prefix[0])
-                        if (child != null && child.size > 0 && hasTransitiveStructProvenanceAt(graph, child, prefix.slice(1), seen, activeNodeCounts)) {
+                        if (child != null && child.size > 0 && hasTransitiveStructProvenanceAt(graph, child, prefix.slice(1), seen, activeNodeCounts, frame)) {
                             found = true
                         }
                     }
@@ -180,13 +199,13 @@ function hasTransitiveStructProvenanceAt (
                     if (prefix.length === 0) {
                         found = true
                     } else if (pathsEqual(node.path, prefix)) {
-                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, [], seen, activeNodeCounts)
+                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, [], seen, activeNodeCounts, frame)
                     } else if (isPathPrefix(node.path, prefix)) {
-                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, prefix.slice(node.path.length), seen, activeNodeCounts)
+                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, prefix.slice(node.path.length), seen, activeNodeCounts, frame)
                     } else if (isPathPrefix(prefix, node.path)) {
                         found = true
                     } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts)
+                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts, frame)
                     }
                     break
                 case 'kill':
@@ -197,7 +216,7 @@ function hasTransitiveStructProvenanceAt (
                     } else if (isPathPrefix(prefix, node.path)) {
                         found = true
                     } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts)
+                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts, frame)
                     }
                     break
                 case 'merge':
@@ -205,8 +224,8 @@ function hasTransitiveStructProvenanceAt (
                         found = true
                     } else {
                         found =
-                            hasTransitiveStructProvenanceAt(graph, node.dst, prefix, seen, activeNodeCounts) ||
-                            hasTransitiveStructProvenanceAt(graph, node.src, prefix, seen, activeNodeCounts)
+                            hasTransitiveStructProvenanceAt(graph, node.dst, prefix, seen, activeNodeCounts, frame) ||
+                            hasTransitiveStructProvenanceAt(graph, node.src, prefix, seen, activeNodeCounts, frame)
                     }
                     break
                 case 'dynamic_write':
@@ -214,42 +233,61 @@ function hasTransitiveStructProvenanceAt (
                     if (prefix.length === 0 || pathScopeOverlaps(node.pathScope, prefix)) {
                         found = true
                     } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts)
+                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts, frame)
                     }
                     break
                 case 'dynamic_project':
                     found = true
                     break
                 case 'copy':
-                    found = hasTransitiveStructProvenanceAt(graph, node.from, prefix, seen, activeNodeCounts)
+                    found = hasTransitiveStructProvenanceAt(graph, node.from, prefix, seen, activeNodeCounts, frame)
                     break
                 case 'project':
-                    found = hasTransitiveStructProvenanceAt(graph, node.base, [...node.prefix, ...prefix], seen, activeNodeCounts)
+                    found = hasTransitiveStructProvenanceAt(graph, node.base, [...node.prefix, ...prefix], seen, activeNodeCounts, frame)
                     break
                 case 'call_return':
-                    found = hasTransitiveStructProvenanceAt(graph, node.body, prefix, seen, activeNodeCounts)
+                    if (node.lazyBinding != null) {
+                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                            found = true
+                        } else {
+                            found = hasTransitiveStructProvenanceAt(graph, node.body, prefix, seen, activeNodeCounts, pushSubstFrame(frame, node.lazyBinding))
+                        }
+                    } else {
+                        found = hasTransitiveStructProvenanceAt(graph, node.body, prefix, seen, activeNodeCounts, frame)
+                    }
                     break
                 case 'branch_join':
-                    found = node.branches.some(br => hasTransitiveStructProvenanceAt(graph, br, prefix, seen, activeNodeCounts))
+                    found = node.branches.some(br => hasTransitiveStructProvenanceAt(graph, br, prefix, seen, activeNodeCounts, frame))
                     break
                 case 'persistent':
-                    found = node.mode === 'mutated' || hasTransitiveStructProvenanceAt(graph, node.init, prefix, seen, activeNodeCounts)
+                    found = node.mode === 'mutated' || hasTransitiveStructProvenanceAt(graph, node.init, prefix, seen, activeNodeCounts, null)
                     break
                 case 'param': {
-                    const incoming = graph.paramIncomingArgs.get(id)
-                    if (incoming != null && incoming.size > 0) {
-                        found = hasTransitiveStructProvenanceAt(graph, incoming, prefix, seen, activeNodeCounts)
+                    const pRes = graph.resolveParamInFrame(node, frame)
+                    if (pRes.kind === 'supplied') {
+                        found = hasTransitiveStructProvenanceAt(graph, pRes.versions, prefix, seen, activeNodeCounts, pRes.nextFrame)
+                    } else if (pRes.kind === 'omitted') {
+                        found = false
+                    } else {
+                        const incoming = graph.paramIncomingArgs.get(id)
+                        if (incoming != null && incoming.size > 0) {
+                            found = hasTransitiveStructProvenanceAt(graph, incoming, prefix, seen, activeNodeCounts, null)
+                        }
                     }
                     break
                 }
-                case 'unknown':
-                    if (node.originClass === 'aggregate_element' || node.originClass === 'dependent_external_api') {
-                        found = hasTransitiveStructProvenanceAt(graph, node.inputVersions, prefix, seen, activeNodeCounts)
+                case 'unknown': {
+                    const slotRes = graph.resolveCellSlotInFrame(node, frame)
+                    if (slotRes != null) {
+                        found = hasTransitiveStructProvenanceAt(graph, slotRes.versions, prefix, seen, activeNodeCounts, slotRes.frame)
+                    } else if (node.originClass === 'aggregate_element' || node.originClass === 'dependent_external_api') {
+                        found = hasTransitiveStructProvenanceAt(graph, node.inputVersions, prefix, seen, activeNodeCounts, frame)
                     }
                     break
+                }
             }
         } finally {
-            popActiveNode(activeNodeCounts, id, curStack)
+            popActiveNode(activeNodeCounts, activeKey, curStack)
         }
         if (found) {
             return true
@@ -325,21 +363,40 @@ interface ConsumedFieldAcc {
 
 /** Follow forwarding parameters only through arguments that carry the
  * selected value. A visitor may also process unrelated fixture data. */
-function visitorInputs (graph: VersionGraph, nodes: VersionSet, reachable: ReadonlySet<VersionId>): VersionSet {
-    const pending = [...nodes]
-    const seen = new Set<VersionId>()
-    const inputs = new Set<VersionId>()
+interface FramedReceiver {
+    readonly id: VersionId
+    readonly frame: SubstFrame | null
+}
+
+function visitorInputs (
+    graph: VersionGraph,
+    entries: readonly FramedReceiver[],
+    reachable: ReadonlySet<VersionId>
+): FramedReceiver[] {
+    const pending: FramedReceiver[] = [...entries]
+    const seen = new Set<string>()
+    const inputs: FramedReceiver[] = []
     while (pending.length > 0) {
-        const id = pending.pop() as VersionId
-        if (seen.has(id)) continue
-        seen.add(id)
-        if (graph.nodes.get(id)?.kind !== 'param') {
-            inputs.add(id)
+        const { id, frame } = pending.pop() as FramedReceiver
+        const key = frame == null ? id : `${id}|${frame.chainKey}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const node = graph.nodes.get(id)
+        if (node?.kind !== 'param') {
+            inputs.push({ id, frame })
             continue
         }
+        const pRes = graph.resolveParamInFrame(node, frame)
+        if (pRes.kind === 'supplied') {
+            const args = [...pRes.versions].filter(arg => reachable.has(arg))
+            if (args.length === 0) return []
+            for (const arg of args) pending.push({ id: arg, frame: pRes.nextFrame })
+            continue
+        }
+        if (pRes.kind === 'omitted') return []
         const args = [...graph.paramIncomingArgs.get(id) ?? []].filter(arg => reachable.has(arg))
-        if (args.length === 0) return new Set()
-        pending.push(...args)
+        if (args.length === 0) return []
+        for (const arg of args) pending.push({ id: arg, frame: null })
     }
     return inputs
 }
@@ -352,7 +409,7 @@ function coversRecursiveVisit (
     produced: ReadonlyMap<string, ProducedFieldAcc>,
     consumed: ReadonlyMap<string, ConsumedFieldAcc>,
     graph: VersionGraph,
-    receivers: VersionSet,
+    receivers: readonly FramedReceiver[],
     prefix: readonly string[] = []
 ): boolean {
     for (const [name, field] of produced) {
@@ -360,8 +417,8 @@ function coversRecursiveVisit (
         // The function output can aggregate more callers than reach this
         // visitor. Require a definite absence at its own receiver.
         const path = [...prefix, name]
-        if (field.presence === 'conditional' && receivers.size > 0 &&
-            graph.getPathPresence(receivers, path) === 'never') continue
+        if (field.presence === 'conditional' && receivers.length > 0 &&
+            receivers.every(r => graph.getPathPresence(new Set([r.id]), path, undefined, r.frame) === 'never')) continue
         if (observed == null || (field.sites.length === 0 && field.children.size === 0) || field.unresolved.size > 0 || field.analysisLimited ||
             field.truncatedByDepth || observed.truncatedByDepth || observed.hasUnresolved ||
             ![...observed.readers.values()].some(s => s.range === visit.read) ||
@@ -650,8 +707,10 @@ export async function describeStructShapeFromGraph (
         missingReleaseEnv,
         deps,
         maxDepth,
-        siteMode
+        siteMode,
+        cancellationToken
     } = options
+    const cancel = new CooperativeCancellation(cancellationToken)
 
     const { failedFiles, skippedFiles } = built
     if (!built.ok) {
@@ -765,6 +824,7 @@ export async function describeStructShapeFromGraph (
         readonly currentPath: readonly string[]
         readonly consumerRelPrefix: readonly string[]
         readonly canCrossSymbolicOutput: boolean
+        readonly fwdStack: SubstFrame | null
         anyMask: KilledMask
         uncondMask: KilledMask | null
     }
@@ -773,13 +833,24 @@ export async function describeStructShapeFromGraph (
     const queue: string[] = []
     const queuedSet = new Set<string>()
     const consumedVisitedNodes = new Set<VersionId>()
+    const consumedVisitedFrames = new Set<string>()
     const candidates = new FieldCandidates()
     const consumedTree = new Map<string, ConsumedFieldAcc>()
     const consumedSubtreeTaints = new Map<string, FieldCandidates>()
     const escapedPaths = new Set<string>()
+    interface SynthesizedLazyMergeAccess {
+        readonly st: ConsumedReachState
+        readonly role: 'reader' | 'existence_check'
+        readonly path: readonly string[]
+        readonly siteKey: string
+        readonly occurrence: FieldPathOccurrence
+        readonly conditional: boolean
+    }
+    const synthesizedLazyMergeAccesses: SynthesizedLazyMergeAccess[] = []
+    const seenLazyMergeSynthKeys = new Set<string>()
     interface PendingVisit {
         findings: FieldCandidates
-        nodes: Set<VersionId>
+        nodes: Map<string, FramedReceiver>
         prefix: readonly string[]
     }
     const pendingVisits = new Map<RecursiveVisit, Map<string, PendingVisit>>()
@@ -804,8 +875,9 @@ export async function describeStructShapeFromGraph (
         const prefix = st.consumerRelPrefix
         const branches = pendingVisits.get(visit) ?? new Map<string, PendingVisit>()
         const key = pathToKey(prefix)
-        const entry = branches.get(key) ?? { findings: new FieldCandidates(), nodes: new Set<VersionId>(), prefix }
-        entry.nodes.add(st.nodeId)
+        const entry = branches.get(key) ?? { findings: new FieldCandidates(), nodes: new Map<string, FramedReceiver>(), prefix }
+        const recKey = st.fwdStack == null ? st.nodeId : `${st.nodeId}|${st.fwdStack.chainKey}`
+        entry.nodes.set(recKey, { id: st.nodeId, frame: st.fwdStack })
         entry.findings.add(candidate)
         branches.set(key, entry)
         pendingVisits.set(visit, branches)
@@ -818,7 +890,8 @@ export async function describeStructShapeFromGraph (
         consumerRelPrefix: readonly string[],
         canCrossSymbolicOutput: boolean,
         incomingAnyMask: KilledMask,
-        incomingUncondMask: KilledMask | null
+        incomingUncondMask: KilledMask | null,
+        fwdStack: SubstFrame | null = null
     ): void => {
         if (currentPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || consumerRelPrefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             addConsumedUnresolved({
@@ -833,7 +906,10 @@ export async function describeStructShapeFromGraph (
         }
         const canonAny = canonicalizeKilledMask(incomingAnyMask)
         const canonUncond = incomingUncondMask != null ? canonicalizeKilledMask(incomingUncondMask) : null
-        const stateKey = `${nodeId}|${pathToKey(currentPath)}|${pathToKey(consumerRelPrefix)}|${canCrossSymbolicOutput ? '1' : '0'}`
+        const stackKey = fwdStack == null ? '' : fwdStack.chainKey
+        const stateKey = stackKey.length === 0
+            ? `${nodeId}|${pathToKey(currentPath)}|${pathToKey(consumerRelPrefix)}|${canCrossSymbolicOutput ? '1' : '0'}`
+            : `${nodeId}|${pathToKey(currentPath)}|${pathToKey(consumerRelPrefix)}|${canCrossSymbolicOutput ? '1' : '0'}|${stackKey}`
         const existing = convergedStates.get(stateKey)
         if (existing == null) {
             convergedStates.set(stateKey, {
@@ -841,6 +917,7 @@ export async function describeStructShapeFromGraph (
                 currentPath,
                 consumerRelPrefix,
                 canCrossSymbolicOutput,
+                fwdStack,
                 anyMask: canonAny,
                 uncondMask: canonUncond
             })
@@ -945,6 +1022,7 @@ export async function describeStructShapeFromGraph (
 
     let qHead = 0
     while (qHead < queue.length) {
+        await cancel.checkpoint()
         const stateKey = queue[qHead]
         qHead += 1
         queuedSet.delete(stateKey)
@@ -958,6 +1036,7 @@ export async function describeStructShapeFromGraph (
             continue
         }
         consumedVisitedNodes.add(st.nodeId)
+        consumedVisitedFrames.add(st.fwdStack == null ? st.nodeId : `${st.nodeId}|${st.fwdStack.chainKey}`)
 
         const unmodeledAccessesHere = unmodeledLoopAccessesByHeader.get(st.nodeId)
         if (unmodeledAccessesHere != null) {
@@ -1005,8 +1084,10 @@ export async function describeStructShapeFromGraph (
         }
 
         // Check taints attached to st.nodeId
+        const stNode = graph.nodes.get(st.nodeId)
         for (const t of graph.nodeTaints.get(st.nodeId) ?? []) {
             if (t.elementTransfer === true && (st.currentPath.length > 0 || t.role === 'all')) continue
+            if (graph.shouldSuppressNodeTaint(stNode, t, st.fwdStack)) continue
             if (!taintAppliesToPath(t, selected.scopeKey, st.currentPath)) {
                 continue
             }
@@ -1038,14 +1119,63 @@ export async function describeStructShapeFromGraph (
             if (!deferVisit(st, candidate)) addConsumedUnresolved(candidate, relScope)
         }
 
-        // Bridge symbolic helper outputs to their call-site-instantiated returns without breaking call-site isolation
-        if (st.canCrossSymbolicOutput) {
+        // Bridge symbolic helper outputs to their call-site returns using CFL-reachability (exact frame matching)
+        // when inside a lazy call frame, or fanning out when starting from inside the callee (fwdStack == null).
+        if (st.fwdStack != null) {
+            for (const [outIdx, symOut] of st.fwdStack.binding.symOutsByOutput.entries()) {
+                if (symOut.has(st.nodeId)) {
+                    const retId = st.fwdStack.binding.retIdsByOutput.get(outIdx)
+                    if (retId != null) {
+                        enqueueConsumedState(
+                            retId,
+                            st.currentPath,
+                            st.consumerRelPrefix,
+                            st.canCrossSymbolicOutput,
+                            st.anyMask,
+                            st.uncondMask,
+                            st.fwdStack.parent
+                        )
+                    }
+                }
+            }
+        } else if (st.canCrossSymbolicOutput) {
             const symInsts = graph.symbolicOutputInstances.get(st.nodeId)
+            const lazyRets = graph.lazyOutputCallReturns.get(st.nodeId)
+            const totalTargets = (symInsts?.size ?? 0) + (lazyRets?.size ?? 0)
             if (symInsts != null) {
                 for (const [instId, instCond] of symInsts.entries()) {
-                    const nextUncond = (symInsts.size === 1 && !instCond) ? st.uncondMask : null
-                    enqueueConsumedState(instId, st.currentPath, st.consumerRelPrefix, true, st.anyMask, nextUncond)
+                    const nextUncond = (totalTargets === 1 && !instCond) ? st.uncondMask : null
+                    enqueueConsumedState(instId, st.currentPath, st.consumerRelPrefix, true, st.anyMask, nextUncond, null)
                 }
+            }
+            if (lazyRets != null) {
+                for (const [retId, meta] of lazyRets.entries()) {
+                    const nextUncond = (totalTargets === 1 && !meta.isConditional) ? st.uncondMask : null
+                    enqueueConsumedState(retId, st.currentPath, st.consumerRelPrefix, true, st.anyMask, nextUncond, null)
+                }
+            }
+        }
+
+        // Enter lazy callees with exact CFL-reachability frame push (preserving st.canCrossSymbolicOutput unchanged!)
+        const lazyEdges = graph.lazyCallArgEdges.get(st.nodeId)
+        if (lazyEdges != null) {
+            for (const edge of lazyEdges) {
+                if (edge.specializedOnly) continue
+                if ((st.fwdStack?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                    consumedVisitCount = MAX_SHAPE_VISITS + 1
+                    break
+                }
+                const nextStack = pushSubstFrame(st.fwdStack, edge.frame)
+                const nextUncond = edge.isConditional ? null : st.uncondMask
+                enqueueConsumedState(
+                    edge.paramId,
+                    st.currentPath,
+                    st.consumerRelPrefix,
+                    st.canCrossSymbolicOutput,
+                    st.anyMask,
+                    nextUncond,
+                    nextStack
+                )
             }
         }
 
@@ -1058,17 +1188,37 @@ export async function describeStructShapeFromGraph (
             if (child == null) {
                 continue
             }
+            if (child.kind === 'call_return' && child.lazyBinding != null && child.callerForwardInputs?.has(st.nodeId) !== true) {
+                continue
+            }
             if (child.kind === 'copy' && child.cellInput === true &&
-                (st.currentPath.length > 0 ? st.currentPath[0] !== cellElement : graph.isNonCellValue(new Set([st.nodeId])))) continue
+                (st.currentPath.length > 0 ? st.currentPath[0] !== cellElement : graph.isNonCellValue(new Set([st.nodeId]), undefined, st.fwdStack))) continue
             switch (child.kind) {
                 case 'copy':
                 case 'call_return':
-                case 'branch_join':
-                    enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                    enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
                     break
+                case 'branch_join': {
+                    if (st.fwdStack != null) {
+                        const defSpec = graph.paramDefaultBranches.get(childId)
+                        if (defSpec != null && defSpec.scopeKey === st.fwdStack.binding.calleeScopeKey) {
+                            const isOmitted = defSpec.paramIndex >= st.fwdStack.binding.callerArgs.length ||
+                                st.fwdStack.binding.omittedArgIndices?.has(defSpec.paramIndex) === true
+                            const paramId = graph.paramNodes.get(`${defSpec.scopeKey}::param::${defSpec.paramIndex}`)
+                            if (!isOmitted && st.nodeId !== paramId) {
+                                break
+                            }
+                            if (isOmitted && st.nodeId === paramId) {
+                                break
+                            }
+                        }
+                    }
+                    enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
+                    break
+                }
                 case 'param':
                     if (
-                        graph.paramIncomingArgs.get(childId)?.has(st.nodeId) === true &&
+                        graph.eagerParamIncomingArgs.get(childId)?.has(st.nodeId) === true &&
                         !graph.isParamEdgeSpecializedOnly(childId, st.nodeId)
                     ) {
                         const edgeCond = graph.isParamEdgeConditional(childId, st.nodeId)
@@ -1078,13 +1228,14 @@ export async function describeStructShapeFromGraph (
                             st.consumerRelPrefix,
                             false,
                             st.anyMask,
-                            edgeCond ? null : st.uncondMask
+                            edgeCond ? null : st.uncondMask,
+                            st.fwdStack
                         )
                     }
                     break
                 case 'persistent':
                     if (child.mode === 'init_once') {
-                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, null)
                     } else {
                         escapedPaths.add(pathToKey(st.consumerRelPrefix))
                         addConsumedUnresolved({
@@ -1106,7 +1257,8 @@ export async function describeStructShapeFromGraph (
                                 st.consumerRelPrefix,
                                 st.canCrossSymbolicOutput,
                                 st.anyMask,
-                                st.uncondMask
+                                st.uncondMask,
+                                st.fwdStack
                             )
                         }
                     }
@@ -1119,7 +1271,8 @@ export async function describeStructShapeFromGraph (
                             st.consumerRelPrefix,
                             st.canCrossSymbolicOutput,
                             st.anyMask,
-                            st.uncondMask
+                            st.uncondMask,
+                            st.fwdStack
                         )
                     } else if (isPathPrefix(st.currentPath, child.prefix)) {
                         const extra = child.prefix.slice(st.currentPath.length)
@@ -1139,7 +1292,8 @@ export async function describeStructShapeFromGraph (
                             [...st.consumerRelPrefix, ...extra],
                             st.canCrossSymbolicOutput,
                             rebasedAny,
-                            rebasedUncond
+                            rebasedUncond,
+                            st.fwdStack
                         )
                     }
                     break
@@ -1152,7 +1306,8 @@ export async function describeStructShapeFromGraph (
                             st.consumerRelPrefix,
                             st.canCrossSymbolicOutput,
                             st.anyMask,
-                            st.uncondMask
+                            st.uncondMask,
+                            st.fwdStack
                         )
                     }
                     if (child.prev.has(st.nodeId)) {
@@ -1167,7 +1322,8 @@ export async function describeStructShapeFromGraph (
                                 st.consumerRelPrefix,
                                 st.canCrossSymbolicOutput,
                                 [...st.anyMask, killedRel],
-                                st.uncondMask != null ? [...st.uncondMask, killedRel] : null
+                                st.uncondMask != null ? [...st.uncondMask, killedRel] : null,
+                                st.fwdStack
                             )
                         } else {
                             enqueueConsumedState(
@@ -1176,7 +1332,8 @@ export async function describeStructShapeFromGraph (
                                 st.consumerRelPrefix,
                                 st.canCrossSymbolicOutput,
                                 st.anyMask,
-                                st.uncondMask
+                                st.uncondMask,
+                                st.fwdStack
                             )
                         }
                     }
@@ -1194,7 +1351,8 @@ export async function describeStructShapeFromGraph (
                             st.consumerRelPrefix,
                             st.canCrossSymbolicOutput,
                             [...st.anyMask, killedRel],
-                            st.uncondMask != null ? [...st.uncondMask, killedRel] : null
+                            st.uncondMask != null ? [...st.uncondMask, killedRel] : null,
+                            st.fwdStack
                         )
                     } else {
                         enqueueConsumedState(
@@ -1203,20 +1361,100 @@ export async function describeStructShapeFromGraph (
                             st.consumerRelPrefix,
                             st.canCrossSymbolicOutput,
                             st.anyMask,
-                            st.uncondMask
+                            st.uncondMask,
+                            st.fwdStack
                         )
                     }
                     break
                 }
                 case 'merge': {
+                    const mergeFrame = st.fwdStack
+                    const synthesizeLazyMerge = (fromDst: boolean): void => {
+                        if (mergeFrame == null) return
+                        const meta = graph.mergeMetaById.get(childId)
+                        if (meta == null) return
+                        const synthKey = `${childId}|${mergeFrame.chainKey}|${fromDst ? 'd' : 's'}|${pathToKey(st.currentPath)}|${pathToKey(st.consumerRelPrefix)}`
+                        if (seenLazyMergeSynthKeys.has(synthKey)) return
+                        seenLazyMergeSynthKeys.add(synthKey)
+                        const srcKeyInfo = graph.collectKnownTopLevelKeys(child.src, [], undefined, mergeFrame)
+                        const mergeCond = meta.conditional || mergeFrame.binding.isConditional
+                        if (!fromDst) {
+                            for (const k of srcKeyInfo.keys) {
+                                if (!isValidMatlabFieldName(k)) continue
+                                if (meta.mode === 'overwrite' || graph.getTopLevelKeyPresence(child.dst, k, undefined, mergeFrame) !== 'always') {
+                                    synthesizedLazyMergeAccesses.push({
+                                        st,
+                                        role: 'reader',
+                                        path: [k],
+                                        siteKey: `merge|${childId}|${mergeFrame.chainKey}|reader|${k}`,
+                                        occurrence: {
+                                            uri: meta.uri,
+                                            range: meta.range,
+                                            expression: meta.expression,
+                                            enclosingScope: meta.enclosingScope,
+                                            syntaxKind: 'helper_read',
+                                            matchRole: 'exact',
+                                            conditional: true,
+                                            viaHelper: meta.viaHelper ?? meta.enclosingScope
+                                        },
+                                        conditional: true
+                                    })
+                                }
+                            }
+                            if (!srcKeyInfo.isComplete) {
+                                sawStructTaintInForward = true
+                                addConsumedUnresolved({
+                                    uri: meta.uri,
+                                    range: meta.range,
+                                    expression: meta.expression,
+                                    category: 'reader',
+                                    kind: 'fieldnames_introspection',
+                                    reason: `Struct merge "${meta.expression}" copies fields from a source struct with statically unknown or dynamic keys.`
+                                }, st.consumerRelPrefix)
+                            }
+                        } else if (meta.mode === 'fill_missing') {
+                            for (const k of srcKeyInfo.keys) {
+                                if (!isValidMatlabFieldName(k)) continue
+                                synthesizedLazyMergeAccesses.push({
+                                    st,
+                                    role: 'existence_check',
+                                    path: [k],
+                                    siteKey: `merge|${childId}|${mergeFrame.chainKey}|check|${k}`,
+                                    occurrence: {
+                                        uri: meta.uri,
+                                        range: meta.range,
+                                        expression: meta.expression,
+                                        enclosingScope: meta.enclosingScope,
+                                        syntaxKind: 'helper_existence_check',
+                                        matchRole: 'exact',
+                                        conditional: mergeCond,
+                                        viaHelper: meta.viaHelper ?? meta.enclosingScope
+                                    },
+                                    conditional: mergeCond
+                                })
+                            }
+                            if (!srcKeyInfo.isComplete) {
+                                sawStructTaintInForward = true
+                                addConsumedUnresolved({
+                                    uri: meta.uri,
+                                    range: meta.range,
+                                    expression: meta.expression,
+                                    category: 'existence_check',
+                                    kind: 'fieldnames_introspection',
+                                    reason: `Struct merge "${meta.expression}" copies fields from a source struct with statically unknown or dynamic keys.`
+                                }, st.consumerRelPrefix)
+                            }
+                        }
+                    }
                     const stepMerge = (fromDst: boolean): void => {
+                        synthesizeLazyMerge(fromDst)
                         const selfSet = fromDst ? child.dst : child.src
                         const otherSet = fromDst ? child.src : child.dst
                         const otherShadows = (fromDst && child.mode === 'overwrite') || (!fromDst && child.mode === 'fill_missing')
                         if (st.currentPath.length > 0) {
                             const topKey = st.currentPath[0]
-                            const selfP = graph.getTopLevelKeyPresence(selfSet, topKey)
-                            const otherP = graph.getTopLevelKeyPresence(otherSet, topKey)
+                            const selfP = graph.getTopLevelKeyPresence(selfSet, topKey, undefined, mergeFrame)
+                            const otherP = graph.getTopLevelKeyPresence(otherSet, topKey, undefined, mergeFrame)
                             if (!fromDst && selfP === 'never') {
                                 return
                             }
@@ -1247,13 +1485,13 @@ export async function describeStructShapeFromGraph (
                             } else if (fromDst && selfP === 'conditional' && otherP === 'always') {
                                 nextUncond = null
                             }
-                            enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, nextUncond)
+                            enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, nextUncond, mergeFrame)
                             return
                         }
 
                         // Whole-struct propagation at currentPath === []: enforce shallow per-key ownership & conditional shadowing
                         if (!fromDst) {
-                            const selfKeys = graph.collectKnownTopLevelKeys(child.src)
+                            const selfKeys = graph.collectKnownTopLevelKeys(child.src, [], undefined, mergeFrame)
                             if (selfKeys.isComplete) {
                                 for (const k of selfKeys.keys) {
                                     if (!isValidMatlabFieldName(k) || maskCoversPath(st.anyMask, [k])) {
@@ -1263,8 +1501,8 @@ export async function describeStructShapeFromGraph (
                                     let nextUncond: KilledMask | null = (st.uncondMask == null || maskCoversPath(st.uncondMask, [k]))
                                         ? null
                                         : rebaseKilledMask(st.uncondMask, [k])
-                                    const otherP = graph.getTopLevelKeyPresence(child.dst, k)
-                                    const selfP = graph.getTopLevelKeyPresence(child.src, k)
+                                    const otherP = graph.getTopLevelKeyPresence(child.dst, k, undefined, mergeFrame)
+                                    const selfP = graph.getTopLevelKeyPresence(child.src, k, undefined, mergeFrame)
                                     if (child.mode === 'fill_missing') {
                                         if (otherP === 'always') {
                                             continue
@@ -1294,17 +1532,18 @@ export async function describeStructShapeFromGraph (
                                         [...st.consumerRelPrefix, k],
                                         st.canCrossSymbolicOutput,
                                         rebasedAny,
-                                        nextUncond
+                                        nextUncond,
+                                        mergeFrame
                                     )
                                 }
                                 return
                             }
                             // Unknown/incomplete src keys: propagate at root while masking keys owned or shadowed by dst
-                            const otherKeys = graph.collectKnownTopLevelKeys(child.dst)
+                            const otherKeys = graph.collectKnownTopLevelKeys(child.dst, [], undefined, mergeFrame)
                             const addedAny: Array<readonly string[]> = [...st.anyMask]
                             let addedUncond: Array<readonly string[]> | null = st.uncondMask != null ? [...st.uncondMask] : null
                             for (const ok of otherKeys.keys) {
-                                const otherP = graph.getTopLevelKeyPresence(child.dst, ok)
+                                const otherP = graph.getTopLevelKeyPresence(child.dst, ok, undefined, mergeFrame)
                                 if (child.mode === 'fill_missing') {
                                     if (otherP === 'always') {
                                         addedAny.push([ok])
@@ -1328,16 +1567,16 @@ export async function describeStructShapeFromGraph (
                                     reason: `Other operand of ${child.expression} has statically unknown top-level keys.`
                                 }, st.consumerRelPrefix)
                             }
-                            enqueueConsumedState(childId, [], st.consumerRelPrefix, st.canCrossSymbolicOutput, addedAny, addedUncond)
+                            enqueueConsumedState(childId, [], st.consumerRelPrefix, st.canCrossSymbolicOutput, addedAny, addedUncond, mergeFrame)
                             return
                         }
 
                         // Coming from dst at currentPath === []
-                        const otherKeys = graph.collectKnownTopLevelKeys(child.src)
+                        const otherKeys = graph.collectKnownTopLevelKeys(child.src, [], undefined, mergeFrame)
                         const addedAny: Array<readonly string[]> = [...st.anyMask]
                         let addedUncond: Array<readonly string[]> | null = st.uncondMask != null ? [...st.uncondMask] : null
                         for (const ok of otherKeys.keys) {
-                            const otherP = graph.getTopLevelKeyPresence(child.src, ok)
+                            const otherP = graph.getTopLevelKeyPresence(child.src, ok, undefined, mergeFrame)
                             if (child.mode === 'overwrite') {
                                 if (otherP === 'always') {
                                     addedAny.push([ok])
@@ -1346,7 +1585,7 @@ export async function describeStructShapeFromGraph (
                                     addedUncond?.push([ok])
                                 }
                             } else {
-                                const dstP = graph.getTopLevelKeyPresence(child.dst, ok)
+                                const dstP = graph.getTopLevelKeyPresence(child.dst, ok, undefined, mergeFrame)
                                 if (dstP === 'never' && otherP !== 'never') {
                                     addedAny.push([ok])
                                     addedUncond?.push([ok])
@@ -1367,7 +1606,7 @@ export async function describeStructShapeFromGraph (
                                 reason: `Other operand of ${child.expression} has statically unknown top-level keys.`
                             }, st.consumerRelPrefix)
                         }
-                        enqueueConsumedState(childId, [], st.consumerRelPrefix, st.canCrossSymbolicOutput, addedAny, addedUncond)
+                        enqueueConsumedState(childId, [], st.consumerRelPrefix, st.canCrossSymbolicOutput, addedAny, addedUncond, mergeFrame)
                     }
                     if (child.dst.has(st.nodeId)) {
                         stepMerge(true)
@@ -1397,7 +1636,7 @@ export async function describeStructShapeFromGraph (
                             child.sourceVersions.size === 0 && child.pathScope.kind === 'subtree' && st.currentPath.length === 0 &&
                             graph.isPrimitiveField(projBase, [...projPrefix, ...st.consumerRelPrefix, ...child.pathScope.path])
                         if (primitiveUpdate || !pathScopeOverlaps(child.pathScope, st.currentPath)) {
-                            enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                            enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
                         } else if (
                             child.pathScope.kind !== 'all' &&
                             isPathPrefix(st.currentPath, child.pathScope.path) &&
@@ -1405,7 +1644,7 @@ export async function describeStructShapeFromGraph (
                         ) {
                             const killedRel = child.pathScope.path.slice(st.currentPath.length)
                             if (maskCoversPath(st.anyMask, killedRel)) {
-                                enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                                enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
                             } else {
                                 sawStructTaintInForward = true
                                 addConsumedUnresolved({
@@ -1422,7 +1661,8 @@ export async function describeStructShapeFromGraph (
                                     st.consumerRelPrefix,
                                     st.canCrossSymbolicOutput,
                                     [...st.anyMask, killedRel],
-                                    st.uncondMask != null ? [...st.uncondMask, killedRel] : null
+                                    st.uncondMask != null ? [...st.uncondMask, killedRel] : null,
+                                    st.fwdStack
                                 )
                             }
                         } else {
@@ -1460,10 +1700,10 @@ export async function describeStructShapeFromGraph (
                         let path = st.currentPath
                         if (child.elementTransfer === 'read' && path[0] === cellElement) path = path.slice(1)
                         else if ((child.elementTransfer === 'slot' || child.cell != null) && path[0] !== cellElement) path = [cellElement, ...path]
-                        enqueueConsumedState(childId, path, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                        enqueueConsumedState(childId, path, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
                     } else if (child.cell != null || (child.indexedMember != null && st.currentPath.length === 0 &&
                         graph.isPrimitiveField(projBase, [...projPrefix, ...st.consumerRelPrefix, ...child.indexedMember]))) {
-                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
                     } else if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
                         escapedPaths.add(pathToKey(st.consumerRelPrefix))
                         addConsumedUnresolved({
@@ -1475,7 +1715,7 @@ export async function describeStructShapeFromGraph (
                             reason: child.reason
                         }, st.consumerRelPrefix)
                     } else if (child.originClass === 'opaque_expr' && unmodeledLoopOpaqueNodes.has(childId)) {
-                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask)
+                        enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
                     }
                     break
                 }
@@ -1537,6 +1777,9 @@ export async function describeStructShapeFromGraph (
                     continue
                 }
                 for (const st of states) {
+                    if (acc.onlyForFormalQueryScope != null && st.fwdStack != null) {
+                        continue
+                    }
                     if (!isPathPrefix(st.currentPath, acc.path)) {
                         continue
                     }
@@ -1611,6 +1854,50 @@ export async function describeStructShapeFromGraph (
         }
     }
 
+    for (const synth of synthesizedLazyMergeAccesses) {
+        const { st } = synth
+        if (!isPathPrefix(st.currentPath, synth.path)) {
+            continue
+        }
+        const accSuffix = synth.path.slice(st.currentPath.length)
+        if (maskCoversPath(st.anyMask, accSuffix)) {
+            continue
+        }
+        const rel = [...st.consumerRelPrefix, ...accSuffix]
+        if (rel.length === 0 || !rel.every(isValidMatlabFieldName)) {
+            continue
+        }
+        for (let j = 1; j < rel.length; j++) {
+            consumedParentPaths.add(pathToKey(rel.slice(0, j)))
+        }
+        const isRequiredHere =
+            st.uncondMask != null &&
+            !maskCoversPath(st.uncondMask, accSuffix) &&
+            !synth.conditional &&
+            synth.role === 'reader'
+        if (rel.length > maxDepth) {
+            const capNode = ensureConsumedNode(rel.slice(0, maxDepth))
+            responseTruncated = true
+            if (isRequiredHere) capNode.consumed = 'required'
+            else if (synth.role === 'reader' && capNode.consumed === 'never') capNode.consumed = 'optional'
+            if (synth.role === 'existence_check') capNode.hasExistenceCheck = true
+        }
+        if (rel.length > analysisDepth) {
+            ensureConsumedNode(rel.slice(0, analysisDepth)).truncatedByDepth = true
+            consumedTruncatedByDepth = true
+        } else {
+            const targetNode = ensureConsumedNode(rel)
+            if (isRequiredHere) targetNode.consumed = 'required'
+            else if (synth.role === 'reader' && targetNode.consumed === 'never') targetNode.consumed = 'optional'
+            if (synth.role === 'existence_check') {
+                targetNode.hasExistenceCheck = true
+                targetNode.existenceChecks.add(synth.occurrence, synth.siteKey)
+            } else {
+                targetNode.readers.add(synth.occurrence, synth.siteKey)
+            }
+        }
+    }
+
     // Attach subtree-scoped consumed taints to matching nodes
     for (const [pk, findings] of consumedSubtreeTaints) {
         const segs = pk.split('.')
@@ -1645,8 +1932,9 @@ export async function describeStructShapeFromGraph (
     // ========================================================================
     const producedMemo = new Map<string, ProducedTreeAcc>()
     const producedInProgress = new Set<string>()
-    const producedActiveNodeCounts = new Map<VersionId, number>()
+    const producedActiveNodeCounts = new Map<string, number>()
     const backwardVisitedNodes = new Set<VersionId>()
+    const backwardVisitedFrames = new Set<string>()
     const materializationBudget: MaterializationBudget = {
         remaining: MAX_MATERIALIZED_FIELD_NODES,
         exhausted: false
@@ -1654,11 +1942,11 @@ export async function describeStructShapeFromGraph (
     let producedVisitCount = 0
     let backwardHasEscapeTaint = false
 
-    const shouldTreatValueAsStruct = (valVs: VersionSet, relPath: readonly string[]): boolean => {
+    const shouldTreatValueAsStruct = (valVs: VersionSet, relPath: readonly string[], frame: SubstFrame | null): boolean => {
         if (valVs.size === 0) {
             return false
         }
-        if (hasTransitiveStructProvenanceAt(graph, valVs, [])) {
+        if (hasTransitiveStructProvenanceAt(graph, valVs, [], new Set(), new Map(), frame)) {
             return true
         }
         if (hasStructSpecificNodeTaint(graph, valVs, selected.scopeKey)) {
@@ -1697,7 +1985,8 @@ export async function describeStructShapeFromGraph (
         siteId: string | undefined,
         rhsVs: VersionSet,
         baseDepth: number,
-        parentRelPrefix: readonly string[]
+        parentRelPrefix: readonly string[],
+        frame: SubstFrame | null
     ): Traversal<ProducedTreeResult> {
         const out = base
         if (rel.length === 0) {
@@ -1761,8 +2050,8 @@ export async function describeStructShapeFromGraph (
         curField.unresolved.clear()
         let hitCycle = false
         const fullRel = [...parentRelPrefix, ...rel]
-        if (shouldTreatValueAsStruct(rhsVs, fullRel)) {
-            const rhsRes = yield computeProducedSet(rhsVs, [], baseDepth + rel.length, fullRel)
+        if (shouldTreatValueAsStruct(rhsVs, fullRel, frame)) {
+            const rhsRes = yield computeProducedSet(rhsVs, [], baseDepth + rel.length, fullRel, frame)
             hitCycle = rhsRes.hitCycle
             for (const [ck, cf] of rhsRes.tree.fields.entries()) {
                 curField.children.set(ck, cf)
@@ -1802,18 +2091,88 @@ export async function describeStructShapeFromGraph (
         return out
     }
 
+    const semanticFrameKeyCache = new WeakMap<SubstFrame, string>()
+    const resolveSemanticArgToken = (id: VersionId, curFrame: SubstFrame | null, out: Set<string>, depth = 0): void => {
+        if (depth > MAX_LAZY_CALL_DEPTH) {
+            out.add(`${id}@${curFrame?.chainKey ?? ''}`)
+            return
+        }
+        if (curFrame == null) {
+            out.add(id)
+            return
+        }
+        const defRes = graph.resolveParamDefaultInFrame(id, curFrame)
+        if (defRes != null) {
+            if (defRes.versions.size === 0) {
+                out.add('_')
+            } else {
+                for (const v of defRes.versions) {
+                    resolveSemanticArgToken(v, defRes.nextFrame, out, depth + 1)
+                }
+            }
+            return
+        }
+        const node = graph.nodes.get(id)
+        if (node?.kind === 'param') {
+            const pRes = graph.resolveParamInFrame(node, curFrame)
+            if (pRes.kind === 'supplied') {
+                if (pRes.versions.size === 0) {
+                    out.add('_')
+                } else {
+                    for (const v of pRes.versions) {
+                        resolveSemanticArgToken(v, pRes.nextFrame, out, depth + 1)
+                    }
+                }
+                return
+            }
+            if (pRes.kind === 'omitted') {
+                out.add(`omit@${pRes.uri}:${pRes.range.start.line}:${pRes.range.start.character}`)
+                return
+            }
+            out.add(`${id}@`)
+            return
+        }
+        if (!graph.hasNodeParamDependency(id)) {
+            out.add(id)
+            return
+        }
+        out.add(`${id}@${getSemanticFrameKey(curFrame)}`)
+    }
+    const getSemanticFrameKey = (frame: SubstFrame): string => {
+        const cached = semanticFrameKeyCache.get(frame)
+        if (cached != null) return cached
+        const b = frame.binding
+        const argParts = b.callerArgs.map(argVs => {
+            if (argVs.size === 0) return '_'
+            const tokens = new Set<string>()
+            for (const id of argVs) {
+                resolveSemanticArgToken(id, frame.parent, tokens)
+            }
+            return [...tokens].sort().join(',')
+        })
+        const omitPart = b.omittedArgIndices != null && b.omittedArgIndices.size > 0
+            ? `|o:${[...b.omittedArgIndices].sort((a, c) => a - c).join(',')}@${b.callSiteUri}:${b.callSiteRange.start.line}:${b.callSiteRange.start.character}`
+            : ''
+        const key = `${b.calleeScopeKey}(${argParts.join(';')}${omitPart})`
+        semanticFrameKeyCache.set(frame, key)
+        return key
+    }
+
     function * computeProducedNode (
         nodeId: VersionId,
         prefixPath: readonly string[],
         depth: number,
-        relPrefix: readonly string[]
+        relPrefix: readonly string[],
+        frame: SubstFrame | null
     ): Traversal<ProducedTreeResult> {
         if (materializationBudget.exhausted) {
             const cap = makeEmptyProducedTree()
             cap.analysisLimited = true
             return { tree: cap, hitCycle: true }
         }
-        const curStackCount = producedActiveNodeCounts.get(nodeId) ?? 0
+        const frameKey = frame == null ? '' : frame.chainKey
+        const activeKey = frameKey.length === 0 ? nodeId : `${nodeId}|${frameKey}`
+        const curStackCount = producedActiveNodeCounts.get(activeKey) ?? 0
         if (prefixPath.length > MAX_TRAVERSAL_PREFIX_DEPTH || curStackCount >= MAX_SAME_NODE_ACTIVE_STACK) {
             const cyc = makeEmptyProducedTree()
             const reason = 'Recursive or growing-prefix struct value cycle encountered while reconstructing produced shape.'
@@ -1827,7 +2186,10 @@ export async function describeStructShapeFromGraph (
             })
             return { tree: cyc, hitCycle: true }
         }
-        const memoKey = `${nodeId}|${pathToKey(prefixPath)}|${depth}|${getConsumedContextSig(relPrefix)}`
+        const effectiveFrameKey = frame == null || !graph.hasNodeParamDependency(nodeId) ? '' : getSemanticFrameKey(frame)
+        const memoKey = effectiveFrameKey.length === 0
+            ? `${nodeId}|${pathToKey(prefixPath)}|${depth}|${getConsumedContextSig(relPrefix)}`
+            : `${nodeId}|${effectiveFrameKey}|${pathToKey(prefixPath)}|${depth}|${getConsumedContextSig(relPrefix)}`
 
         const cached = producedMemo.get(memoKey)
         if (cached != null) {
@@ -1853,14 +2215,29 @@ export async function describeStructShapeFromGraph (
             return { tree: cap, hitCycle: true }
         }
 
+        const defRes = graph.resolveParamDefaultInFrame(nodeId, frame)
+        if (defRes != null) {
+            backwardVisitedNodes.add(nodeId)
+            backwardVisitedFrames.add(activeKey)
+            producedInProgress.add(memoKey)
+            producedActiveNodeCounts.set(activeKey, curStackCount + 1)
+            try {
+                return yield computeProducedSet(defRes.versions, prefixPath, depth, relPrefix, defRes.nextFrame)
+            } finally {
+                producedInProgress.delete(memoKey)
+                popActiveNode(producedActiveNodeCounts, activeKey, curStackCount)
+            }
+        }
+
         const node = graph.nodes.get(nodeId)
         if (node == null) {
             return { tree: makeEmptyProducedTree(), hitCycle: false }
         }
 
         backwardVisitedNodes.add(nodeId)
+        backwardVisitedFrames.add(activeKey)
         producedInProgress.add(memoKey)
-        producedActiveNodeCounts.set(nodeId, curStackCount + 1)
+        producedActiveNodeCounts.set(activeKey, curStackCount + 1)
 
         let resTree = makeEmptyProducedTree()
         let hitCycle = false
@@ -1868,7 +2245,7 @@ export async function describeStructShapeFromGraph (
         try {
             // If at depth cap, detect whether any child fields exist under prefixPath without expanding them
             if (depth >= analysisDepth) {
-                const keyInfo = graph.collectKnownTopLevelKeys(new Set([nodeId]), prefixPath)
+                const keyInfo = graph.collectKnownTopLevelKeys(new Set([nodeId]), prefixPath, undefined, frame)
                 if (keyInfo.keys.size > 0) {
                     resTree.truncatedByDepth = true
                 }
@@ -1880,7 +2257,7 @@ export async function describeStructShapeFromGraph (
                             const head = prefixPath[0]
                             const childVs = node.fields.get(head)
                             if (childVs != null && childVs.size > 0) {
-                                const sub = yield computeProducedSet(childVs, prefixPath.slice(1), depth, relPrefix)
+                                const sub = yield computeProducedSet(childVs, prefixPath.slice(1), depth, relPrefix, frame)
                                 resTree = sub.tree
                                 resTree.origins.add(node.label)
                                 hitCycle = sub.hitCycle
@@ -1905,8 +2282,8 @@ export async function describeStructShapeFromGraph (
                                     unresolved: new FieldCandidates()
                                 }
                                 const childRel = [...relPrefix, k]
-                                if (shouldTreatValueAsStruct(valVs, childRel)) {
-                                    const sub = yield computeProducedSet(valVs, [], depth + 1, childRel)
+                                if (shouldTreatValueAsStruct(valVs, childRel, frame)) {
+                                    const sub = yield computeProducedSet(valVs, [], depth + 1, childRel, frame)
                                     if (sub.hitCycle) {
                                         hitCycle = true
                                     }
@@ -1931,16 +2308,16 @@ export async function describeStructShapeFromGraph (
                     case 'write': {
                         if (pathsEqual(node.path, prefixPath)) {
                             resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
-                            const sub = yield computeProducedSet(node.rhs, [], depth, relPrefix)
+                            const sub = yield computeProducedSet(node.rhs, [], depth, relPrefix, frame)
                             resTree = sub.tree
                             resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
                             hitCycle = sub.hitCycle
                         } else if (isPathPrefix(node.path, prefixPath)) {
-                            const sub = yield computeProducedSet(node.rhs, prefixPath.slice(node.path.length), depth, relPrefix)
+                            const sub = yield computeProducedSet(node.rhs, prefixPath.slice(node.path.length), depth, relPrefix, frame)
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                         } else if (isPathPrefix(prefixPath, node.path)) {
-                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix, frame)
                             const rel = node.path.slice(prefixPath.length)
                             const overlaid = yield overlayWriteOnProducedTree(
                                 prevSub.tree,
@@ -1949,13 +2326,14 @@ export async function describeStructShapeFromGraph (
                                 node.siteId,
                                 node.rhs,
                                 depth,
-                                relPrefix
+                                relPrefix,
+                                frame
                             )
                             resTree = overlaid.tree
                             resTree.origins.add(node.occurrence.originLabel ?? node.occurrence.enclosingScope)
                             hitCycle = prevSub.hitCycle || overlaid.hitCycle
                         } else {
-                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix, frame)
                             resTree = prevSub.tree
                             hitCycle = prevSub.hitCycle
                         }
@@ -1965,24 +2343,24 @@ export async function describeStructShapeFromGraph (
                         if (isPathPrefix(node.path, prefixPath)) {
                             resTree = makeEmptyProducedTree()
                         } else if (isPathPrefix(prefixPath, node.path)) {
-                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix, frame)
                             resTree = deletePathFromProducedTree(prevSub.tree, node.path.slice(prefixPath.length))
                             hitCycle = prevSub.hitCycle
                         } else {
-                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                            const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix, frame)
                             resTree = prevSub.tree
                             hitCycle = prevSub.hitCycle
                         }
                         break
                     }
                     case 'dynamic_write': {
-                        const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                        const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix, frame)
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
                         // Replacing elements of an existing primitive array preserves
                         // its leaf type. Keep the indexed write visible for a query on the container.
                         const primitiveLeaf = node.kindTag === 'non_scalar_indexing' && node.pathScope.kind === 'subtree' &&
-                            isPathPrefix(node.pathScope.path, prefixPath) && graph.isPrimitiveField(node.prev, node.pathScope.path)
+                            isPathPrefix(node.pathScope.path, prefixPath) && graph.isPrimitiveField(node.prev, node.pathScope.path, frame)
                         if (!primitiveLeaf && pathScopeOverlaps(node.pathScope, prefixPath)) {
                             resTree.unresolved.add({
                                 uri: node.uri,
@@ -1996,7 +2374,7 @@ export async function describeStructShapeFromGraph (
                         break
                     }
                     case 'dynamic_kill': {
-                        const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix)
+                        const prevSub = yield computeProducedSet(node.prev, prefixPath, depth, relPrefix, frame)
                         resTree = prevSub.tree
                         hitCycle = prevSub.hitCycle
                         if (pathScopeOverlaps(node.pathScope, prefixPath)) {
@@ -2057,28 +2435,41 @@ export async function describeStructShapeFromGraph (
                         break
                     }
                     case 'copy': {
-                        const sub = yield computeProducedSet(node.from, prefixPath, depth, relPrefix)
+                        const sub = yield computeProducedSet(node.from, prefixPath, depth, relPrefix, frame)
                         resTree = sub.tree
                         hitCycle = sub.hitCycle
                         break
                     }
                     case 'project': {
-                        const sub = yield computeProducedSet(node.base, [...node.prefix, ...prefixPath], depth, relPrefix)
+                        const sub = yield computeProducedSet(node.base, [...node.prefix, ...prefixPath], depth, relPrefix, frame)
                         resTree = sub.tree
                         hitCycle = sub.hitCycle
                         break
                     }
                     case 'call_return': {
-                        const sub = yield computeProducedSet(node.body, prefixPath, depth, relPrefix)
-                        resTree = sub.tree
-                        resTree.origins.add(node.label)
-                        hitCycle = sub.hitCycle
+                        if (node.lazyBinding != null) {
+                            if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                                resTree.analysisLimited = true
+                                hitCycle = true
+                                break
+                            }
+                            const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                            const sub = yield computeProducedSet(node.body, prefixPath, depth, relPrefix, nextFrame)
+                            resTree = sub.tree
+                            resTree.origins.add(node.label)
+                            hitCycle = sub.hitCycle
+                        } else {
+                            const sub = yield computeProducedSet(node.body, prefixPath, depth, relPrefix, frame)
+                            resTree = sub.tree
+                            resTree.origins.add(node.label)
+                            hitCycle = sub.hitCycle
+                        }
                         break
                     }
                     case 'branch_join': {
                         const brTrees: ProducedTreeAcc[] = []
                         for (const br of node.branches) {
-                            const sub = yield computeProducedSet(br, prefixPath, depth, relPrefix)
+                            const sub = yield computeProducedSet(br, prefixPath, depth, relPrefix, frame)
                             if (sub.hitCycle) {
                                 hitCycle = true
                             }
@@ -2091,18 +2482,18 @@ export async function describeStructShapeFromGraph (
                         if (prefixPath.length > 0) {
                             const topKey = prefixPath[0]
                             const { primary, secondary, primaryLabel } = getMergePrecedence(node)
-                            const pP = graph.getTopLevelKeyPresence(primary, topKey)
+                            const pP = graph.getTopLevelKeyPresence(primary, topKey, undefined, frame)
                             if (pP === 'always') {
-                                const sub = yield computeProducedSet(primary, prefixPath, depth, relPrefix)
+                                const sub = yield computeProducedSet(primary, prefixPath, depth, relPrefix, frame)
                                 resTree = sub.tree
                                 hitCycle = sub.hitCycle
                             } else if (pP === 'never') {
-                                const sub = yield computeProducedSet(secondary, prefixPath, depth, relPrefix)
+                                const sub = yield computeProducedSet(secondary, prefixPath, depth, relPrefix, frame)
                                 resTree = sub.tree
                                 hitCycle = sub.hitCycle
                             } else {
-                                const pSub = yield computeProducedSet(primary, prefixPath, depth, relPrefix)
-                                const sSub = yield computeProducedSet(secondary, prefixPath, depth, relPrefix)
+                                const pSub = yield computeProducedSet(primary, prefixPath, depth, relPrefix, frame)
+                                const sSub = yield computeProducedSet(secondary, prefixPath, depth, relPrefix, frame)
                                 resTree = joinProducedTrees([pSub.tree, sSub.tree], false, materializationBudget)
                                 hitCycle = pSub.hitCycle || sSub.hitCycle
                                 if (pP === 'unknown') {
@@ -2120,8 +2511,8 @@ export async function describeStructShapeFromGraph (
                         }
 
                         // Shallow 1-level merge at prefixPath === []
-                        const dSub = yield computeProducedSet(node.dst, [], depth, relPrefix)
-                        const sSub = yield computeProducedSet(node.src, [], depth, relPrefix)
+                        const dSub = yield computeProducedSet(node.dst, [], depth, relPrefix, frame)
+                        const sSub = yield computeProducedSet(node.src, [], depth, relPrefix, frame)
                         hitCycle = dSub.hitCycle || sSub.hitCycle
                         const merged = makeEmptyProducedTree()
                         merged.truncatedByDepth = dSub.tree.truncatedByDepth || sSub.tree.truncatedByDepth
@@ -2203,28 +2594,45 @@ export async function describeStructShapeFromGraph (
                         break
                     }
                     case 'param': {
-                        const incoming = graph.paramIncomingArgs.get(node.id)
-                        if (incoming != null && incoming.size > 0) {
-                            const argTrees: ProducedTreeAcc[] = []
-                            for (const argId of incoming) {
-                                const sub = yield computeProducedNode(argId, prefixPath, depth, relPrefix)
-                                if (sub.hitCycle) {
-                                    hitCycle = true
-                                }
-                                argTrees.push(sub.tree)
-                            }
-                            resTree = joinProducedTrees(argTrees, false, materializationBudget)
-                        } else {
-                            resTree.origins.add(node.label)
-                            const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
+                        const pRes = graph.resolveParamInFrame(node, frame)
+                        if (pRes.kind === 'supplied') {
+                            const sub = yield computeProducedSet(pRes.versions, prefixPath, depth, relPrefix, pRes.nextFrame)
+                            resTree = sub.tree
+                            hitCycle = sub.hitCycle
+                        } else if (pRes.kind === 'omitted') {
+                            backwardHasEscapeTaint = true
                             resTree.unresolved.add({
-                                uri: targetIR.uri,
-                                range: selected.range,
-                                expression: node.label,
+                                uri: pRes.uri,
+                                range: pRes.range,
+                                expression: 'opaque_expr',
                                 category: 'producer',
-                                kind: 'unbound_param',
-                                reason
+                                kind: 'unknown_origin_access',
+                                reason: pRes.reason
                             })
+                        } else {
+                            const incoming = graph.paramIncomingArgs.get(node.id)
+                            if (incoming != null && incoming.size > 0) {
+                                const argTrees: ProducedTreeAcc[] = []
+                                for (const argId of incoming) {
+                                    const sub = yield computeProducedNode(argId, prefixPath, depth, relPrefix, null)
+                                    if (sub.hitCycle) {
+                                        hitCycle = true
+                                    }
+                                    argTrees.push(sub.tree)
+                                }
+                                resTree = joinProducedTrees(argTrees, false, materializationBudget)
+                            } else {
+                                resTree.origins.add(node.label)
+                                const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
+                                resTree.unresolved.add({
+                                    uri: targetIR.uri,
+                                    range: selected.range,
+                                    expression: node.label,
+                                    category: 'producer',
+                                    kind: 'unbound_param',
+                                    reason
+                                })
+                            }
                         }
                         break
                     }
@@ -2243,15 +2651,22 @@ export async function describeStructShapeFromGraph (
                             })
                             break
                         }
-                        const sub = yield computeProducedSet(node.init, prefixPath, depth, relPrefix)
+                        const sub = yield computeProducedSet(node.init, prefixPath, depth, relPrefix, null)
                         resTree = sub.tree
                         resTree.origins.add(node.label)
                         hitCycle = sub.hitCycle
                         break
                     }
                     case 'unknown': {
+                        const slotRes = graph.resolveCellSlotInFrame(node, frame)
+                        if (slotRes != null) {
+                            const sub = yield computeProducedSet(slotRes.versions, prefixPath, depth, relPrefix, slotRes.frame)
+                            resTree = sub.tree
+                            hitCycle = sub.hitCycle
+                            break
+                        }
                         if ((node.cell != null && relPrefix.length > 0) || node.payload != null) {
-                            const sub = yield computeProducedSet(node.payload ?? node.inputVersions, prefixPath, depth, relPrefix)
+                            const sub = yield computeProducedSet(node.payload ?? node.inputVersions, prefixPath, depth, relPrefix, frame)
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                             break
@@ -2260,7 +2675,7 @@ export async function describeStructShapeFromGraph (
                             backwardHasEscapeTaint = true
                         }
                         if (node.inputVersions.size > 0) {
-                            const sub = yield computeProducedSet(node.inputVersions, prefixPath, depth, relPrefix)
+                            const sub = yield computeProducedSet(node.inputVersions, prefixPath, depth, relPrefix, frame)
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                         }
@@ -2279,6 +2694,9 @@ export async function describeStructShapeFromGraph (
 
             // Apply node-level producer taints overlapping prefixPath
             for (const t of graph.nodeTaints.get(nodeId) ?? []) {
+                if (graph.shouldSuppressNodeTaint(node, t, frame)) {
+                    continue
+                }
                 if (!taintAppliesToPath(t, selected.scopeKey, prefixPath)) {
                     continue
                 }
@@ -2299,11 +2717,17 @@ export async function describeStructShapeFromGraph (
             }
         } finally {
             producedInProgress.delete(memoKey)
-            popActiveNode(producedActiveNodeCounts, nodeId, curStackCount)
+            popActiveNode(producedActiveNodeCounts, activeKey, curStackCount)
         }
 
-        // Memoization costs a root clone and only pays off when another consumer can reuse it.
-        if (!hitCycle && !materializationBudget.exhausted && graph.hasMultipleConsumers(nodeId)) {
+        // Memoization costs a root clone and only pays off when another consumer (or caller frame) can reuse it.
+        if (!hitCycle && !materializationBudget.exhausted && (
+            graph.hasMultipleConsumers(nodeId) ||
+            effectiveFrameKey === '' ||
+            graph.lazyOutputCallReturns.has(nodeId) ||
+            graph.lazyCallArgEdges.has(nodeId) ||
+            node?.kind === 'call_return'
+        )) {
             producedMemo.set(memoKey, shallowCloneProducedTreeAcc(resTree))
         }
         return { tree: resTree, hitCycle }
@@ -2313,7 +2737,8 @@ export async function describeStructShapeFromGraph (
         vs: VersionSet,
         prefixPath: readonly string[],
         depth: number,
-        relPrefix: readonly string[]
+        relPrefix: readonly string[],
+        frame: SubstFrame | null
     ): Traversal<ProducedTreeResult> {
         if (vs.size === 0) {
             return { tree: makeEmptyProducedTree(), hitCycle: false }
@@ -2321,7 +2746,7 @@ export async function describeStructShapeFromGraph (
         const trees: ProducedTreeAcc[] = []
         let anyCycle = false
         for (const id of vs) {
-            const sub = yield computeProducedNode(id, prefixPath, depth, relPrefix)
+            const sub = yield computeProducedNode(id, prefixPath, depth, relPrefix, frame)
             if (sub.hitCycle) {
                 anyCycle = true
             }
@@ -2330,7 +2755,7 @@ export async function describeStructShapeFromGraph (
         return { tree: joinProducedTrees(trees, false, materializationBudget), hitCycle: anyCycle }
     }
 
-    const producedRootRes = runTraversal(computeProducedSet(selected.versions, selected.prefixPath, 0, []))
+    const producedRootRes = await runTraversalAsync(computeProducedSet(selected.versions, selected.prefixPath, 0, [], null), cancel)
     const producedTree = producedRootRes.tree
 
     // ========================================================================
@@ -2350,7 +2775,7 @@ export async function describeStructShapeFromGraph (
                 produced = produced?.get(key)?.children
                 consumed = consumed?.get(key)?.children
             }
-            const receivers = prefix.length === 0 ? visitorInputs(graph, nodes, consumedVisitedNodes) : new Set<VersionId>()
+            const receivers = prefix.length === 0 ? visitorInputs(graph, [...nodes.values()], consumedVisitedNodes) : []
             if (!closedTree || produced == null || produced.size === 0 || consumed == null ||
                 !coversRecursiveVisit(visit, produced, consumed, graph, receivers)) {
                 if (prefix.length === 0) candidates.addAll(findings)
@@ -2364,7 +2789,10 @@ export async function describeStructShapeFromGraph (
         }
     }
 
-    const isCovered = (id: VersionId): boolean => consumedVisitedNodes.has(id) || backwardVisitedNodes.has(id)
+    const isCovered = (id: VersionId, frame: SubstFrame | null = null): boolean => {
+        const key = frame == null ? id : `${id}|${frame.chainKey}`
+        return consumedVisitedFrames.has(key) || backwardVisitedFrames.has(key)
+    }
     for (const ul of unlinkedAccesses) {
         if (ul.unmodeledLoopHeaders != null && ul.unmodeledLoopHeaders.size > 0) {
             continue
