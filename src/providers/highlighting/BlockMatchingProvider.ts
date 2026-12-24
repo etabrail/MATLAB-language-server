@@ -65,7 +65,7 @@ class BlockMatchingProvider {
             const candidates = definitionBlocks.filter(b =>
                 b.end.line === position.line &&
                 this.isPositionInBlock(position, b) &&
-                this.isCharacterAtBlockEnd(lineText, character, b) &&
+                this.isCharacterAtBlockEnd(lineText, character, b.end.character) &&
                 !this.isEndClaimedByConditionalBlock(codeInfo, b)
             )
             matchedBlock = candidates.length > 0 ? this.getInnermostBlock(candidates) : undefined
@@ -140,7 +140,7 @@ class BlockMatchingProvider {
         } else {
             candidates = blocks.filter(b =>
                 b.endKeywordRange.start.line === line &&
-                this.isCharacterAtConditionalBlockEnd(lineText, character, b)
+                this.isCharacterAtBlockEnd(lineText, character, b.endKeywordRange.start.character)
             )
         }
 
@@ -220,34 +220,13 @@ class BlockMatchingProvider {
         })
     }
 
-    /** Checks if the character position corresponds to the specific 'end' keyword that closes this block. */
-    private isCharacterAtBlockEnd (lineText: string, character: number, block: Range): boolean {
-        const global = new RegExp(BLOCK_END_PATTERN.source, 'g')
-        let match: RegExpExecArray | null
-        while ((match = global.exec(lineText)) != null) {
-            const matchStart = match.index
-            const matchEnd = match.index + match[0].length
-            if (character >= matchStart && character <= matchEnd &&
-                block.end.character >= matchStart && block.end.character <= matchEnd) {
-                return true
-            }
+    /** Checks if the cursor and block-end offset belong to the same `end` keyword. */
+    private isCharacterAtBlockEnd (lineText: string, character: number, endCharacter: number): boolean {
+        const match = this.findKeywordMatchAtPosition(lineText, character, BLOCK_END_PATTERN)
+        if (match == null) {
+            return false
         }
-        return false
-    }
-
-    /** Checks if the character position corresponds to the specific 'end' keyword that closes this conditional block. */
-    private isCharacterAtConditionalBlockEnd (lineText: string, character: number, block: ConditionalBlockInfo): boolean {
-        const global = new RegExp(BLOCK_END_PATTERN.source, 'g')
-        let match: RegExpExecArray | null
-        while ((match = global.exec(lineText)) != null) {
-            const matchStart = match.index
-            const matchEnd = match.index + match[0].length
-            if (character >= matchStart && character <= matchEnd &&
-                block.endKeywordRange.start.character >= matchStart && block.endKeywordRange.start.character <= matchEnd) {
-                return true
-            }
-        }
-        return false
+        return endCharacter >= match.index && endCharacter <= match.index + match[0].length
     }
 
     /** Returns the block with the smallest line span (innermost nesting level). */
@@ -259,28 +238,29 @@ class BlockMatchingProvider {
         })
     }
 
-    /** Checks if the cursor position falls within a match of the given pattern on the line. */
-    private isCursorOnPattern (lineText: string, character: number, pattern: RegExp): boolean {
+    private findKeywordMatchAtPosition (lineText: string, character: number, pattern: RegExp): RegExpExecArray | undefined {
         const global = new RegExp(pattern.source, 'g')
         let match: RegExpExecArray | null
         while ((match = global.exec(lineText)) != null) {
             if (character >= match.index && character <= match.index + match[0].length) {
-                return true
+                return match
             }
         }
-        return false
+        return undefined
+    }
+
+    /** Checks if the cursor position falls within a match of the given pattern on the line. */
+    private isCursorOnPattern (lineText: string, character: number, pattern: RegExp): boolean {
+        return this.findKeywordMatchAtPosition(lineText, character, pattern) != null
     }
 
     /** Returns the range of the keyword matching the pattern at the given position, or undefined if none. */
     private getKeywordRangeAtPosition (lineText: string, position: Position, pattern: RegExp): Range | undefined {
-        const global = new RegExp(pattern.source, 'g')
-        let match: RegExpExecArray | null
-        while ((match = global.exec(lineText)) != null) {
-            if (position.character >= match.index && position.character <= match.index + match[0].length) {
-                return Range.create(position.line, match.index, position.line, match.index + match[0].length)
-            }
+        const match = this.findKeywordMatchAtPosition(lineText, position.character, pattern)
+        if (match == null) {
+            return undefined
         }
-        return undefined
+        return Range.create(position.line, match.index, position.line, match.index + match[0].length)
     }
 }
 
