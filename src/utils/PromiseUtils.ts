@@ -4,10 +4,8 @@
  * A promise with resolve and reject methods. Allows easier storing of the promise to be resolved elsewhere.
  */
 export interface ResolvablePromise<T> extends Promise<T> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    resolve: any
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    reject: any
+    resolve: (value: T | PromiseLike<T>) => void
+    reject: (reason?: unknown) => void
 }
 
 /**
@@ -15,12 +13,13 @@ export interface ResolvablePromise<T> extends Promise<T> {
  * @returns A resolvable promise
  */
 export function createResolvablePromise<T = void> (): ResolvablePromise<T> {
-    let res, rej;
-    const p = new Promise<T>((resolve, reject) => {
-        res = resolve;
-        rej = reject;
-    }) as ResolvablePromise<T>;
-    p.resolve = res;
-    p.reject = rej;
-    return p;
+    let resolvePromise!: (value: T | PromiseLike<T>) => void
+    let rejectPromise!: (reason?: unknown) => void
+    const promise = new Promise<T>((resolve, reject) => {
+        resolvePromise = resolve
+        rejectPromise = reject
+    }) as ResolvablePromise<T>
+    promise.resolve = resolvePromise
+    promise.reject = rejectPromise
+    return promise
 }
