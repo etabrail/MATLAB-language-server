@@ -4,16 +4,7 @@ import { ClientCapabilities } from 'vscode-languageserver'
 import Logger from '../logging/Logger'
 
 class ClientCapabilitiesManager {
-    private static instance: ClientCapabilitiesManager
-
     private clientCapabilities: ClientCapabilities | null = null
-
-    public static getInstance (): ClientCapabilitiesManager {
-        if (ClientCapabilitiesManager.instance == null) {
-            ClientCapabilitiesManager.instance = new ClientCapabilitiesManager()
-        }
-        return ClientCapabilitiesManager.instance
-    }
 
     /**
      * Stores the client capabilities received during the LSP initialize handshake.
@@ -82,4 +73,4 @@ class ClientCapabilitiesManager {
     }
 }
 
-export default ClientCapabilitiesManager.getInstance()
+export default new ClientCapabilitiesManager()

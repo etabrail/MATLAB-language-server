@@ -109,8 +109,6 @@ function cloneSettings (settings: Settings): Settings {
 }
 
 export class ConfigurationManager {
-    private static instance: ConfigurationManager
-
     private readonly settings: Settings
     private hasFetchedInitialConfiguration = false
 
@@ -144,14 +142,6 @@ export class ConfigurationManager {
             [Argument.MatlabUrl]: cliArgs[Argument.MatlabUrl] ?? '',
             [Argument.SnippetIgnoreList]: cliArgs[Argument.SnippetIgnoreList] ?? ''
         }
-    }
-
-    public static getInstance (): ConfigurationManager {
-        if (ConfigurationManager.instance == null) {
-            ConfigurationManager.instance = new ConfigurationManager()
-        }
-
-        return ConfigurationManager.instance
     }
 
     /**
@@ -282,4 +272,4 @@ export class ConfigurationManager {
     }
 }
 
-export default ConfigurationManager.getInstance()
+export default new ConfigurationManager()

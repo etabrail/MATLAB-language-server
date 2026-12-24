@@ -9,8 +9,6 @@ const SERVER_LOG = 'languageServerLog.txt'
 const MATLAB_LOG = 'matlabLog.txt'
 
 class Logger {
-    private static instance: Logger
-
     public readonly logDir: string
     private readonly languageServerLogFile: string
     private readonly matlabLogFile: string
@@ -37,14 +35,6 @@ class Logger {
         this.console = console
 
         this.log(`Log Directory: ${this.logDir}`)
-    }
-
-    public static getInstance (): Logger {
-        if (Logger.instance == null) {
-            Logger.instance = new Logger()
-        }
-
-        return Logger.instance
     }
 
     /**
@@ -111,4 +101,4 @@ function getCurrentTimeString (): string {
     return `${strFormatter(d.getHours())}:${strFormatter(d.getMinutes())}:${strFormatter(d.getSeconds())}`
 }
 
-export default Logger.getInstance()
+export default new Logger()

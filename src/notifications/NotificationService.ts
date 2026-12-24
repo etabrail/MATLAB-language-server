@@ -80,16 +80,6 @@ export enum Notification {
 }
 
 class NotificationService {
-    private static instance: NotificationService
-
-    public static getInstance (): NotificationService {
-        if (NotificationService.instance == null) {
-            NotificationService.instance = new NotificationService()
-        }
-
-        return NotificationService.instance
-    }
-
     /**
      * Sends a notification to the language client
      *
@@ -112,4 +102,4 @@ class NotificationService {
     }
 }
 
-export default NotificationService.getInstance()
+export default new NotificationService()
