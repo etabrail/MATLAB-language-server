@@ -21,6 +21,7 @@ import getMockMvm from '../../mocks/Mvm.mock'
 describe('CompletionSupportProvider', () => {
     let provider: CompletionSupportProvider
     let documentManager: TextDocuments<TextDocument>
+    let getDocStub: sinon.SinonStub
     let mockMvm: ReturnType<typeof getMockMvm>
     let doc: TextDocument
 
@@ -31,7 +32,7 @@ describe('CompletionSupportProvider', () => {
         provider = new CompletionSupportProvider(matlabLifecycleManager, mockMvm)
         documentManager = new TextDocuments(TextDocument)
         doc = TextDocument.create('file:///test.m', 'matlab', 1, content)
-        sinon.stub(documentManager, 'get').returns(doc)
+        getDocStub = sinon.stub(documentManager, 'get').returns(doc)
     }
 
     beforeEach(() => setup())
@@ -44,11 +45,11 @@ describe('CompletionSupportProvider', () => {
         }
 
         it('returns an empty completion list when document is missing or MVM is not ready', async () => {
-            (documentManager.get as sinon.SinonStub).returns(undefined)
+            getDocStub.returns(undefined)
             const missingDocList = await provider.handleCompletionRequest(params, documentManager)
             assert.deepStrictEqual(missingDocList.items, [])
 
-            ;(documentManager.get as sinon.SinonStub).returns(doc)
+            getDocStub.returns(doc)
             mockMvm.isReady.returns(false)
             const notReadyList = await provider.handleCompletionRequest(params, documentManager)
             assert.deepStrictEqual(notReadyList.items, [])
@@ -65,35 +66,61 @@ describe('CompletionSupportProvider', () => {
                             purpose: 'Top-level function'
                         }
                     },
-                    signatures: {
-                        functionName: 'foo',
-                        inputArguments: {
-                            name: 'mode',
-                            widgetType: 'list',
-                            widgetData: {
-                                choices: [
-                                    {
-                                        completion: '/tmp/data.mat',
-                                        displayString: 'data.mat',
-                                        matchType: 'filename',
-                                        purpose: 'MAT file'
-                                    },
-                                    {
-                                        completion: 'MATLAB:badArg',
-                                        displayString: "'MATLAB:badArg'",
-                                        matchType: 'messageId',
-                                        purpose: 'Diagnostic ID'
-                                    },
-                                    {
-                                        completion: 'for ${1:i} = 1:${2:n}\nend',
-                                        displayString: 'for loop',
-                                        matchType: 'codeSnippet',
-                                        purpose: 'Loop snippet'
-                                    }
-                                ]
+                    signatures: [
+                        {
+                            functionName: 'noArgs'
+                        },
+                        {
+                            functionName: 'foo',
+                            inputArguments: {
+                                name: 'mode',
+                                widgetType: 'list',
+                                widgetData: {
+                                    choices: [
+                                        {
+                                            completion: '/tmp/data.mat',
+                                            displayString: 'data.mat',
+                                            matchType: 'filename',
+                                            purpose: 'MAT file'
+                                        },
+                                        {
+                                            completion: 'MATLAB:badArg',
+                                            displayString: "'MATLAB:badArg'",
+                                            matchType: 'messageId',
+                                            purpose: 'Diagnostic ID'
+                                        },
+                                        {
+                                            completion: 'for ${1:i} = 1:${2:n}\nend',
+                                            displayString: 'for loop',
+                                            matchType: 'codeSnippet',
+                                            purpose: 'Loop snippet'
+                                        }
+                                    ]
+                                }
                             }
+                        },
+                        {
+                            functionName: 'bar',
+                            inputArguments: [
+                                {
+                                    name: 'emptyChoices',
+                                    widgetType: 'list',
+                                    widgetData: { choices: [] }
+                                },
+                                {
+                                    name: 'flag',
+                                    widgetType: 'list',
+                                    widgetData: {
+                                        choices: {
+                                            completion: 'fast',
+                                            matchType: 'literal',
+                                            purpose: 'Scalar argument choice'
+                                        }
+                                    }
+                                }
+                            ]
                         }
-                    }
+                    ]
                 }]
             })
 
@@ -136,12 +163,19 @@ describe('CompletionSupportProvider', () => {
                         detail: 'Loop snippet',
                         insertText: 'for ${1:i} = 1:${2:n}\nend',
                         insertTextFormat: InsertTextFormat.Snippet
+                    },
+                    {
+                        label: 'fast',
+                        kind: CompletionItemKind.Text,
+                        detail: 'Scalar argument choice',
+                        insertText: undefined,
+                        insertTextFormat: undefined
                     }
                 ]
             )
         })
 
-        it('filters snippet choices listed in SnippetIgnoreList while preserving others', async () => {
+        it('filters both array and scalar snippet choices listed in SnippetIgnoreList', async () => {
             sinon.stub(ConfigurationManager, 'getArgument')
                 .withArgs(Argument.SnippetIgnoreList)
                 .returns('ignoredSnippet;otherIgnored')
@@ -163,6 +197,21 @@ describe('CompletionSupportProvider', () => {
                                 purpose: 'Kept'
                             }
                         ]
+                    },
+                    signatures: {
+                        functionName: 'scalarSig',
+                        inputArguments: {
+                            name: 'opt',
+                            widgetType: 'list',
+                            widgetData: {
+                                choices: {
+                                    completion: 'skip2()',
+                                    displayString: 'otherIgnored',
+                                    matchType: 'codeSnippet',
+                                    purpose: 'Filtered scalar'
+                                }
+                            }
+                        }
                     }
                 }]
             })
@@ -179,15 +228,35 @@ describe('CompletionSupportProvider', () => {
         }
 
         it('returns null when document is missing or no signatures are returned', async () => {
-            (documentManager.get as sinon.SinonStub).returns(undefined)
+            getDocStub.returns(undefined)
             assert.strictEqual(await provider.handleSignatureHelpRequest(params, documentManager), null)
 
-            ;(documentManager.get as sinon.SinonStub).returns(doc)
+            getDocStub.returns(doc)
             mockMvm.feval.resolves({ result: [{}] })
             assert.strictEqual(await provider.handleSignatureHelpRequest(params, documentManager), null)
         })
 
-        it('formats scalar and array signatures, inputs, outputs, and empty arrays identically', async () => {
+        it('formats a scalar signature payload identically to an array payload', async () => {
+            mockMvm.feval.resolves({
+                result: [{
+                    signatures: {
+                        functionName: 'scalarFn',
+                        inputArguments: {
+                            name: 'x',
+                            widgetType: 'text',
+                            purpose: 'Only input'
+                        }
+                    }
+                }]
+            })
+
+            const help = await provider.handleSignatureHelpRequest(params, documentManager)
+            assert.ok(help != null)
+            assert.deepStrictEqual(help.signatures.map(sig => sig.label), ['scalarFn(x)'])
+            assert.strictEqual(help.signatures[0].parameters?.[0].documentation, 'Only input')
+        })
+
+        it('formats array signatures, inputs, outputs, and empty arrays identically', async () => {
             mockMvm.feval.resolves({
                 result: [{
                     signatures: [

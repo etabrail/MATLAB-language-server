@@ -192,4 +192,36 @@ describe('PositionUtils', () => {
             assert.ok(!PositionUtils.isPositionWithinRange(position, range))
         })
     })
+
+    describe('non-finite IEEE-754 coordinates', () => {
+        it('treats equal infinite coordinates as equal in ordering and range checks', () => {
+            const infPos: Position = { line: 0, character: Infinity }
+            const negInfPos: Position = { line: -Infinity, character: -Infinity }
+            const infRange: Range = { start: { line: 0, character: 0 }, end: infPos }
+
+            assert.strictEqual(PositionUtils.isPositionLessThan(infPos, infPos), false)
+            assert.strictEqual(PositionUtils.isPositionGreaterThan(infPos, infPos), false)
+            assert.strictEqual(PositionUtils.isPositionLessThanOrEqualTo(infPos, infPos), true)
+            assert.strictEqual(PositionUtils.isPositionGreaterThanOrEqualTo(infPos, infPos), true)
+            assert.strictEqual(PositionUtils.isPositionWithinRange(infPos, infRange), true)
+
+            assert.strictEqual(PositionUtils.isPositionLessThanOrEqualTo(negInfPos, negInfPos), true)
+            assert.strictEqual(PositionUtils.isPositionGreaterThanOrEqualTo(negInfPos, negInfPos), true)
+            assert.strictEqual(PositionUtils.isPositionLessThan(negInfPos, infPos), true)
+            assert.strictEqual(PositionUtils.isPositionGreaterThan(infPos, negInfPos), true)
+        })
+
+        it('returns false across all ordering predicates when any coordinate is NaN', () => {
+            const normal: Position = { line: 1, character: 2 }
+            const nanLine: Position = { line: NaN, character: 2 }
+            const nanChar: Position = { line: 1, character: NaN }
+
+            for (const [a, b] of [[nanLine, normal], [normal, nanLine], [nanChar, normal], [normal, nanChar], [nanLine, nanLine]]) {
+                assert.strictEqual(PositionUtils.isPositionLessThan(a, b), false)
+                assert.strictEqual(PositionUtils.isPositionLessThanOrEqualTo(a, b), false)
+                assert.strictEqual(PositionUtils.isPositionGreaterThan(a, b), false)
+                assert.strictEqual(PositionUtils.isPositionGreaterThanOrEqualTo(a, b), false)
+            }
+        })
+    })
 })

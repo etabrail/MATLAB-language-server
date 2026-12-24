@@ -72,5 +72,8 @@ function comparePositions (a: Position, b: Position): number {
     if (a.line !== b.line) {
         return a.line - b.line
     }
+    if (a.character === b.character) {
+        return 0
+    }
     return a.character - b.character
 }
