@@ -8377,6 +8377,212 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
                 { kind: 'usage', file: '/repo/useAll.m', needle: 'rate', occurrence: 1 }
             ]
         )
+
+        // Case 5: lazy preallocated-cell returns (sweep -> compile) with overwritten field exclusion & recursive visitor closure
+        await assertParity(
+            'lazy-preallocated-cell-sweep-and-visitor',
+            {
+                '/repo/makeCfg.m': [
+                    'function cfg = makeCfg()',
+                    '    cfg.channel.cfo = 0.125;',
+                    '    cfg.gain = 1;',
+                    'end'
+                ].join('\n'),
+                '/repo/compileOne.m': [
+                    'function scenario = compileOne(req)',
+                    "    replay = struct('cfg', req.cfg, 'seed', req.seed);",
+                    "    scenario = struct('metadata', struct('replay', replay));",
+                    'end'
+                ].join('\n'),
+                '/repo/sweepCells.m': [
+                    'function result = sweepCells(offsets)',
+                    '    cfg = makeCfg();',
+                    '    result = cell(size(offsets));',
+                    '    for k = 1:numel(offsets)',
+                    '        cfg.channel.cfo = offsets(k);',
+                    "        req = struct('cfg', cfg, 'seed', k);",
+                    '        result{k} = compileOne(req);',
+                    '    end',
+                    'end'
+                ].join('\n'),
+                '/repo/encodeVisitor.m': [
+                    'function json = encodeVisitor(value)',
+                    '    json = jsonencode(visit(value));',
+                    'end',
+                    'function out = visit(value)',
+                    '    if isstruct(value)',
+                    '        names = fieldnames(value);',
+                    '        out = struct();',
+                    '        for k = 1:numel(names)',
+                    '            out.(names{k}) = visit(value.(names{k}));',
+                    '        end',
+                    '    elseif iscell(value)',
+                    '        out = cell(size(value));',
+                    '        for k = 1:numel(value)',
+                    '            out{k} = visit(value{k});',
+                    '        end',
+                    '    else',
+                    '        out = value;',
+                    '    end',
+                    'end'
+                ].join('\n'),
+                '/repo/testSweepFlow.m': [
+                    'function testSweepFlow()',
+                    '    scenarios = sweepCells([0.25 0.5]);',
+                    '    a = scenarios{1};',
+                    '    b = scenarios{2};',
+                    '    x = a.metadata.replay.cfg.channel.cfo + b.metadata.replay.cfg.channel.cfo;',
+                    '    cases = sweepCells([0.1 0.2]);',
+                    "    recipe = struct('entries', {{cases{1}.metadata.replay, cases{2}.metadata.replay}});",
+                    '    encoded = encodeVisitor(recipe);',
+                    '    disp(x);',
+                    '    disp(encoded);',
+                    'end'
+                ].join('\n')
+            },
+            {
+                makeCfg: '/repo/makeCfg.m',
+                compileOne: '/repo/compileOne.m',
+                sweepCells: '/repo/sweepCells.m',
+                encodeVisitor: '/repo/encodeVisitor.m'
+            },
+            [
+                { kind: 'usage', file: '/repo/makeCfg.m', needle: 'cfo', occurrence: 0 },
+                { kind: 'shape', file: '/repo/encodeVisitor.m', needle: 'value', occurrence: 0 }
+            ]
+        )
+    })
+
+    it('preserves lazy frame isolation and complete coverage for preallocated and literal cell returns', async () => {
+        const ws = makeWorkspace({
+            eagerInstantiateNodeLimit: 0,
+            pathMap: {
+                makeCfg: '/repo/makeCfg.m',
+                compileOne: '/repo/compileOne.m',
+                sweepCells: '/repo/sweepCells.m',
+                encodeVisitor: '/repo/encodeVisitor.m',
+                wrapPrealloc: '/repo/wrapPrealloc.m',
+                wrapLiteral: '/repo/wrapLiteral.m'
+            }
+        })
+        const makeCfgSrc = [
+            'function cfg = makeCfg()',
+            '    cfg.channel.cfo = 0.125;',
+            '    cfg.gain = 1;',
+            'end'
+        ].join('\n')
+        const compileOneSrc = [
+            'function scenario = compileOne(req)',
+            "    replay = struct('cfg', req.cfg, 'seed', req.seed);",
+            "    scenario = struct('metadata', struct('replay', replay));",
+            'end'
+        ].join('\n')
+        const sweepSrc = [
+            'function result = sweepCells(offsets)',
+            '    cfg = makeCfg();',
+            '    result = cell(size(offsets));',
+            '    for k = 1:numel(offsets)',
+            '        cfg.channel.cfo = offsets(k);',
+            "        req = struct('cfg', cfg, 'seed', k);",
+            '        result{k} = compileOne(req);',
+            '    end',
+            'end'
+        ].join('\n')
+        const encodeSrc = [
+            'function json = encodeVisitor(value)',
+            '    json = jsonencode(visit(value));',
+            'end',
+            'function out = visit(value)',
+            '    if isstruct(value)',
+            '        names = fieldnames(value);',
+            '        out = struct();',
+            '        for k = 1:numel(names)',
+            '            out.(names{k}) = visit(value.(names{k}));',
+            '        end',
+            '    elseif iscell(value)',
+            '        out = cell(size(value));',
+            '        for k = 1:numel(value)',
+            '            out{k} = visit(value{k});',
+            '        end',
+            '    else',
+            '        out = value;',
+            '    end',
+            'end'
+        ].join('\n')
+        const wrapPreallocSrc = [
+            'function out = wrapPrealloc(cfg)',
+            '    out = cell(1, 2);',
+            '    for k = 1:2',
+            "        out{k} = struct('inner', cfg);",
+            '    end',
+            'end'
+        ].join('\n')
+        const wrapLiteralSrc = [
+            'function out = wrapLiteral(cfg)',
+            "    out = {struct('tag', cfg), struct('other', 1)};",
+            'end'
+        ].join('\n')
+        const callerSrc = [
+            'function caller()',
+            '    scenarios = sweepCells([0.25 0.5]);',
+            '    a = scenarios{1};',
+            '    b = scenarios{2};',
+            '    x = a.metadata.replay.cfg.channel.cfo + b.metadata.replay.cfg.channel.cfo;',
+            '    cases = sweepCells([0.1 0.2]);',
+            "    recipe = struct('entries', {{cases{1}.metadata.replay, cases{2}.metadata.replay}});",
+            '    encoded = encodeVisitor(recipe);',
+            "    cfgA = struct('onlyA', 1);",
+            "    cfgB = struct('onlyB', 2);",
+            '    preA = wrapPrealloc(cfgA);',
+            '    preB = wrapPrealloc(cfgB);',
+            '    elemA = preA{1};',
+            '    elemB = preB{1};',
+            "    wrappedA = struct('item', elemA);",
+            '    litA = wrapLiteral(cfgA);',
+            '    litB = wrapLiteral(cfgB);',
+            '    slotA = litA{1};',
+            '    slotB = litB{1};',
+            '    disp(x); disp(encoded); disp(wrappedA); disp(elemB); disp(slotA); disp(slotB);',
+            'end'
+        ].join('\n')
+
+        const makeCfgUri = ws.addFile('/repo/makeCfg.m', makeCfgSrc)
+        ws.addFile('/repo/compileOne.m', compileOneSrc)
+        ws.addFile('/repo/sweepCells.m', sweepSrc)
+        const encodeUri = ws.addFile('/repo/encodeVisitor.m', encodeSrc)
+        ws.addFile('/repo/wrapPrealloc.m', wrapPreallocSrc)
+        ws.addFile('/repo/wrapLiteral.m', wrapLiteralSrc)
+        const callerUri = ws.addFile('/repo/caller.m', callerSrc)
+
+        const usage = await ws.query(makeCfgUri, findPos(makeCfgSrc, 'cfo', 0))
+        assert.deepStrictEqual(usage.coverageCauses, [])
+        assert.deepStrictEqual(usage.unresolvedCandidates, [])
+
+        const encShape = await ws.queryShape(encodeUri, findPos(encodeSrc, 'value', 0), 8)
+        assert.deepStrictEqual(encShape.coverageCauses, [])
+        assert.deepStrictEqual(encShape.unresolvedCandidates, [])
+        assert.strictEqual(encShape.fields.entries.status, 'complete')
+
+        const shapeElemA = await ws.queryShape(callerUri, findPos(callerSrc, 'elemA', 0), 8)
+        assert.deepStrictEqual(shapeElemA.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shapeElemA.fields.inner.children), ['onlyA'])
+
+        const shapeElemB = await ws.queryShape(callerUri, findPos(callerSrc, 'elemB', 0), 8)
+        assert.deepStrictEqual(shapeElemB.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shapeElemB.fields.inner.children), ['onlyB'])
+
+        const shapeWrappedA = await ws.queryShape(callerUri, findPos(callerSrc, 'wrappedA', 0), 8)
+        assert.deepStrictEqual(shapeWrappedA.coverageCauses, [])
+        assert.deepStrictEqual(shapeWrappedA.unresolvedCandidates, [])
+        assert.deepStrictEqual(Object.keys(shapeWrappedA.fields.item.children.inner.children), ['onlyA'])
+
+        const shapeSlotA = await ws.queryShape(callerUri, findPos(callerSrc, 'slotA', 0), 8)
+        assert.deepStrictEqual(shapeSlotA.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shapeSlotA.fields.tag.children), ['onlyA'])
+
+        const shapeSlotB = await ws.queryShape(callerUri, findPos(callerSrc, 'slotB', 0), 8)
+        assert.deepStrictEqual(shapeSlotB.coverageCauses, [])
+        assert.deepStrictEqual(Object.keys(shapeSlotB.fields.tag.children), ['onlyB'])
     })
 
     it('aborts cleanly to protocol-valid unsupported analysis when maxWorkspaceGraphNodes is exceeded', async () => {

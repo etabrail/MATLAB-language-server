@@ -2665,8 +2665,15 @@ export async function describeStructShapeFromGraph (
                             hitCycle = sub.hitCycle
                             break
                         }
-                        if ((node.cell != null && relPrefix.length > 0) || node.payload != null) {
-                            const sub = yield computeProducedSet(node.payload ?? node.inputVersions, prefixPath, depth, relPrefix, frame)
+                        const payloadRes = graph.resolveCellPayloadInFrame(node, frame)
+                        if (payloadRes != null) {
+                            const sub = yield computeProducedSet(payloadRes.versions, prefixPath, depth, relPrefix, payloadRes.frame)
+                            resTree = sub.tree
+                            hitCycle = sub.hitCycle
+                            break
+                        }
+                        if (node.cell != null && relPrefix.length > 0) {
+                            const sub = yield computeProducedSet(node.inputVersions, prefixPath, depth, relPrefix, frame)
                             resTree = sub.tree
                             hitCycle = sub.hitCycle
                             break

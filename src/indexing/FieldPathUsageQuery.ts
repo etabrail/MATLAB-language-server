@@ -106,8 +106,9 @@ export function canExcludeUnlinkedAccess (
                     stack.push(slotRes.versions, path, dynamic, slotRes.frame)
                     break
                 }
-                if (node.payload != null) {
-                    stack.push(node.payload, path, dynamic, frame)
+                const payloadRes = graph.resolveCellPayloadInFrame(node, frame)
+                if (payloadRes != null) {
+                    stack.push(payloadRes.versions, path, dynamic, payloadRes.frame)
                     break
                 }
                 if (node.originClass === 'aggregate_element' && node.container?.size === 0 && node.inputVersions.size === 0) {

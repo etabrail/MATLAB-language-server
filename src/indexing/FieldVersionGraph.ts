@@ -944,33 +944,68 @@ export class VersionGraph {
     /** Join possible payloads from a preallocated cell, without treating a
      * missing element or the allocation itself as a struct producer. */
     cellContents (versions: VersionSet): VersionSet | undefined {
-        const pending: Array<{ readonly id: VersionId, readonly inLazy: boolean }> =
-            Array.from(versions, id => ({ id, inLazy: false }))
+        const res = this.cellContentsWithFrame(versions, null)
+        if (res == null) return undefined
+        if (res.frame != null && this.hasParamDependency(res.versions, null)) {
+            return undefined
+        }
+        return res.versions
+    }
+
+    cellContentsWithFrame (
+        versions: VersionSet,
+        initialFrame: SubstFrame | null = null
+    ): { readonly versions: VersionSet, readonly frame: SubstFrame | null } | undefined {
+        const pending: Array<{ readonly id: VersionId, readonly frame: SubstFrame | null }> =
+            Array.from(versions, id => ({ id, frame: initialFrame }))
         const seen = new Set<string>()
         const values = new Set<VersionId>()
+        let resultFrame: SubstFrame | null | undefined
         while (pending.length > 0) {
-            const { id, inLazy } = pending.pop() as { readonly id: VersionId, readonly inLazy: boolean }
-            const key = `${id}|${inLazy ? '1' : '0'}`
+            const { id, frame } = pending.pop() as { readonly id: VersionId, readonly frame: SubstFrame | null }
+            const key = frame == null ? id : `${id}|${frame.chainKey}`
             if (seen.has(key)) continue
             seen.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                for (const v of defRes.versions) pending.push({ id: v, frame: defRes.nextFrame })
+                continue
+            }
             const node = this.nodes.get(id)
             if (node?.kind === 'copy') {
-                for (const f of node.from) pending.push({ id: f, inLazy })
+                for (const f of node.from) pending.push({ id: f, frame })
             } else if (node?.kind === 'call_return') {
-                const nextLazy = inLazy || node.lazyBinding != null
-                for (const b of node.body) pending.push({ id: b, inLazy: nextLazy })
-            } else if (node?.kind === 'branch_join') {
-                for (const branch of node.branches) {
-                    for (const b of branch) pending.push({ id: b, inLazy })
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return undefined
+                    const nextFrame = pushSubstFrame(frame, node.lazyBinding)
+                    for (const b of node.body) pending.push({ id: b, frame: nextFrame })
+                } else {
+                    for (const b of node.body) pending.push({ id: b, frame })
                 }
-            } else if (node?.kind === 'unknown' && node.elements != null) {
-                if (inLazy && this.hasParamDependency(node.elements, null)) {
+            } else if (node?.kind === 'param') {
+                const pRes = this.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    for (const v of pRes.versions) pending.push({ id: v, frame: pRes.nextFrame })
+                } else {
                     return undefined
                 }
-                for (const v of node.elements) values.add(v)
+            } else if (node?.kind === 'branch_join') {
+                for (const branch of node.branches) {
+                    for (const b of branch) pending.push({ id: b, frame })
+                }
+            } else if (node?.kind === 'unknown' && node.elements != null) {
+                if (node.elements.size > 0) {
+                    if (resultFrame === undefined) {
+                        resultFrame = frame
+                    } else if ((resultFrame?.chainKey ?? '') !== (frame?.chainKey ?? '')) {
+                        // Branches extracted elements from distinct lazy frames; remain conservative.
+                        return undefined
+                    }
+                    for (const v of node.elements) values.add(v)
+                }
             } else return undefined
         }
-        return values
+        return { versions: values, frame: resultFrame ?? null }
     }
 
     /** Read a linear cell subscript in each returning branch, in MATLAB column order. */
@@ -1113,10 +1148,23 @@ export class VersionGraph {
         node: Extract<ValueVersionNode, { readonly kind: 'unknown' }>,
         frame: SubstFrame | null
     ): { readonly versions: VersionSet, readonly frame: SubstFrame | null } | undefined {
-        if (node.cellSlot == null || frame == null || node.inputVersions.size === 0) {
+        if (node.cellSlot == null || node.inputVersions.size === 0) {
             return undefined
         }
         return this.cellElementWithFrame(node.inputVersions, node.cellSlot, frame)
+    }
+
+    resolveCellPayloadInFrame (
+        node: Extract<ValueVersionNode, { readonly kind: 'unknown' }>,
+        frame: SubstFrame | null
+    ): { readonly versions: VersionSet, readonly frame: SubstFrame | null } | undefined {
+        if (node.payload != null) {
+            return { versions: node.payload, frame }
+        }
+        if (node.elementTransfer === 'read' && node.inputVersions.size > 0) {
+            return this.cellContentsWithFrame(node.inputVersions, frame)
+        }
+        return undefined
     }
 
     /** A struct used as a value argument to struct() does not expand the constructor.
@@ -1228,7 +1276,7 @@ export class VersionGraph {
                 else if (primitive) return false
             } else if (node?.kind === 'dynamic_write' && !pathScopeOverlaps(node.pathScope, path)) {
                 pending.push(node.prev, path, false, frame)
-            } else if (node?.kind === 'unknown' && node.cellSlot != null && frame != null) {
+            } else if (node?.kind === 'unknown' && node.cellSlot != null) {
                 const slotRes = this.resolveCellSlotInFrame(node, frame)
                 if (slotRes != null) {
                     if (slotRes.versions.size === 0) continue
@@ -1242,6 +1290,8 @@ export class VersionGraph {
                 pending.push(node.inputVersions, ['{}', ...path], false, frame)
             } else if (!primitive && node?.kind === 'unknown' && node.cell != null && path[0] === '{}') {
                 for (const slot of node.cell.slots) pending.push(slot, path.slice(1), false, frame)
+            } else if (!primitive && node?.kind === 'unknown' && node.elements != null && path[0] === '{}') {
+                if (node.elements.size > 0) pending.push(node.elements, path.slice(1), false, frame)
             } else if (node?.kind === 'unknown' && node.container != null && path.length === 0) {
                 // Parenthesis indexing preserves the class of an array.
                 pending.push(node.container, [], false, frame)
@@ -1675,7 +1725,7 @@ export class VersionGraph {
                     }
                     break
                 case 'unknown': {
-                    if (node.cellSlot != null && frame != null) {
+                    if (node.cellSlot != null) {
                         const slotRes = this.resolveCellSlotInFrame(node, frame)
                         if (slotRes != null) {
                             for (const v of slotRes.versions) stack.push({ id: v, frame: slotRes.frame })
@@ -2000,14 +2050,27 @@ export class VersionGraph {
                     case 'unknown': {
                         const slotRes = this.resolveCellSlotInFrame(node, frame)
                         if (slotRes != null) {
-                            const sub = this.getPathPresenceInner(slotRes.versions, path, inProgress, activeNodeCounts, witnessOnly, slotRes.frame, slotRes.frame == null ? undefined : memoStore)
+                            const nextMemo = slotRes.frame == null
+                                ? undefined
+                                : (frame == null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : memoStore)
+                            const sub = this.getPathPresenceInner(slotRes.versions, path, inProgress, activeNodeCounts, witnessOnly, slotRes.frame, nextMemo)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
-                        } else if (node.cell != null || node.payload != null) {
-                            const sub = this.getPathPresenceInner(node.payload ?? node.inputVersions, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
-                            nodeVal = sub.val
-                            nodeCycle = sub.hitCycle
-                        } else nodeVal = node.numericProduct === true ? 'never' : 'unknown'
+                        } else {
+                            const payloadRes = this.resolveCellPayloadInFrame(node, frame)
+                            if (payloadRes != null) {
+                                const nextMemo = payloadRes.frame == null
+                                    ? undefined
+                                    : (frame == null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : memoStore)
+                                const sub = this.getPathPresenceInner(payloadRes.versions, path, inProgress, activeNodeCounts, witnessOnly, payloadRes.frame, nextMemo)
+                                nodeVal = sub.val
+                                nodeCycle = sub.hitCycle
+                            } else if (node.cell != null) {
+                                const sub = this.getPathPresenceInner(node.inputVersions, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                nodeVal = sub.val
+                                nodeCycle = sub.hitCycle
+                            } else nodeVal = node.numericProduct === true ? 'never' : 'unknown'
+                        }
                         break
                     }
                 }
@@ -2431,11 +2494,22 @@ export class VersionGraph {
                         const slotRes = this.resolveCellSlotInFrame(node, frame)
                         if (slotRes != null) {
                             if (slotRes.versions.size > 0) {
-                                mergeSub(this.collectKnownTopLevelKeysInner(slotRes.versions, prefix, inProgress, activeNodeCounts, slotRes.frame, slotRes.frame == null ? undefined : memoStore))
+                                const nextMemo = slotRes.frame == null
+                                    ? undefined
+                                    : (frame == null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : memoStore)
+                                mergeSub(this.collectKnownTopLevelKeysInner(slotRes.versions, prefix, inProgress, activeNodeCounts, slotRes.frame, nextMemo))
                             }
-                        } else if (node.cell != null || node.payload != null) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.payload ?? node.inputVersions, prefix, inProgress, activeNodeCounts, frame, memoStore))
-                        } else nodeComplete = nodeComplete && node.numericProduct === true
+                        } else {
+                            const payloadRes = this.resolveCellPayloadInFrame(node, frame)
+                            if (payloadRes != null) {
+                                const nextMemo = payloadRes.frame == null
+                                    ? undefined
+                                    : (frame == null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : memoStore)
+                                mergeSub(this.collectKnownTopLevelKeysInner(payloadRes.versions, prefix, inProgress, activeNodeCounts, payloadRes.frame, nextMemo))
+                            } else if (node.cell != null) {
+                                mergeSub(this.collectKnownTopLevelKeysInner(node.inputVersions, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            } else nodeComplete = nodeComplete && node.numericProduct === true
+                        }
                         break
                     }
                 }
@@ -2872,7 +2946,9 @@ export class VersionGraph {
                         }
                         const container = node.container == null ? undefined : (yield * bindInputs(node.container)).set
                         const elements = node.elements == null ? undefined : (yield * bindInputs(node.elements)).set
-                        const payload = node.payload == null ? undefined : (yield * bindInputs(node.payload)).set
+                        const payload = node.payload != null
+                            ? (yield * bindInputs(node.payload)).set
+                            : (node.elementTransfer === 'read' ? this.cellContents(inp.set) : undefined)
                         res = new Set([this.addNode({ ...node, id: this.allocId('unk_i'), inputVersions: inp.set, cell, container, elements, payload })])
                     }
                 }
