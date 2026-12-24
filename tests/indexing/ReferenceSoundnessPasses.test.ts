@@ -162,7 +162,7 @@ function createHarness (activePathDirs?: string[], matlabCwd?: string | null) {
 
     const pathResolver = {
         getCacheEpoch: () => 0,
-        resolvePathDetailed: async (identifier: string): Promise<PathResolutionResult> => {
+        resolvePath: async (identifier: string): Promise<PathResolutionResult> => {
             return resolveMap.get(identifier) ?? { status: 'not_found' }
         }
     }
@@ -3151,9 +3151,9 @@ describe('Wave 5 Reference Soundness Passes 3-5 & Static Inheritance/Receivers',
             }),
             "function retryCaller()\n    run('staleMissing.m');\nend\n"
         )
-        const originalResolve = hRetry.deps.pathResolver.resolvePathDetailed.bind(hRetry.deps.pathResolver)
+        const originalResolve = hRetry.deps.pathResolver.resolvePath.bind(hRetry.deps.pathResolver)
         let mutatedDuringScan = false
-        sinon.stub(hRetry.deps.pathResolver, 'resolvePathDetailed').callsFake(
+        sinon.stub(hRetry.deps.pathResolver, 'resolvePath').callsFake(
             async (identifier: string, callerUri: string, scopeKey: string): Promise<PathResolutionResult> => {
                 if (identifier === 'staleMissing' && !mutatedDuringScan) {
                     mutatedDuringScan = true

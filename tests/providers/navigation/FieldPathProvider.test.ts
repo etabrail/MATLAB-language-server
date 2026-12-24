@@ -885,7 +885,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const deps = {
             fileInfoIndex: h.fileInfoIndex,
             pathResolver: {
-                resolvePathDetailed: async (name: string) => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const })
+                resolvePath: async (name: string) => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const })
             } as unknown as Parameters<typeof buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
             pathEpoch: 1,
             isUriInWorkspace: () => true,
@@ -969,7 +969,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             deps: {
                 fileInfoIndex: h.fileInfoIndex,
                 pathResolver: {
-                    resolvePathDetailed: async () => {
+                    resolvePath: async () => {
                         resolveAttempts += 1
                         return { status: 'error' as const, message: 'transient MVM failure' }
                     }
@@ -1065,7 +1065,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             deps: {
                 fileInfoIndex: h.fileInfoIndex,
                 pathResolver: {
-                    resolvePathDetailed: async (name: string) => {
+                    resolvePath: async (name: string) => {
                         resolverCalls += 1
                         if (onResolve != null) await onResolve()
                         if (name === 'makeCfg') return makeResolvedPathResult(helperUri)
@@ -1222,7 +1222,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             deps: {
                 fileInfoIndex: h.fileInfoIndex,
                 pathResolver: {
-                    resolvePathDetailed: async () => ({ status: 'not_found' as const })
+                    resolvePath: async () => ({ status: 'not_found' as const })
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
                 isUriInWorkspace: () => true,
@@ -1276,7 +1276,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             deps: {
                 fileInfoIndex: h.fileInfoIndex,
                 pathResolver: {
-                    resolvePathDetailed: async (name: string) => {
+                    resolvePath: async (name: string) => {
                         if (!mutated) {
                             mutated = true
                             // Mutate FileInfoIndex mid-solve while awaiting path resolution
@@ -1311,7 +1311,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             deps: {
                 fileInfoIndex: h.fileInfoIndex,
                 pathResolver: {
-                    resolvePathDetailed: async (name: string) => name === 'helper' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const }
+                    resolvePath: async (name: string) => name === 'helper' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const }
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
                 isUriInWorkspace: () => true,

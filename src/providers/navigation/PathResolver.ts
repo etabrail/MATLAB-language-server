@@ -59,7 +59,7 @@ class PathResolver {
      * Resolves an identifier in the context of contextFileUri, returning a structured
      * result distinguishing 'resolved', 'not_found', and 'error'.
      */
-    async resolvePathDetailed (
+    async resolvePath (
         identifier: string,
         contextFileUri: string,
         scopeKey: string = ''
@@ -343,23 +343,6 @@ class PathResolver {
             }
         }
         return result
-    }
-
-    /**
-     * Backward-compatible wrapper returning:
-     * - canonical file URI when resolved
-     * - '' when not found
-     * - null on MVM/resolver error
-     */
-    async resolvePath (identifier: string, contextFileUri: string, scopeKey: string = ''): Promise<string | null> {
-        const result = await this.resolvePathDetailed(identifier, contextFileUri, scopeKey)
-        if (result.status === 'resolved') {
-            return result.uri
-        }
-        if (result.status === 'not_found') {
-            return ''
-        }
-        return null
     }
 }
 

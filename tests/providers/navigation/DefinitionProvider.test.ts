@@ -127,7 +127,7 @@ function makeTestHarness (options: {
     const pathMap = options.pathMap ?? {}
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: sinon.stub().callsFake(async (expr: string): Promise<PathResolutionResult> => {
+        resolvePath: sinon.stub().callsFake(async (expr: string): Promise<PathResolutionResult> => {
             const target = pathMap[expr]
             if (target == null) {
                 return { status: 'not_found' }
@@ -2409,7 +2409,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             } as unknown as PathSynchronizer
             const pathResolver = {
                 getCacheEpoch: () => 1,
-                resolvePathDetailed: sinon.stub().resolves({ status: 'not_found' })
+                resolvePath: sinon.stub().resolves({ status: 'not_found' })
             } as unknown as PathResolver
 
             const defProvider = new DefinitionProvider({

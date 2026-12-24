@@ -140,7 +140,7 @@ interface RenameTestHarness {
     readonly mutationPlanManager: MutationPlanManager
     readonly workspaceIndexer: WorkspaceIndexer
     readonly pathResolver: {
-        resolvePathDetailed: (name: string) => Promise<PathResolutionResult>
+        resolvePath: (name: string) => Promise<PathResolutionResult>
         invalidateCache: () => void
     }
     readonly session: MutationPlanningSession
@@ -288,7 +288,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         resolveNameToPathWithStatus: async (name: string) => {
             return resolveMap.get(name) ?? { status: 'not_found' as const }
         },
-        resolvePathDetailed: async (name: string): Promise<PathResolutionResult> => {
+        resolvePath: async (name: string): Promise<PathResolutionResult> => {
             const hit = resolveMap.get(name)
             if (hit != null) {
                 return hit
@@ -1410,8 +1410,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             await h.openDoc(fooUri)
 
             let mutated = false
-            const origResolve = h.pathResolver.resolvePathDetailed.bind(h.pathResolver)
-            h.pathResolver.resolvePathDetailed = async (name: string) => {
+            const origResolve = h.pathResolver.resolvePath.bind(h.pathResolver)
+            h.pathResolver.resolvePath = async (name: string) => {
                 if (!mutated && name === 'foo') {
                     mutated = true
                     await h.addDiskFile('caller.m', 'function caller()\nend\n', makeCodeInfo({

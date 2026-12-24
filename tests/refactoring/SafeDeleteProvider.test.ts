@@ -132,7 +132,7 @@ interface DiskTestHarness {
     readonly envInfo: { value: RenameEnvironmentInfo | null }
     readonly pathSynchronizer: PathSynchronizer
     readonly workspaceIndexer: WorkspaceIndexer
-    readonly pathResolver: { resolvePathDetailed: (name: string) => Promise<PathResolutionResult> }
+    readonly pathResolver: { resolvePath: (name: string) => Promise<PathResolutionResult> }
     readonly session: MutationPlanningSession
     readonly addDiskFile: (relPath: string, rawContent: string, codeInfo: CodeInfo) => Promise<string>
     readonly openDoc: (uri: string, overrideText?: string, version?: number) => Promise<TextDocument>
@@ -281,7 +281,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         resolveNameToPathWithStatus: async (name: string) => {
             return resolveMap.get(name) ?? { status: 'not_found' as const }
         },
-        resolvePathDetailed: async (name: string) => {
+        resolvePath: async (name: string) => {
             const hit = resolveMap.get(name)
             if (hit != null) {
                 return hit
@@ -637,8 +637,8 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
 
             let mutated = false
             const liveCallerSrc = 'function liveCaller()\n    foo();\nend\n'
-            const origResolve = h.pathResolver.resolvePathDetailed.bind(h.pathResolver)
-            h.pathResolver.resolvePathDetailed = async (name: string) => {
+            const origResolve = h.pathResolver.resolvePath.bind(h.pathResolver)
+            h.pathResolver.resolvePath = async (name: string) => {
                 if (!mutated && name === 'foo') {
                     mutated = true
                     await fs.rm(path.join(h.rootDir, 'staleCaller.m'))

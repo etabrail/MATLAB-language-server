@@ -1256,7 +1256,7 @@ class DefinitionProvider {
             if (cached != null) {
                 return cached
             }
-            const res = await this.deps.pathResolver.resolvePathDetailed(expr, contextUri, '')
+            const res = await this.deps.pathResolver.resolvePath(expr, contextUri, '')
             if (res.status === 'error') {
                 throw new ResponseError(
                     ErrorCodes.InternalError,

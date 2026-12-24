@@ -260,7 +260,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
 
             const pathResolver = {
                 getCacheEpoch: () => 1,
-                resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+                resolvePath: async (expr: string): Promise<PathResolutionResult> => {
                     const hit = resolveMap.get(expr)
                     if (hit != null) {
                         return {
@@ -331,7 +331,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
 
             const pathResolver = {
                 getCacheEpoch: () => 1,
-                resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+                resolvePath: async (expr: string): Promise<PathResolutionResult> => {
                     const hit = resolveMap.get(expr)
                     if (hit != null) {
                         return {
@@ -684,7 +684,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
 
             const pathResolver = {
                 getCacheEpoch: () => 1,
-                resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+                resolvePath: async (expr: string): Promise<PathResolutionResult> => {
                     const hit = resolveMap.get(expr)
                     if (hit != null) {
                         return {
@@ -971,7 +971,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
 
             const pathResolver = {
                 getCacheEpoch: () => 1,
-                resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+                resolvePath: async (expr: string): Promise<PathResolutionResult> => {
                     const hit = resolveMap.get(expr)
                     return hit != null
                         ? { status: 'resolved', uri: hit, canonicalKey: canonicalFileKey(hit), fsPath: tryGetNormalizedFsPath(hit) ?? hit }

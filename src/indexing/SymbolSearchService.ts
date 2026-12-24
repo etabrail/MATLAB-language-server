@@ -2122,7 +2122,7 @@ async function findDefinitionsOnPathWithExpansion (
 async function findDefinitionUriOnPath (
     expressionToResolve: string, sourceUri: string, pathResolver: PathResolver
 ): Promise<string | null> {
-    const resolved = await pathResolver.resolvePathDetailed(expressionToResolve, sourceUri)
+    const resolved = await pathResolver.resolvePath(expressionToResolve, sourceUri)
 
     if (resolved.status === 'resolved') {
         // Ensure URI is not a directory. This can occur with some packages.

@@ -182,7 +182,7 @@ describe('NavigationSupportProvider', () => {
         } as unknown as PathSynchronizer
         pathResolver = {
             getCacheEpoch: sinon.stub().returns(1),
-            resolvePathDetailed: sinon.stub().resolves({
+            resolvePath: sinon.stub().resolves({
                 status: 'resolved',
                 uri: URI,
                 canonicalKey: canonicalFileKey(URI),
@@ -633,7 +633,7 @@ describe('NavigationSupportProvider', () => {
             })
             pathResolver = {
                 getCacheEpoch: () => 1,
-                resolvePathDetailed: async (name: string) => {
+                resolvePath: async (name: string) => {
                     if (name === 'pkg.f') {
                         return { status: 'resolved' as const, uri: pkgFUri, canonicalKey: canonicalFileKey(pkgFUri), fsPath: '/+pkg/f.m' }
                     }

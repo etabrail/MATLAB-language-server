@@ -58,7 +58,7 @@ export function classifyEvalWorkspaceCall (calleeName: string, args: readonly Fi
 }
 
 export interface FieldCallAnalysisDependencies {
-    readonly pathResolver: Pick<PathResolver, 'resolvePathDetailed'> & Partial<Pick<PathResolver, 'resolvePathsBatch'>>
+    readonly pathResolver: Pick<PathResolver, 'resolvePath'> & Partial<Pick<PathResolver, 'resolvePathsBatch'>>
     readonly isUriInWorkspace: (uri: string) => boolean
 }
 
@@ -484,7 +484,7 @@ export class FieldCallAnalysis {
         let sawUnavailableWorkspaceTarget = false
         for (const expr of candidateExprs) {
             const res = await raceWithCancellation(
-                this.deps.pathResolver.resolvePathDetailed(expr, callerScope.uri, ''),
+                this.deps.pathResolver.resolvePath(expr, callerScope.uri, ''),
                 this.cancel?.cancellationToken
             )
             if (res.status === 'error') {

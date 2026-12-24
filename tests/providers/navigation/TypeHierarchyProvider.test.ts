@@ -118,7 +118,7 @@ function createHarness (settingsOverrides: Partial<Settings> = {}) {
 
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+        resolvePath: async (expr: string): Promise<PathResolutionResult> => {
             const targetUri = resolveMap.get(expr)
             if (targetUri != null) {
                 return {

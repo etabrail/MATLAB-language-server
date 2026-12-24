@@ -234,7 +234,7 @@ function createHarness (): Harness {
     } as unknown as PathSynchronizer
 
     harness.pathResolver = {
-        resolvePathDetailed: sinon.stub().callsFake(async (expr: string, contextUri: string, scopeKey = '') => {
+        resolvePath: sinon.stub().callsFake(async (expr: string, contextUri: string, scopeKey = '') => {
             if (harness.customResolver != null) {
                 return await harness.customResolver(expr, contextUri, scopeKey)
             }

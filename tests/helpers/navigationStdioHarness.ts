@@ -740,7 +740,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             }
             return confirmed
         },
-        resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+        resolvePath: async (expr: string): Promise<PathResolutionResult> => {
             stats.resolvePathCalls += 1
             writeStats()
             const mutOverride = applyMatchingMutations('resolvePath', stats.resolvePathCalls)

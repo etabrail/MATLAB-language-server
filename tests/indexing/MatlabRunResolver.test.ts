@@ -109,7 +109,7 @@ describe('MatlabRunResolver', () => {
 
             const resolver = new MatlabRunResolver({
                 pathResolver: {
-                    resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> =>
+                    resolvePath: async (expr: string): Promise<PathResolutionResult> =>
                         pathMap.get(expr) ?? { status: 'not_found' }
                 },
                 lookupEntry: (_uri: string, canonicalKey: string) =>
@@ -150,7 +150,7 @@ describe('MatlabRunResolver', () => {
 
         const resolver = new MatlabRunResolver({
             pathResolver: {
-                resolvePathDetailed: async () => ({ status: 'not_found' })
+                resolvePath: async () => ({ status: 'not_found' })
             },
             lookupEntry: (_uri, key) => key === subEntry.canonicalKey ? subEntry : undefined,
             isUriInWorkspace: (uri) => isPathWithinFolder(uri, workspaceRoot),
@@ -189,7 +189,7 @@ describe('MatlabRunResolver', () => {
 
         const resolver = new MatlabRunResolver({
             pathResolver: {
-                resolvePathDetailed: async (expr) => expr === 'setup'
+                resolvePath: async (expr) => expr === 'setup'
                     ? {
                         status: 'resolved',
                         uri: canonicalUri,
@@ -253,7 +253,7 @@ describe('MatlabRunResolver', () => {
 
             const resolver = new MatlabRunResolver({
                 pathResolver: {
-                    resolvePathDetailed: async (expr) => {
+                    resolvePath: async (expr) => {
                         if (expr === 'dirTarget') {
                             const u = toCanonicalFileUri(subDir)
                             return { status: 'resolved', uri: u, canonicalKey: canonicalFileKey(u), fsPath: subDir }
@@ -333,7 +333,7 @@ describe('MatlabRunResolver', () => {
             let pathResolverCalled = false
             const resolver = new MatlabRunResolver({
                 pathResolver: {
-                    resolvePathDetailed: async () => {
+                    resolvePath: async () => {
                         pathResolverCalled = true
                         return { status: 'not_found' }
                     }
@@ -374,7 +374,7 @@ describe('MatlabRunResolver', () => {
         const extUri = toCanonicalFileUri(extPath)
         const resolver = new MatlabRunResolver({
             pathResolver: {
-                resolvePathDetailed: async (expr) => {
+                resolvePath: async (expr) => {
                     if (expr === 'broken') {
                         return { status: 'error', message: 'MVM crashed' }
                     }
@@ -442,7 +442,7 @@ describe('MatlabRunResolver', () => {
 
                 const resolver = new MatlabRunResolver({
                     pathResolver: {
-                        resolvePathDetailed: async (expr: string) => {
+                        resolvePath: async (expr: string) => {
                             if (expr === 'extScript') {
                                 return {
                                     status: 'resolved',

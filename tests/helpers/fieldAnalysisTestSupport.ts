@@ -213,7 +213,7 @@ export interface FieldAnalysisProviderHarness {
     readonly ensureAllOpenStub: sinon.SinonStub
     readonly ensureWorkspaceIndexedStub: sinon.SinonStub
     readonly ensurePathReadyStub: sinon.SinonStub
-    readonly resolvePathDetailedStub: sinon.SinonStub
+    readonly resolvePathStub: sinon.SinonStub
     readonly target: (uri: string, line: number, character: number) => BoundPositionTarget
     readonly addFile: (fsPath: string, src: string, opts?: AddFixtureFileOptions) => string
     readonly updateOpenDocument: (uri: string, src: string, version: number, opts?: { commitIndex?: boolean }) => void
@@ -361,7 +361,7 @@ export function createFieldAnalysisProviderHarness (
         }
     }
 
-    const resolvePathDetailedStub = sinon.stub().callsFake(
+    const resolvePathStub = sinon.stub().callsFake(
         async (name: string, contextUri: string, callerPackage: string): Promise<PathResolutionResult> => {
             if (onResolvePathDetailed != null) {
                 return await onResolvePathDetailed(name, contextUri, callerPackage)
@@ -371,7 +371,7 @@ export function createFieldAnalysisProviderHarness (
     )
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: resolvePathDetailedStub
+        resolvePath: resolvePathStub
     } as unknown as PathResolver
 
     const renameEnvProvider: FieldPathReleaseEnvironmentProvider = {
@@ -457,7 +457,7 @@ export function createFieldAnalysisProviderHarness (
         ensureAllOpenStub,
         ensureWorkspaceIndexedStub,
         ensurePathReadyStub,
-        resolvePathDetailedStub,
+        resolvePathStub,
         target: (uri, line, character) => {
             const doc = documentManager.get(uri)
             if (doc == null) throw new Error('Expected an open test document')

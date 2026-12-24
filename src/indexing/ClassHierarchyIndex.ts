@@ -1294,7 +1294,7 @@ export async function buildClassHierarchyIndex (
                     workspaceClassesByQualifiedName.has(directParentName) ||
                     failedOrSkippedBasenames.has(terminalName)
                 ) {
-                    const ancPathRes = await deps.pathResolver.resolvePathDetailed(directParentName, contextUri, '')
+                    const ancPathRes = await deps.pathResolver.resolvePath(directParentName, contextUri, '')
                     if (ancPathRes.status === 'error') {
                         throw new ResponseError(
                             ErrorCodes.InternalError,
@@ -1385,7 +1385,7 @@ export async function buildClassHierarchyIndex (
     // 2. Resolve direct superclasses for each workspace class (NO import expansion, NO implicit same-package)
     for (const childNode of workspaceClassesByKey.values()) {
         for (const baseName of childNode.directBaseNames) {
-            const pathRes = await deps.pathResolver.resolvePathDetailed(baseName, childNode.defUri, '')
+            const pathRes = await deps.pathResolver.resolvePath(baseName, childNode.defUri, '')
             if (pathRes.status === 'error') {
                 throw new ResponseError(
                     ErrorCodes.InternalError,

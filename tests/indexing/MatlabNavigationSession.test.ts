@@ -313,7 +313,7 @@ function createHarness (
             checkBuiltinsCalls += 1
             return new Set(names.filter(n => builtins.has(n)))
         },
-        resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+        resolvePath: async (expr: string): Promise<PathResolutionResult> => {
             resolveCalls += 1
             const hookRes = resolveHook?.(expr, resolveCalls)
             if (hookRes != null) {

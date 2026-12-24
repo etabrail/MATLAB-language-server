@@ -259,7 +259,7 @@ function createHarness (opts: HarnessOptions): {
     const pathMap = opts.pathMap ?? {}
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: async (name: string): Promise<PathResolutionResult> => {
+        resolvePath: async (name: string): Promise<PathResolutionResult> => {
             const target = pathMap[name]
             if (target != null) {
                 const fsPath = normalizeFileSystemPath(target)

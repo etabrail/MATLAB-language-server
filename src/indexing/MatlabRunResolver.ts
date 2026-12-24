@@ -47,7 +47,7 @@ export type RunResolution =
     }
 
 export interface RunPathResolverLike {
-    resolvePathDetailed: (
+    resolvePath: (
         expression: string,
         contextUri: string,
         scopeKey?: string
@@ -118,7 +118,7 @@ export async function resolveExpressionFileOnly (
     pathResolver: RunPathResolverLike,
     dirCheck: (fsPath: string) => Promise<boolean> = isDirectoryPath
 ): Promise<PathResolutionResult | { status: 'directory', fsPath: string }> {
-    const res = await pathResolver.resolvePathDetailed(expression, contextUri, scopeKey)
+    const res = await pathResolver.resolvePath(expression, contextUri, scopeKey)
     if (res.status !== 'resolved') {
         return res
     }

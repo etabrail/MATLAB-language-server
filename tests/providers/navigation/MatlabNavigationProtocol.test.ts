@@ -145,7 +145,7 @@ describe('MatlabNavigationProtocol', () => {
             fileInfoIndex,
             {} as Indexer,
             { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true), ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
-            { getCacheEpoch: () => 1, resolvePathDetailed: sinon.stub().resolves({ status: 'not_found' }) } as unknown as PathResolver
+            { getCacheEpoch: () => 1, resolvePath: sinon.stub().resolves({ status: 'not_found' }) } as unknown as PathResolver
         )
 
         const legacyUnboundParams = {
@@ -182,7 +182,7 @@ describe('MatlabNavigationProtocol', () => {
             fileInfoIndex,
             {} as Indexer,
             { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true), ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
-            { getCacheEpoch: () => 1, resolvePathDetailed: sinon.stub().resolves({ status: 'not_found' }) } as unknown as PathResolver
+            { getCacheEpoch: () => 1, resolvePath: sinon.stub().resolves({ status: 'not_found' }) } as unknown as PathResolver
         )
 
         const legacyUnboundParams = {
@@ -220,7 +220,7 @@ describe('MatlabNavigationProtocol', () => {
             fileInfoIndex,
             {} as Indexer,
             { ensureDocumentIndexIsUpdated: sinon.stub().resolves(true), ensureAllOpenDocumentsIndexed: sinon.stub().resolves(true) } as unknown as DocumentIndexer,
-            { getCacheEpoch: () => 1, resolvePathDetailed: sinon.stub().resolves({ status: 'not_found' }) } as unknown as PathResolver,
+            { getCacheEpoch: () => 1, resolvePath: sinon.stub().resolves({ status: 'not_found' }) } as unknown as PathResolver,
             {} as WorkspaceIndexer,
             { getPathEpoch: () => 1, ensurePathReady: sinon.stub().resolves(1) } as unknown as PathSynchronizer
         )

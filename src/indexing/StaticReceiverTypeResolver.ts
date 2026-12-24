@@ -506,7 +506,7 @@ async function defaultResolveExpressionFile (
     contextUri: string,
     pathResolver: PathResolver
 ): Promise<PathResolutionResult | { status: 'directory', fsPath: string }> {
-    const res = await pathResolver.resolvePathDetailed(expr, contextUri, '')
+    const res = await pathResolver.resolvePath(expr, contextUri, '')
     if (res.status === 'error') {
         throw new ResponseError(
             ErrorCodes.InternalError,

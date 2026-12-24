@@ -113,7 +113,7 @@ function makeSnapshot (pathEpoch = 1): WorkspaceAnalysisSnapshot {
 function createFakePathResolver (mapping: Record<string, string>): PathResolver {
     return {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: async (name: string): Promise<ResolvePathResult> => {
+        resolvePath: async (name: string): Promise<ResolvePathResult> => {
             const uri = mapping[name]
             if (uri != null) {
                 const canonical = toCanonicalFileUri(uri)

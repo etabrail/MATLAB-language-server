@@ -132,7 +132,7 @@ function makeWorkspace (options: {
 
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: async (expr: string): Promise<PathResolutionResult> => {
+        resolvePath: async (expr: string): Promise<PathResolutionResult> => {
             const target = pathMap[expr]
             if (target == null) {
                 return { status: 'not_found' }

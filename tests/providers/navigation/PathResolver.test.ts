@@ -56,24 +56,24 @@ describe('PathResolver', () => {
             return { result: [] }
         })
 
-        const first = await pathResolver.resolvePathDetailed('aa.generateJammerBatch', 'file:///C:/repo/Caller.m', 'scopeA')
+        const first = await pathResolver.resolvePath('aa.generateJammerBatch', 'file:///C:/repo/Caller.m', 'scopeA')
         assert.strictEqual(first.status, 'resolved')
 
         // Different Windows URI casing hits same canonical cache entry
-        const second = await pathResolver.resolvePathDetailed('aa.generateJammerBatch', 'file:///c%3A/repo/caller.m', 'scopeA')
+        const second = await pathResolver.resolvePath('aa.generateJammerBatch', 'file:///c%3A/repo/caller.m', 'scopeA')
         assert.deepStrictEqual(second, first)
 
         const resolveCalls = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
         assert.strictEqual(resolveCalls.length, 1)
 
         // Different scopeKey produces a distinct cache key
-        await pathResolver.resolvePathDetailed('aa.generateJammerBatch', 'file:///C:/repo/Caller.m', 'scopeB')
+        await pathResolver.resolvePath('aa.generateJammerBatch', 'file:///C:/repo/Caller.m', 'scopeB')
         const resolveCallsAfterScope = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
         assert.strictEqual(resolveCallsAfterScope.length, 2)
 
         // not_found is also cached distinctly from error
-        const nf1 = await pathResolver.resolvePathDetailed('missingFn', 'file:///C:/repo/Caller.m')
-        const nf2 = await pathResolver.resolvePathDetailed('missingFn', 'file:///C:/repo/Caller.m')
+        const nf1 = await pathResolver.resolvePath('missingFn', 'file:///C:/repo/Caller.m')
+        const nf2 = await pathResolver.resolvePath('missingFn', 'file:///C:/repo/Caller.m')
         assert.deepStrictEqual(nf1, { status: 'not_found' })
         assert.deepStrictEqual(nf2, { status: 'not_found' })
         const nfCalls = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath' && c.args[2][0] === 'missingFn')
@@ -93,11 +93,11 @@ describe('PathResolver', () => {
             return { result: [] }
         })
 
-        const errRes = await pathResolver.resolvePathDetailed('foo', 'file:///C:/missing/caller.m')
+        const errRes = await pathResolver.resolvePath('foo', 'file:///C:/missing/caller.m')
         assert.strictEqual(errRes.status, 'error')
         assert.match(errRes.message, /NonExistentFolder/)
 
-        const okRes = await pathResolver.resolvePathDetailed('foo', 'file:///C:/missing/caller.m')
+        const okRes = await pathResolver.resolvePath('foo', 'file:///C:/missing/caller.m')
         assert.strictEqual(okRes.status, 'resolved')
         assert.strictEqual(attempt, 2)
     })
@@ -116,7 +116,7 @@ describe('PathResolver', () => {
             return Promise.resolve({ result: [] })
         })
 
-        const inflight = pathResolver.resolvePathDetailed('foo', 'file:///C:/repo/caller.m')
+        const inflight = pathResolver.resolvePath('foo', 'file:///C:/repo/caller.m')
         await new Promise(resolve => setImmediate(resolve))
 
         // Invalidate while first resolution is still in flight
@@ -127,13 +127,13 @@ describe('PathResolver', () => {
         assert.strictEqual(firstRes.status, 'resolved')
 
         // Next call must NOT get oldTarget.m from cache
-        const secondRes = await pathResolver.resolvePathDetailed('foo', 'file:///C:/repo/caller.m')
+        const secondRes = await pathResolver.resolvePath('foo', 'file:///C:/repo/caller.m')
         assert.strictEqual(secondRes.status, 'resolved')
         assert.ok(secondRes.fsPath.endsWith('newTarget.m'))
         assert.strictEqual(calls, 2)
     })
 
-    it('preserves UNC / network authority paths cleanly in resolvePathDetailed (re-review #6)', async () => {
+    it('preserves UNC / network authority paths cleanly in resolvePath (re-review #6)', async () => {
         mockMvm.feval.callsFake(async (fn: string) => {
             if (fn === 'matlabls.handlers.navigation.resolveNameToPath') {
                 return { result: ['\\\\server\\share\\pkg\\target.m'] }
@@ -141,7 +141,7 @@ describe('PathResolver', () => {
             return { result: [] }
         })
 
-        const res = await pathResolver.resolvePathDetailed('target', 'file://server/share/caller.m')
+        const res = await pathResolver.resolvePath('target', 'file://server/share/caller.m')
         assert.strictEqual(res.status, 'resolved')
         assert.strictEqual(res.uri, 'file://server/share/pkg/target.m')
         assert.ok(res.fsPath.startsWith('\\\\server\\share'))
@@ -177,15 +177,15 @@ describe('PathResolver', () => {
         assert.strictEqual(out[3].status, 'error')
 
         // Subsequent single lookups for resolved and not_found hit cache without calling resolveNameToPath
-        const singleHit = await pathResolver.resolvePathDetailed('aa.compile', 'file:///C:/repo/caller.m')
-        const singleNf = await pathResolver.resolvePathDetailed('missingFn', 'file:///C:/repo/caller.m')
+        const singleHit = await pathResolver.resolvePath('aa.compile', 'file:///C:/repo/caller.m')
+        const singleNf = await pathResolver.resolvePath('missingFn', 'file:///C:/repo/caller.m')
         assert.deepStrictEqual(singleHit, out[0])
         assert.deepStrictEqual(singleNf, { status: 'not_found' })
         const singleCallsBefore = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
         assert.strictEqual(singleCallsBefore.length, 0)
 
         // Error item was NOT cached, so retrying invokes single resolution
-        const retryErr = await pathResolver.resolvePathDetailed('badDir', 'file:///C:/missing/caller.m')
+        const retryErr = await pathResolver.resolvePath('badDir', 'file:///C:/missing/caller.m')
         assert.strictEqual(retryErr.status, 'resolved')
         const singleCallsAfter = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
         assert.strictEqual(singleCallsAfter.length, 1)

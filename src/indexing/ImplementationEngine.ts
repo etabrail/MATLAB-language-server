@@ -363,7 +363,7 @@ async function resolveBaseClassRefTarget (
     pathEpoch: number
 ): Promise<ResolvedImplementationTarget> {
     const originSubclass = getSubclassContextInfo(contextUri, deps)
-    const pathRes = await deps.pathResolver.resolvePathDetailed(baseName, contextUri, '')
+    const pathRes = await deps.pathResolver.resolvePath(baseName, contextUri, '')
     if (pathRes.status === 'error') {
         throw new ResponseError(
             ErrorCodes.InternalError,

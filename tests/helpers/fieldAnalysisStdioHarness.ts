@@ -240,7 +240,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
 
     const pathResolver = {
         getCacheEpoch: () => 1,
-        resolvePathDetailed: async (name: string): Promise<PathResolutionResult> => {
+        resolvePath: async (name: string): Promise<PathResolutionResult> => {
             if (name !== fixture.helper.symbolName) {
                 return { status: 'not_found' }
             }
