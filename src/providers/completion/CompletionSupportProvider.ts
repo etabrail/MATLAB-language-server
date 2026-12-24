@@ -67,6 +67,13 @@ interface CompletionMapValue {
 
 type CompletionMap = Map<string, CompletionMapValue>
 
+function toArray<T> (value: T | T[] | null | undefined): T[] {
+    if (value == null) {
+        return []
+    }
+    return Array.isArray(value) ? value : [value]
+}
+
 // Maps the completion type, as returned by MATLAB®, to the corresponding CompletionItemKind
 const MatlabCompletionToKind: { [index: string]: CompletionItemKind } = {
     literal: CompletionItemKind.Text,
@@ -227,40 +234,28 @@ class CompletionSupportProvider {
         this.gatherCompletions(completionData, completionsMap)
 
         // Gather completions from each signature. This should find function argument completions.
-        let signatures = completionData.signatures
-        if (signatures != null) {
-            signatures = Array.isArray(signatures) ? signatures : [signatures]
-
-            signatures.forEach(signature => {
-                let inputArguments = signature.inputArguments
-                if (inputArguments == null) {
-                    return
-                }
-
-                inputArguments = Array.isArray(inputArguments) ? inputArguments : [inputArguments]
-
-                inputArguments.forEach(inputArgument => {
-                    this.gatherCompletions(inputArgument, completionsMap)
-                })
-            })
+        for (const signature of toArray(completionData.signatures)) {
+            for (const inputArgument of toArray(signature.inputArguments)) {
+                this.gatherCompletions(inputArgument, completionsMap)
+            }
         }
 
         let index = 0
-        completionsMap.forEach((completionData, completionName) => {
+        completionsMap.forEach((completionValue, completionName) => {
             // Preserve the sorting from MATLAB
             const sortText = String(index).padStart(10, '0')
 
             const completionItem: AugmentedCompletionItem = CompletionItem.create(completionName)
-            completionItem.kind = completionData.kind
-            completionItem.detail = completionData.doc
+            completionItem.kind = completionValue.kind
+            completionItem.detail = completionValue.doc
             completionItem.data = index++
             completionItem.sortText = sortText
-            if (completionData.kind === CompletionItemKind.Snippet) {
-                completionItem.insertText = completionData.insertText
+            if (completionValue.kind === CompletionItemKind.Snippet) {
+                completionItem.insertText = completionValue.insertText
                 completionItem.insertTextFormat = InsertTextFormat.Snippet
             }
 
-            completionItem.extraData = completionData.extraData;
+            completionItem.extraData = completionValue.extraData;
 
             completionItems.push(completionItem)
         })
@@ -275,14 +270,12 @@ class CompletionSupportProvider {
      * @param completionMap A map in which to store info about possible completions
      */
     private gatherCompletions (completionDataObj: MCompletionData | MArgumentData, completionMap: CompletionMap): void {
-        let choices = completionDataObj.widgetData?.choices
-        if (choices == null) {
+        const rawChoices = completionDataObj.widgetData?.choices
+        if (rawChoices == null) {
             return
         }
 
-        choices = Array.isArray(choices) ? choices : [choices]
-
-        choices = this.filterSnippetChoices(choices);
+        const choices = this.filterSnippetChoices(toArray(rawChoices));
 
         const bounds = completionDataObj.bounds;
 
@@ -333,13 +326,13 @@ class CompletionSupportProvider {
      * @returns The signature help, or null if no signature help is available
      */
     private parseSignatureHelp (completionData: MCompletionData): SignatureHelp | null {
-        let signatureData = completionData.signatures
+        const rawSignatureData = completionData.signatures
 
-        if (signatureData == null) {
+        if (rawSignatureData == null) {
             return null
         }
 
-        signatureData = Array.isArray(signatureData) ? signatureData : [signatureData]
+        const signatureData = toArray(rawSignatureData)
 
         const signatureHelp: SignatureHelp = {
             activeParameter: 0,
@@ -353,13 +346,13 @@ class CompletionSupportProvider {
 
             // Handle function inputs
             const argNames: string[] = []
-            let inputArguments = sigData.inputArguments
+            const rawInputArguments = sigData.inputArguments
 
-            if (inputArguments == null) {
+            if (rawInputArguments == null) {
                 return
             }
 
-            inputArguments = Array.isArray(inputArguments) ? inputArguments : [inputArguments]
+            const inputArguments = toArray(rawInputArguments)
 
             inputArguments.forEach((inputArg, index) => {
                 let paramDoc = ''
@@ -379,18 +372,13 @@ class CompletionSupportProvider {
                 }
             })
 
-            let argStr = ''
-            if (argNames.length === 1) {
-                argStr = argNames[0]
-            } else if (argNames.length > 1) {
-                argStr = argNames.join(', ')
-            }
+            const argStr = argNames.join(', ')
 
             // Handle function outputs
             let outStr = ''
-            let outputArguments = sigData.outputArguments
-            if (outputArguments != null) {
-                outputArguments = Array.isArray(outputArguments) ? outputArguments : [outputArguments]
+            const rawOutputArguments = sigData.outputArguments
+            if (rawOutputArguments != null) {
+                const outputArguments = toArray(rawOutputArguments)
                 outStr = outputArguments.length === 1
                     ? outputArguments[0].name
                     : `[${outputArguments.map(output => output.name).join(', ')}]`
