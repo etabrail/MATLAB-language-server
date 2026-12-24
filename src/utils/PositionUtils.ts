@@ -21,7 +21,7 @@ export function arePositionsEqual (a: Position, b: Position): boolean {
  * @returns true if position A is before position B
  */
 export function isPositionLessThan (a: Position, b: Position): boolean {
-    return checkLessThan(a, b)
+    return comparePositions(a, b) < 0
 }
 
 /**
@@ -32,7 +32,7 @@ export function isPositionLessThan (a: Position, b: Position): boolean {
  * @returns true if position A is before position B, or the same position
  */
 export function isPositionLessThanOrEqualTo (a: Position, b: Position): boolean {
-    return checkLessThan(a, b, true)
+    return comparePositions(a, b) <= 0
 }
 
 /**
@@ -43,7 +43,7 @@ export function isPositionLessThanOrEqualTo (a: Position, b: Position): boolean 
  * @returns True if position A is after position B
  */
 export function isPositionGreaterThan (a: Position, b: Position): boolean {
-    return checkGreaterThan(a, b)
+    return comparePositions(a, b) > 0
 }
 
 /**
@@ -54,7 +54,7 @@ export function isPositionGreaterThan (a: Position, b: Position): boolean {
  * @returns True if position A is after position B, or the same position
  */
 export function isPositionGreaterThanOrEqualTo (a: Position, b: Position): boolean {
-    return checkGreaterThan(a, b, true)
+    return comparePositions(a, b) >= 0
 }
 
 /**
@@ -68,46 +68,9 @@ export function isPositionWithinRange (position: Position, range: Range): boolea
     return isPositionGreaterThanOrEqualTo(position, range.start) && isPositionLessThanOrEqualTo(position, range.end)
 }
 
-/**
- * Performs a "less than (or equal to)" check on two positions.
- *
- * @param a The first position
- * @param b The second position
- * @param orEqual Whether or not an "or equal to" check should be performed
- * @returns true if position A is before position B
- */
-function checkLessThan (a: Position, b: Position, orEqual = false): boolean {
-    if (a.line < b.line) {
-        return true
+function comparePositions (a: Position, b: Position): number {
+    if (a.line !== b.line) {
+        return a.line - b.line
     }
-
-    if (a.line === b.line) {
-        return orEqual
-            ? a.character <= b.character
-            : a.character < b.character
-    }
-
-    return false
-}
-
-/**
- * Performs a "greater than (or equal to)" check on two positions.
- *
- * @param a The first position
- * @param b The second position
- * @param orEqual Whether or not an "or equal to" check should be performed
- * @returns true if position A is after position B
- */
-function checkGreaterThan (a: Position, b: Position, orEqual = false): boolean {
-    if (a.line > b.line) {
-        return true
-    }
-
-    if (a.line === b.line) {
-        return orEqual
-            ? a.character >= b.character
-            : a.character > b.character
-    }
-
-    return false
+    return a.character - b.character
 }
