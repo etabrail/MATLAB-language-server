@@ -1,6 +1,5 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import * as fs from 'fs/promises'
 import * as path from 'path'
 import {
     DeleteFile,
@@ -32,6 +31,8 @@ import {
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
+import { captureDirectoryTree } from '../../refactoring/MutationDirectoryTree'
+import type { DirectoryTree } from '../../refactoring/MutationDirectoryTree'
 import type { ExpectedDirectoryTree } from '../../refactoring/MutationResourceInventory'
 import { MutationAnalysis, refuse, SafeDeleteDraft, SafeDeleteRefusal } from '../../refactoring/MutationAnalysis'
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
@@ -39,7 +40,6 @@ import MutationLayoutResolver from '../../refactoring/MutationLayoutResolver'
 import {
     canonicalFileKey,
     hasPrivateFolderSegment,
-    joinNormalizedPath,
     normalizeFileSystemPath,
     toCanonicalFileUri,
     tryGetNormalizedFsPath
@@ -47,8 +47,6 @@ import {
 import { isPositionWithinRange } from '../../utils/PositionUtils'
 import { rangeContains } from '../../utils/RangeUtils'
 import * as FileNameUtils from '../../utils/FileNameUtils'
-
-const MAX_CLASS_FOLDER_ENTRIES = 1000
 
 function isTrailingCommentOrWhitespace (segment: string): boolean {
     const trimmed = segment.trimStart()
@@ -304,21 +302,18 @@ function sortAndValidateNonOverlappingEdits (sourceIndex: SourceIndex, edits: Te
     return withOffsets.map(w => w.edit)
 }
 
-interface ClassFolderInspection {
-    readonly reasonCode?: 'symbolic_link' | 'workspace_root_conflict'
-    readonly ok: boolean
-    readonly reason?: string
-    readonly emptySubdirUris: readonly string[]
-}
+type ClassFolderInspection =
+    | { readonly ok: true, readonly tree: DirectoryTree }
+    | {
+        readonly ok: false
+        readonly reason: string
+        readonly reasonCode?: 'symbolic_link' | 'workspace_root_conflict'
+    }
 
 /**
- * Recursively enumerates all files and subdirectories inside an `@Class` folder.
- * Rejects symbolic-link or non-directory `@Class` roots, verifies realpath containment inside
- * configured workspace roots, refuses `@Class` roots that equal or contain a configured workspace
- * root (`workspace_root_conflict`) before walking children, refuses if ANY file other than
- * `Class.m` exists anywhere inside `@Class/` (including `@Class/private/` or non-`.m` files) or
- * if any symlink/unreadable dir is found, and returns empty subdirectories in deepest-first
- * (child-before-parent) order.
+ * Validates an `@Class` folder with the shared bounded mutation-tree traversal.
+ * Only `Class.m` may exist anywhere below the folder; all descendants must therefore
+ * be empty directories and are later deleted deepest-first.
  */
 async function inspectClassFolderForDeletion (
     classFolderFsPath: string,
@@ -329,69 +324,52 @@ async function inspectClassFolderForDeletion (
     const normalizedClassdef = normalizeFileSystemPath(classdefFsPath)
     const rootCheck = await pathPolicy.checkPath(normalizedRoot, 'directory')
     if (!rootCheck.ok) {
-        return { ok: false, reason: rootCheck.reason, reasonCode: rootCheck.reasonCode, emptySubdirUris: [] }
+        return { ok: false, reason: rootCheck.reason, reasonCode: rootCheck.reasonCode }
     }
     const classdefCheck = await pathPolicy.checkPath(normalizedClassdef, 'file')
     if (!classdefCheck.ok) {
-        return { ok: false, reason: classdefCheck.reason, reasonCode: classdefCheck.reasonCode, emptySubdirUris: [] }
+        return { ok: false, reason: classdefCheck.reason, reasonCode: classdefCheck.reasonCode }
     }
-    const compareKey = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
-    const classdefKey = compareKey(normalizedClassdef)
 
-    const emptyDirs: Array<{ fsPath: string, depth: number }> = []
-    let entryCount = 0
-
-    const walk = async (dirFsPath: string, depth: number): Promise<Pick<ClassFolderInspection, 'reason' | 'reasonCode'> | null> => {
-        let entries
-        try {
-            entries = await fs.readdir(dirFsPath, { withFileTypes: true })
-        } catch (err) {
-            return { reason: `Failed to enumerate @Class folder "${dirFsPath}": ${String(err)}` }
+    const captured = await captureDirectoryTree(normalizedRoot)
+    if (!captured.ok) {
+        if (captured.reason === 'too_many_entries') {
+            return { ok: false, reason: `@Class folder "${normalizedRoot}" contains too many entries to verify safely.` }
         }
-
-        for (const entry of entries) {
-            entryCount += 1
-            if (entryCount > MAX_CLASS_FOLDER_ENTRIES) {
-                return { reason: `@Class folder "${normalizedRoot}" contains too many entries to verify safely.` }
-            }
-            if (entry.isSymbolicLink()) {
-                return { reasonCode: 'symbolic_link', reason: `@Class folder "${normalizedRoot}" contains a symbolic link "${entry.name}" and cannot be safely deleted.` }
-            }
-            const childPath = joinNormalizedPath(dirFsPath, entry.name)
-            if (entry.isDirectory()) {
-                const subErr = await walk(childPath, depth + 1)
-                if (subErr != null) {
-                    return subErr
-                }
-                emptyDirs.push({ fsPath: childPath, depth: depth + 1 })
-            } else if (entry.isFile()) {
-                if (compareKey(normalizeFileSystemPath(childPath)) !== classdefKey) {
-                    return { reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it still contains "${path.relative(normalizedRoot, childPath)}".` }
-                }
-            } else {
-                return { reason: `@Class folder "${normalizedRoot}" contains non-regular entry "${entry.name}" and cannot be safely deleted.` }
+        if (captured.reason === 'symbolic_link') {
+            return {
+                ok: false,
+                reasonCode: 'symbolic_link',
+                reason: `@Class folder "${normalizedRoot}" contains a symbolic link "${captured.entryName ?? captured.fsPath}" and cannot be safely deleted.`
             }
         }
-        return null
-    }
-
-    const err = await walk(normalizedRoot, 0)
-    if (err != null) {
-        return { ok: false, ...err, emptySubdirUris: [] }
-    }
-
-    // Deepest-first order so child directories are always deleted before parent directories
-    emptyDirs.sort((a, b) => {
-        if (b.depth !== a.depth) {
-            return b.depth - a.depth
+        if (captured.reason === 'non_regular') {
+            return {
+                ok: false,
+                reason: `@Class folder "${normalizedRoot}" contains non-regular entry "${captured.entryName ?? captured.fsPath}" and cannot be safely deleted.`
+            }
         }
-        return a.fsPath.localeCompare(b.fsPath)
-    })
-
-    return {
-        ok: true,
-        emptySubdirUris: emptyDirs.map(d => toCanonicalFileUri(d.fsPath))
+        return {
+            ok: false,
+            reason: `Failed to enumerate @Class folder "${captured.fsPath}": ${String(captured.error ?? captured.reason)}`
+        }
     }
+
+    const classdefKey = canonicalFileKey(normalizedClassdef)
+    const unexpectedFile = captured.tree.files.find(file => file.key !== classdefKey)
+    if (unexpectedFile != null) {
+        return {
+            ok: false,
+            reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because it still contains "${path.relative(normalizedRoot, unexpectedFile.fsPath)}".`
+        }
+    }
+    if (captured.tree.files.length !== 1) {
+        return {
+            ok: false,
+            reason: `Cannot delete @Class folder "${path.basename(normalizedRoot)}" because expected classdef file "${path.basename(normalizedClassdef)}" was not found inside it.`
+        }
+    }
+    return { ok: true, tree: captured.tree }
 }
 
 function findEnclosingFunctionScopeByDeclLocation (
@@ -662,11 +640,24 @@ export default class SafeDeleteProvider {
                     ok: false,
                     status: 'unsupported',
                     reasonCode: folderInspection.reasonCode,
-                    reason: folderInspection.reason ?? `Cannot safely delete @Class folder "@${target.name}".`
+                    reason: folderInspection.reason
                 }
             }
 
-            const classFolderUri = toCanonicalFileUri(classFolderFsPath)
+            const classTree: ExpectedDirectoryTree = {
+                ...folderInspection.tree,
+                kind: 'class_folder',
+                allowedFileKey: canonicalFileKey(defFsPath)
+            }
+            const emptySubdirUris = [...classTree.directories]
+                .sort((a, b) => {
+                    if (b.depth !== a.depth) {
+                        return b.depth - a.depth
+                    }
+                    return a.fsPath.localeCompare(b.fsPath)
+                })
+                .map(directory => directory.uri)
+
             // Emit DeleteFile ops in strict child-before-parent order:
             // 1. `@Class/Class.m`
             // 2. Empty subdirectories deepest-first (e.g., empty `@Class/private/`)
@@ -677,14 +668,14 @@ export default class SafeDeleteProvider {
                     uri: defUri,
                     options: { recursive: false, ignoreIfNotExists: false }
                 },
-                ...folderInspection.emptySubdirUris.map((subdirUri): DeleteFile => ({
+                ...emptySubdirUris.map((subdirUri): DeleteFile => ({
                     kind: 'delete',
                     uri: subdirUri,
                     options: { recursive: false, ignoreIfNotExists: false }
                 })),
                 {
                     kind: 'delete',
-                    uri: classFolderUri,
+                    uri: classTree.rootUri,
                     options: { recursive: false, ignoreIfNotExists: false }
                 }
             ]
@@ -692,13 +683,7 @@ export default class SafeDeleteProvider {
                 ok: true,
                 workspaceEdit: { documentChanges },
                 summary: `Delete unreferenced class folder @${target.name}`,
-                expectedDirectoryTrees: [{
-                    kind: 'class_folder',
-                    rootFsPath: normalizeFileSystemPath(classFolderFsPath),
-                    rootUri: classFolderUri,
-                    allowedFileFsPath: normalizeFileSystemPath(defFsPath),
-                    expectedEmptySubdirUris: folderInspection.emptySubdirUris
-                }]
+                expectedDirectoryTrees: [classTree]
             }
         }
 

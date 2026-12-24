@@ -3,12 +3,9 @@
 import * as fs from 'fs/promises'
 import { ErrorCodes, ResponseError } from 'vscode-languageserver'
 import { computeRawByteSha256 } from '../indexing/Indexer'
-import {
-    canonicalFileKey,
-    joinNormalizedPath,
-    normalizeFileSystemPath,
-    toCanonicalFileUri
-} from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import { captureDirectoryTree } from './MutationDirectoryTree'
+import type { DirectoryTree } from './MutationDirectoryTree'
 
 /**
  * The single server-owned inventory of filesystem resources bound into a mutation plan.
@@ -83,32 +80,18 @@ export interface MutationResourceInventorySnapshot {
     readonly directories: readonly string[]
 }
 
-export const MAX_DIRECTORY_TREE_SEAL_ENTRIES = 1000
+interface ExpectedClassFolderTree extends DirectoryTree {
+    readonly kind: 'class_folder'
+    readonly allowedFileKey: string
+}
 
-/**
- * Expected on-disk state of one directory tree bound into a mutation plan.
- *
- * Both mutation operations share this record and its verification traversal:
- * safe delete seals the `@Class` folder that disappears with the class, and
- * rename seals every directory tree moved by the edit.
- */
-export type ExpectedDirectoryTree =
-    | {
-        readonly kind: 'class_folder'
-        readonly rootFsPath: string
-        readonly rootUri: string
-        readonly allowedFileFsPath: string
-        readonly expectedEmptySubdirUris: readonly string[]
-    }
-    | {
-        readonly kind: 'renamed_dir'
-        readonly rootFsPath: string
-        readonly rootUri: string
-        readonly expectedFileHashesByKey: ReadonlyMap<string, string>
-        readonly expectedSubdirKeys: ReadonlySet<string>
-        /** Original on-disk URI spelling for every expected subdirectory (case preserved). */
-        readonly expectedSubdirUris: readonly string[]
-    }
+export interface ExpectedRenamedDirectoryTree extends DirectoryTree {
+    readonly kind: 'renamed_dir'
+    readonly expectedFileHashesByKey: ReadonlyMap<string, string>
+}
+
+/** Expected on-disk state of a class folder deleted or a directory tree moved by a plan. */
+export type ExpectedDirectoryTree = ExpectedClassFolderTree | ExpectedRenamedDirectoryTree
 
 function isMissingFsError (err: unknown): boolean {
     const code = (err as NodeJS.ErrnoException)?.code
@@ -146,80 +129,12 @@ async function readFileRawSha256 (fsPath: string): Promise<DiskHashReadResult> {
     }
 }
 
-async function lstatDirectoryRoot (
-    normalizedRoot: string,
-    operation: string
-): Promise<Awaited<ReturnType<typeof fs.lstat>> | null> {
-    try {
-        const rootLstat = await fs.lstat(normalizedRoot)
-        if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
-            return null
-        }
-        return rootLstat
-    } catch (err: unknown) {
-        if (isMissingFsError(err)) {
-            return null
-        }
-        throw new ResponseError(
-            ErrorCodes.InternalError,
-            `Failed to inspect the ${operation} directory during freshness verification.`
-        )
+function hasSameDirectoryKeys (actual: DirectoryTree, expected: DirectoryTree): boolean {
+    if (actual.directories.length !== expected.directories.length) {
+        return false
     }
-}
-
-interface DirectoryWalkState {
-    foundSubdirKeys: Set<string>
-    fileCount: number
-}
-
-/**
- * Shared recursive traversal for sealed directory trees.
- *
- * Visits every entry once, refusing symlinks, non-regular entries and trees that exceed
- * the seal budget. The file predicate decides per file whether the tree is still intact;
- * it returns false as soon as one file breaks the seal.
- */
-async function walkExpectedDirectoryTree (
-    tree: ExpectedDirectoryTree,
-    curDir: string,
-    state: DirectoryWalkState,
-    checkFile: (childPath: string, childKey: string) => Promise<boolean>
-): Promise<boolean> {
-    let entries
-    try {
-        entries = await fs.readdir(curDir, { withFileTypes: true })
-    } catch (err: unknown) {
-        if (isMissingFsError(err)) {
-            return false
-        }
-        throw new ResponseError(
-            ErrorCodes.InternalError,
-            'Failed to enumerate a sealed directory during freshness verification.'
-        )
-    }
-    for (const entry of entries) {
-        state.fileCount += 1
-        if (state.fileCount > MAX_DIRECTORY_TREE_SEAL_ENTRIES) {
-            return false
-        }
-        if (entry.isSymbolicLink()) {
-            return false
-        }
-        const childPath = joinNormalizedPath(curDir, entry.name)
-        if (entry.isDirectory()) {
-            state.foundSubdirKeys.add(canonicalFileKey(childPath))
-            if (!(await walkExpectedDirectoryTree(tree, childPath, state, checkFile))) {
-                return false
-            }
-        } else if (entry.isFile()) {
-            if (!(await checkFile(childPath, canonicalFileKey(childPath)))) {
-                return false
-            }
-        } else {
-            return false
-        }
-    }
-    return true
+    const expectedKeys = new Set(expected.directories.map(directory => directory.key))
+    return actual.directories.every(directory => expectedKeys.has(directory.key))
 }
 
 /**
@@ -234,64 +149,48 @@ export async function verifyExpectedDirectoryTree (
     tree: ExpectedDirectoryTree,
     openKeys?: ReadonlySet<string>
 ): Promise<boolean> {
-    const normalizedRoot = normalizeFileSystemPath(tree.rootFsPath)
-    if (await lstatDirectoryRoot(normalizedRoot, tree.kind === 'class_folder' ? 'class folder' : 'rename source') == null) {
+    const captured = await captureDirectoryTree(tree.rootFsPath, tree.rootUri)
+    if (!captured.ok) {
+        if (captured.reason === 'io') {
+            throw new ResponseError(
+                ErrorCodes.InternalError,
+                captured.operation === 'inspect'
+                    ? `Failed to inspect the ${tree.kind === 'class_folder' ? 'class folder' : 'rename source'} directory during freshness verification.`
+                    : 'Failed to enumerate a sealed directory during freshness verification.'
+            )
+        }
         return false
     }
 
-    const compareKey = (p: string): string => process.platform === 'win32' ? p.toLowerCase() : p
-    const state: DirectoryWalkState = { foundSubdirKeys: new Set<string>(), fileCount: 0 }
-
-    let checkFile: (childPath: string, childKey: string) => Promise<boolean>
-    if (tree.kind === 'class_folder') {
-        const allowedKey = compareKey(normalizeFileSystemPath(tree.allowedFileFsPath))
-        let foundAllowedFile = false
-        checkFile = async (childPath) => {
-            if (compareKey(normalizeFileSystemPath(childPath)) !== allowedKey) {
-                return false
-            }
-            foundAllowedFile = true
-            return true
-        }
-        if (!(await walkExpectedDirectoryTree(tree, normalizedRoot, state, checkFile)) || !foundAllowedFile) {
-            return false
-        }
-        const expectedSubdirKeys = new Set(tree.expectedEmptySubdirUris.map(u => canonicalFileKey(u)))
-        return state.foundSubdirKeys.size === expectedSubdirKeys.size &&
-            [...expectedSubdirKeys].every(k => state.foundSubdirKeys.has(k))
+    const actual = captured.tree
+    if (!hasSameDirectoryKeys(actual, tree)) {
+        return false
     }
-
-    const foundFileKeys = new Set<string>()
-    checkFile = async (childPath, childKey) => {
-        foundFileKeys.add(childKey)
-        const expectedHash = tree.expectedFileHashesByKey.get(childKey)
+    if (tree.kind === 'class_folder') {
+        return actual.files.length === 1 && actual.files[0].key === tree.allowedFileKey
+    }
+    if (actual.files.length !== tree.expectedFileHashesByKey.size) {
+        return false
+    }
+    for (const file of actual.files) {
+        const expectedHash = tree.expectedFileHashesByKey.get(file.key)
         if (expectedHash == null) {
             return false
         }
-        if (openKeys?.has(childKey) === true) {
-            return true
+        if (openKeys?.has(file.key) === true) {
+            continue
         }
-        const diskInfo = await readFileRawSha256(childPath)
-        return diskInfo.status === 'ok' && diskInfo.rawSha256 === expectedHash
-    }
-    if (!(await walkExpectedDirectoryTree(tree, normalizedRoot, state, checkFile))) {
-        return false
-    }
-    if (foundFileKeys.size !== tree.expectedFileHashesByKey.size) {
-        return false
-    }
-    for (const k of tree.expectedFileHashesByKey.keys()) {
-        if (!foundFileKeys.has(k)) {
+        const diskInfo = await readFileRawSha256(file.fsPath)
+        if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== expectedHash) {
             return false
         }
     }
-    return state.foundSubdirKeys.size === tree.expectedSubdirKeys.size &&
-        [...tree.expectedSubdirKeys].every(k => state.foundSubdirKeys.has(k))
+    return true
 }
 
 export interface RenamedDirectorySnapshot {
     readonly ok: true
-    readonly tree: ExpectedDirectoryTree
+    readonly tree: ExpectedRenamedDirectoryTree
     readonly fileHashesByUri: ReadonlyArray<{ uri: string, sha256: string }>
 }
 
@@ -307,71 +206,28 @@ export async function captureRenamedDirectoryTree (
     dirFsPath: string,
     resolveFileSha256: (key: string, fsPath: string) => Promise<string | null>
 ): Promise<RenamedDirectorySnapshot | { readonly ok: false }> {
-    const normalizedRoot = normalizeFileSystemPath(dirFsPath)
-    let rootLstat
-    try {
-        rootLstat = await fs.lstat(normalizedRoot)
-    } catch {
-        return { ok: false }
-    }
-    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+    const captured = await captureDirectoryTree(dirFsPath, dirUri)
+    if (!captured.ok) {
         return { ok: false }
     }
 
     const expectedFileHashesByKey = new Map<string, string>()
-    const expectedSubdirKeys = new Set<string>()
-    const expectedSubdirUris: string[] = []
     const fileHashesByUri: Array<{ uri: string, sha256: string }> = []
-    let entryCount = 0
-
-    const walk = async (curDir: string): Promise<boolean> => {
-        let entries
-        try {
-            entries = await fs.readdir(curDir, { withFileTypes: true })
-        } catch {
-            return false
+    for (const file of captured.tree.files) {
+        const sha256 = await resolveFileSha256(file.key, file.fsPath)
+        if (sha256 == null) {
+            return { ok: false }
         }
-        for (const entry of entries) {
-            entryCount += 1
-            if (entryCount > MAX_DIRECTORY_TREE_SEAL_ENTRIES || entry.isSymbolicLink()) {
-                return false
-            }
-            const childPath = joinNormalizedPath(curDir, entry.name)
-            const childUri = toCanonicalFileUri(childPath)
-            const childKey = canonicalFileKey(childUri)
-            if (entry.isDirectory()) {
-                expectedSubdirKeys.add(childKey)
-                expectedSubdirUris.push(childUri)
-                if (!(await walk(childPath))) {
-                    return false
-                }
-            } else if (entry.isFile()) {
-                const sha256 = await resolveFileSha256(childKey, childPath)
-                if (sha256 == null) {
-                    return false
-                }
-                expectedFileHashesByKey.set(childKey, sha256)
-                fileHashesByUri.push({ uri: childUri, sha256 })
-            } else {
-                return false
-            }
-        }
-        return true
-    }
-
-    if (!(await walk(normalizedRoot))) {
-        return { ok: false }
+        expectedFileHashesByKey.set(file.key, sha256)
+        fileHashesByUri.push({ uri: file.uri, sha256 })
     }
 
     return {
         ok: true,
         tree: {
+            ...captured.tree,
             kind: 'renamed_dir',
-            rootFsPath: normalizedRoot,
-            rootUri: toCanonicalFileUri(dirUri),
-            expectedFileHashesByKey,
-            expectedSubdirKeys,
-            expectedSubdirUris
+            expectedFileHashesByKey
         },
         fileHashesByUri
     }

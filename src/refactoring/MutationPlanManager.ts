@@ -641,21 +641,12 @@ export default class MutationPlanManager {
         // canonical order with original on-disk URI spelling preserved (matters for Windows
         // case-only renames where the destination aliases the source).
         if (input.operation === 'safe_delete') {
-            for (const classTree of input.expectedDirectoryTrees ?? []) {
-                expectedDirectoryTrees.push(classTree)
-                resourceInventory.recordDirectory(classTree.rootUri)
-                for (const subdirUri of classTree.kind === 'class_folder' ? classTree.expectedEmptySubdirUris : []) {
-                    resourceInventory.recordDirectory(subdirUri)
-                }
-            }
+            expectedDirectoryTrees.push(...(input.expectedDirectoryTrees ?? []))
         }
         for (const tree of expectedDirectoryTrees) {
-            if (tree.kind !== 'renamed_dir') {
-                continue
-            }
             resourceInventory.recordDirectory(tree.rootUri)
-            for (const subdirUri of tree.expectedSubdirUris) {
-                resourceInventory.recordDirectory(subdirUri)
+            for (const directory of tree.directories) {
+                resourceInventory.recordDirectory(directory.uri)
             }
         }
 

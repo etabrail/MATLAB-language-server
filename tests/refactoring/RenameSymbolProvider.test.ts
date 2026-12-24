@@ -1066,6 +1066,8 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
+            const emptyClassDir = path.join(h.rootDir, '@MyClass', 'private')
+            await fs.mkdir(emptyClassDir, { recursive: true })
             const callerUri = await h.addDiskFile('useCls.m', callerSrc, makeCodeInfo({
                 globalScope: {
                     variableDefinitions: [],
@@ -1092,6 +1094,26 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assert.ok(extUri in res.planToken.resources.files, 'Expected @MyClass/extStatic.m to be hashed in planToken.resources.files')
             assert.ok(clsUri in res.planToken.resources.files)
             assert.ok(callerUri in res.planToken.resources.files)
+            assert.deepStrictEqual(res.planToken.resources.directories, [
+                toCanonicalFileUri(path.join(h.rootDir, '@MyClass')),
+                toCanonicalFileUri(emptyClassDir)
+            ])
+
+            // Removing an empty directory after planning changes the sealed tree and must block execution.
+            assert.strictEqual((await h.mutationPlanManager.validatePlanFreshness({
+                planId: res.planToken.planId,
+                editDigest: res.planToken.editDigest
+            })).outcome, 'fresh')
+            await fs.rmdir(emptyClassDir)
+            assert.deepStrictEqual(await h.mutationPlanManager.validatePlanFreshness({
+                planId: res.planToken.planId,
+                editDigest: res.planToken.editDigest
+            }), {
+                outcome: 'stale',
+                reasonCode: 'directory_changed',
+                affectedUris: [toCanonicalFileUri(path.join(h.rootDir, '@MyClass'))]
+            })
+            await fs.mkdir(emptyClassDir)
 
             // Verify exact documentChanges ordering:
             // 1. All TextDocumentEdits (MyClass.m classdef + ctor, useCls.m call + ?MyClass + fromName)
