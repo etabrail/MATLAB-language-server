@@ -1,6 +1,6 @@
 // Copyright 2022 - 2025 The MathWorks, Inc.
 
-import { DocumentFormattingParams, DocumentRangeFormattingParams, FormattingOptions, HandlerResult, Position, Range, TextDocuments, TextEdit } from 'vscode-languageserver'
+import { DocumentFormattingParams, DocumentRangeFormattingParams, FormattingOptions, Position, Range, TextDocuments, TextEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -10,11 +10,7 @@ import MVM from '../../mvm/impl/MVM'
 import Logger from '../../logging/Logger'
 import parse from '../../mvm/MdaParser'
 
-/**
- * Handles requests for format-related features.
- * Currently, this handles formatting the entire document. In the future, this may be expanded to
- * include formatting a range witin the documemt.
- */
+/** Handles document and range formatting requests. */
 class FormatSupportProvider {
     constructor (private readonly matlabLifecycleManager: MatlabLifecycleManager, private readonly mvm: MVM) {}
 
@@ -23,16 +19,15 @@ class FormatSupportProvider {
      *
      * @param params Parameters from the onDocumentFormatting request
      * @param documentManager The text document manager
-     * @param connection The language server connection
      * @returns An array of text edits required for the formatting operation, or null if the operation cannot be performed
      */
-    async handleDocumentFormatRequest (params: DocumentFormattingParams, documentManager: TextDocuments<TextDocument>): Promise<HandlerResult<TextEdit[] | null | undefined, void>> {
+    async handleDocumentFormatRequest (params: DocumentFormattingParams, documentManager: TextDocuments<TextDocument>): Promise<TextEdit[] | null> {
         const docToFormat = documentManager.get(params.textDocument.uri)
         if (docToFormat == null) {
             return null
         }
 
-        return await this.formatDocument(docToFormat, params.options)
+        return await this.formatWithMatlab(docToFormat, params.options)
     }
 
     async handleDocumentRangeFormatRequest (params: DocumentRangeFormattingParams, documentManager: TextDocuments<TextDocument>): Promise<TextEdit[] | null> {
@@ -41,22 +36,7 @@ class FormatSupportProvider {
             return null
         }
 
-        return await this.formatRange(docToFormat, params.range, params.options)
-    }
-
-    /**
-     * Determines the edits required to format the given document.
-     *
-     * @param doc The document being formatted
-     * @param options The formatting options
-     * @returns An array of text edits required to format the document
-     */
-    private async formatDocument (doc: TextDocument, options: FormattingOptions): Promise<TextEdit[]> {
-        return await this.formatWithMatlab(doc, options)
-    }
-
-    private async formatRange (doc: TextDocument, range: Range, options: FormattingOptions): Promise<TextEdit[]> {
-        return await this.formatWithMatlab(doc, options, range)
+        return await this.formatWithMatlab(docToFormat, params.options, params.range)
     }
 
     private async formatWithMatlab (doc: TextDocument, options: FormattingOptions, formatRange?: Range): Promise<TextEdit[]> {
