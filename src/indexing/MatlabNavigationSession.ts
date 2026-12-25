@@ -103,6 +103,143 @@ import { areRangesEqual } from '../utils/RangeUtils'
 
 const MAX_CONSISTENCY_ATTEMPTS = 2
 
+export type PhysicalOwnerResolution =
+    | { readonly kind: 'entity', readonly entity: NavigationEntitySpec }
+    | { readonly kind: 'unresolved', readonly reason: string }
+
+/**
+ * Shared physical owner attribution for a committed MATLAB file, used by both
+ * `matlab/referencesWithStatus` and `matlab/resolveTestImpact`.
+ */
+export function createPhysicalOwnerResolver (
+    canonicalUri: string,
+    entry: Readonly<FileIndexEntry>,
+    analysis: PhysicalFileAnalysis | undefined
+): (range: Range) => PhysicalOwnerResolution {
+    if (analysis == null) {
+        return () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
+    }
+    const errorInfo = entry.errorInfo
+    if (errorInfo != null && errorInfo.trim().length > 0) {
+        return () => ({ kind: 'unresolved', reason: `File has parse errors: ${errorInfo}` })
+    }
+
+    const file = analysis.fileEntity
+    const flattened = analysis.symbols
+    let callableSymbols: typeof flattened | undefined
+    let classSymbols: typeof flattened | undefined
+    let sectionSymbols: typeof flattened | undefined
+    let boundarySymbols: typeof flattened | undefined
+
+    type OwnerNode = typeof flattened[number] | null
+    const resolvedByNode = new Map<OwnerNode, PhysicalOwnerResolution>()
+    const ownerFor = (node: OwnerNode): PhysicalOwnerResolution => {
+        const existing = resolvedByNode.get(node)
+        if (existing != null) {
+            return existing
+        }
+        const entity: NavigationEntitySpec = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
+        const resolved: PhysicalOwnerResolution = { kind: 'entity', entity }
+        resolvedByNode.set(node, resolved)
+        return resolved
+    }
+
+    const containsFullRange = (outer: Range, inner: Range): boolean =>
+        comparePositions(outer.start, inner.start) <= 0 && comparePositions(inner.end, outer.end) <= 0
+
+    const pickDeepest = <T extends { readonly leaf: { readonly symbol: { readonly range: Range } } }>(
+        candidates: readonly T[]
+    ): { status: 'unique', item: T } | { status: 'ambiguous' } | { status: 'none' } => {
+        if (candidates.length === 0) {
+            return { status: 'none' }
+        }
+        const minimal = candidates.filter(cand =>
+            !candidates.some(other =>
+                other !== cand &&
+                containsFullRange(cand.leaf.symbol.range, other.leaf.symbol.range) &&
+                !areRangesEqual(cand.leaf.symbol.range, other.leaf.symbol.range)
+            )
+        )
+        if (minimal.length !== 1) {
+            return { status: 'ambiguous' }
+        }
+        const chosen = minimal[0]
+        for (const other of candidates) {
+            if (other !== chosen && !containsFullRange(other.leaf.symbol.range, chosen.leaf.symbol.range)) {
+                return { status: 'ambiguous' }
+            }
+        }
+        return { status: 'unique', item: chosen }
+    }
+
+    return occRange => {
+        if (!containsFullRange(file.range, occRange)) {
+            return { kind: 'unresolved', reason: 'Occurrence range is outside committed file bounds.' }
+        }
+
+        // Priority 1: Deepest enclosing callable (function, method, constructor)
+        callableSymbols ??= flattened.filter(f =>
+            f.leaf.symbol.kind === SymbolKind.Function ||
+            f.leaf.symbol.kind === SymbolKind.Method ||
+            f.leaf.symbol.kind === SymbolKind.Constructor
+        )
+        const callables = callableSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
+        const bestCallable = pickDeepest(callables)
+        if (bestCallable.status === 'ambiguous') {
+            return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
+        }
+        if (bestCallable.status === 'unique') {
+            return ownerFor(bestCallable.item)
+        }
+
+        classSymbols ??= flattened.filter(f => f.leaf.symbol.kind === SymbolKind.Class)
+        const enclosingClasses = classSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
+
+        // Priority 2: Explicit section for script-level code (never inside a callable or class)
+        if (enclosingClasses.length === 0) {
+            sectionSymbols ??= flattened.filter(f => f.leaf.symbol.kind === SymbolKind.Module)
+            const sections = sectionSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
+            const bestSection = pickDeepest(sections)
+            if (bestSection.status === 'ambiguous') {
+                return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
+            }
+            if (bestSection.status === 'unique') {
+                return ownerFor(bestSection.item)
+            }
+        }
+
+        // Priority 3: Enclosing class for class-level code outside a callable
+        const bestClass = pickDeepest(enclosingClasses)
+        if (bestClass.status === 'ambiguous') {
+            return { kind: 'unresolved', reason: 'Conflicting enclosing class ranges for occurrence.' }
+        }
+        if (bestClass.status === 'unique') {
+            return ownerFor(bestClass.item)
+        }
+
+        // Priority 4: Actual file ONLY for proven top-level code (reject partial boundary straddles)
+        boundarySymbols ??= flattened.filter(f => {
+            const k = f.leaf.symbol.kind
+            return k === SymbolKind.Function ||
+                k === SymbolKind.Method ||
+                k === SymbolKind.Constructor ||
+                k === SymbolKind.Class ||
+                k === SymbolKind.Module
+        })
+        const straddlesBoundary = boundarySymbols.some(f => {
+            const r = f.leaf.symbol.range
+            const startIn = isPositionWithinRange(occRange.start, r)
+            const endIn = isPositionWithinRange(occRange.end, r)
+            return startIn !== endIn
+        })
+        if (straddlesBoundary) {
+            return { kind: 'unresolved', reason: 'Occurrence straddles enclosing symbol boundary.' }
+        }
+
+        return ownerFor(null)
+    }
+}
+
 type ReferenceOwner =
     | { readonly kind: 'entity', readonly entityId: string }
     | { readonly kind: 'unresolved', readonly reason: string }
@@ -170,6 +307,8 @@ export class NavigationReadTracker implements TrackedFileInfoView {
     private readonly pinnedClassFolders = new Map<string, { readonly folderUri: string, readonly memberKeys: readonly string[] }>()
     private invalidatedReason: string | null = null
 
+    private readonly boundInputKeys: ReadonlySet<string>
+
     constructor (
         private readonly fileInfoIndex: FileInfoIndex,
         private readonly pathSynchronizer: PathSynchronizer | undefined,
@@ -178,8 +317,16 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         private readonly initialPathEpoch: number,
         private readonly initialResolverCacheEpoch: number,
         private readonly initialSessionRevision: string | null,
-        private readonly boundInputKey?: string
-    ) {}
+        boundInputKey?: string | ReadonlySet<string>
+    ) {
+        if (boundInputKey == null) {
+            this.boundInputKeys = new Set()
+        } else if (typeof boundInputKey === 'string') {
+            this.boundInputKeys = new Set([boundInputKey])
+        } else {
+            this.boundInputKeys = new Set(boundInputKey)
+        }
+    }
 
     private captureEntryState (
         canonicalKey: string,
@@ -348,12 +495,12 @@ export class NavigationReadTracker implements TrackedFileInfoView {
     }
 
     checkConsistency (): { consistent: true } | { consistent: false, kind: 'bound_input' | 'dependency', reason: string } {
-        // Check bound input own lifecycle/generation/source changes first (terminal, never retried)
-        if (this.boundInputKey != null) {
-            const pinnedInput = this.pinnedByKey.get(this.boundInputKey)
+        // Check ALL bound input own lifecycle/generation/source changes first (terminal, never retried)
+        for (const boundKey of this.boundInputKeys) {
+            const pinnedInput = this.pinnedByKey.get(boundKey)
             if (pinnedInput != null) {
-                const entry = this.fileInfoIndex.getEntryByCanonicalKey(this.boundInputKey)
-                const currentInput = this.captureEntryState(this.boundInputKey, pinnedInput.uri, entry)
+                const entry = this.fileInfoIndex.getEntryByCanonicalKey(boundKey)
+                const currentInput = this.captureEntryState(boundKey, pinnedInput.uri, entry)
                 if (this.boundInputOwnStateChanged(pinnedInput, currentInput)) {
                     return {
                         consistent: false,
@@ -793,6 +940,369 @@ class BoundSourceGuard {
     }
 }
 
+export interface PreparedMultiSeedFile {
+    readonly sourceId: number
+    readonly canonicalUri: string
+    readonly fileKey: string
+    readonly source: NavigationSourceRecord
+    readonly status: 'ok' | 'failed' | 'skippedSizeLimit'
+    readonly entry?: Readonly<FileIndexEntry>
+    readonly errorReason?: string
+}
+
+interface MultiSourceBindingState {
+    readonly sourceId: number
+    readonly source: NavigationSourceRecord
+    readonly canonicalUri: string
+    readonly fileKey: string
+    readonly lastClosedGeneration?: number
+    generation?: number
+    settledTerminal: boolean
+}
+
+/**
+ * Multi-source consistency guard owning one set of bound seed revisions across
+ * preparation, analysis, and at most one dependency-change retry.
+ *
+ * Unlike single-target `BoundSourceGuard`, committed seed parse errors or size-limit
+ * skips (whose live revision still matches the submitted source) are surfaced per seed
+ * so healthy sibling seeds in the same batch still run; any revision or lifecycle drift
+ * on any submitted seed ends immediately with `ContentModified`.
+ */
+export class MultiBoundSourceGuard {
+    private readonly bindings: MultiSourceBindingState[]
+    private readonly readDiskBytes: (fsPath: string) => Promise<Buffer>
+    private initialSessionRevision: string | null = null
+    private readonly validators: Array<() => void> = []
+    private tracker?: NavigationReadTracker
+
+    constructor (
+        private readonly deps: NavigationSessionDependencies,
+        sources: readonly NavigationSourceRecord[],
+        private readonly documents: TextDocuments<TextDocument>,
+        private readonly cancellationToken?: CancellationToken
+    ) {
+        this.bindings = sources.map((source, sourceId) => {
+            const canonicalUri = toCanonicalFileUri(source.uri)
+            const fileKey = canonicalFileKey(canonicalUri)
+            const initial = deps.fileInfoIndex.getEntry(canonicalUri)
+            const lastClosedGeneration = initial?.lastClosedGeneration
+            let generation: number | undefined
+            if (initial != null && initial.status === 'ok' && (
+                initial.lifecycleState === 'open' ||
+                (source.lifecycleState === 'closed' && initial.rawByteSha256 === source.rawByteSha256)
+            )) {
+                generation = initial.generation
+            }
+            return {
+                sourceId,
+                source,
+                canonicalUri,
+                fileKey,
+                lastClosedGeneration,
+                generation,
+                settledTerminal: false
+            }
+        })
+        this.readDiskBytes = deps.readDiskBytes ?? (async fsPath => await fs.readFile(fsPath))
+    }
+
+    beginSession (): void {
+        this.initialSessionRevision = this.deps.matlabLifecycleManager.getEstablishedSessionRevision?.() ?? null
+    }
+
+    throwIfCancelled (): void {
+        if (this.cancellationToken?.isCancellationRequested === true) {
+            throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')
+        }
+    }
+
+    onValidate (validate: () => void): void {
+        this.validators.push(validate)
+    }
+
+    private assertAllCurrent (): void {
+        this.throwIfCancelled()
+        for (const binding of this.bindings) {
+            const entry = this.deps.fileInfoIndex.getEntry(binding.canonicalUri)
+            if (entry?.lastClosedGeneration !== binding.lastClosedGeneration ||
+                (binding.generation != null && entry?.generation !== binding.generation) ||
+                (entry != null && entry.lifecycleState !== binding.source.lifecycleState)) {
+                throw new BoundInputStaleError('Bound document underwent a lifecycle transition: ' + binding.canonicalUri)
+            }
+        }
+    }
+
+    private async verifyLiveOne (binding: MultiSourceBindingState): Promise<TextDocument | null> {
+        this.throwIfCancelled()
+        const { source, canonicalUri } = binding
+        const openDoc = findOpenDocumentByUri(this.documents, canonicalUri)
+
+        if (source.lifecycleState === 'open') {
+            if (openDoc == null) {
+                throw new BoundInputStaleError(`Bound open document "${canonicalUri}" is currently closed.`)
+            }
+            if (openDoc.version !== source.openVersion) {
+                throw new BoundInputStaleError(
+                    `Bound open document "${canonicalUri}" version mismatch: expected ${source.openVersion}, got ${openDoc.version}.`
+                )
+            }
+            if (sha256Utf8(openDoc.getText()) !== source.textUtf8Sha256) {
+                throw new BoundInputStaleError(
+                    `Bound open document "${canonicalUri}" text digest mismatch at version ${openDoc.version}.`
+                )
+            }
+            return openDoc
+        }
+
+        if (openDoc != null) {
+            throw new BoundInputStaleError(`Bound closed file "${canonicalUri}" is currently open in the editor.`)
+        }
+        const fsPath = tryGetNormalizedFsPath(canonicalUri)
+        if (fsPath == null) {
+            throw new BoundInputStaleError(`Bound closed file URI is not a local filesystem path: "${canonicalUri}".`)
+        }
+        let rawBytes: Buffer
+        try {
+            rawBytes = await this.readDiskBytes(fsPath)
+        } catch (err) {
+            throw new BoundInputStaleError(`Bound closed file "${canonicalUri}" could not be read from disk: ${String(err)}`)
+        }
+        if (sha256Buffer(rawBytes) !== source.rawByteSha256) {
+            throw new BoundInputStaleError(`Bound closed file "${canonicalUri}" disk byte digest mismatch.`)
+        }
+        return null
+    }
+
+    private async verifyAllLiveSources (): Promise<Map<string, TextDocument | null>> {
+        const docs = new Map<string, TextDocument | null>()
+        for (const binding of this.bindings) {
+            docs.set(binding.fileKey, await this.verifyLiveOne(binding))
+        }
+        return docs
+    }
+
+    async prepareAllSources (): Promise<PreparedMultiSeedFile[]> {
+        if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.awaitPendingMutations === 'function') {
+            await this.deps.workspaceIndexer.awaitPendingMutations()
+        }
+        const openDocs = await this.verifyAllLiveSources()
+        this.assertAllCurrent()
+
+        const classFoldersToSync = new Set<string>()
+        for (const binding of this.bindings) {
+            this.throwIfCancelled()
+            const { source, canonicalUri, fileKey } = binding
+            const openDoc = openDocs.get(fileKey) ?? null
+
+            if (source.lifecycleState === 'open') {
+                if (openDoc == null) {
+                    throw new BoundInputStaleError(`Bound open document "${canonicalUri}" closed before preparation.`)
+                }
+                const existingOpen = this.deps.fileInfoIndex.getEntry(canonicalUri)
+                const alreadySettledOpenTerminal = binding.settledTerminal &&
+                    existingOpen != null &&
+                    existingOpen.lifecycleState === 'open' &&
+                    (existingOpen.status === 'error' || existingOpen.status === 'skippedSizeLimit')
+                if (!alreadySettledOpenTerminal) {
+                    if (typeof this.deps.documentIndexer.ensureDocumentParsed === 'function') {
+                        await this.deps.documentIndexer.ensureDocumentParsed(openDoc)
+                    } else {
+                        await this.deps.documentIndexer.ensureDocumentIndexIsUpdated(openDoc)
+                    }
+                }
+            } else {
+                const existing = this.deps.fileInfoIndex.getEntry(canonicalUri)
+                const existingRecord = buildCommittedSource(existing, fileKey)
+                const alreadyMatched = existingRecord != null && sameSourceRevision(existingRecord, source)
+                const alreadySettledTerminal = binding.settledTerminal &&
+                    existing != null &&
+                    existing.lifecycleState === 'closed' &&
+                    (existing.status === 'error' || existing.status === 'skippedSizeLimit')
+                if (!alreadyMatched && !alreadySettledTerminal) {
+                    if (typeof this.deps.indexer.ensureClosedFileIndexedFromDisk === 'function') {
+                        const idxRes = await this.deps.indexer.ensureClosedFileIndexedFromDisk(canonicalUri)
+                        if (idxRes.status === 'stale') {
+                            throw new BoundInputStaleError(`Bound closed file "${canonicalUri}" changed concurrently while indexing.`)
+                        }
+                    } else if (typeof this.deps.indexer.indexFileFromDisk === 'function') {
+                        await this.deps.indexer.indexFileFromDisk(canonicalUri)
+                    } else if (typeof this.deps.indexer.indexFile === 'function') {
+                        await this.deps.indexer.indexFile(canonicalUri)
+                    }
+                }
+            }
+
+            const entryAfter = this.deps.fileInfoIndex.getEntry(canonicalUri)
+            const classDefFolder = entryAfter?.codeInfo?.classDefFolder ?? (() => {
+                const assoc = getAssociatedClassdefUriFromClassFolder(canonicalUri)
+                if (assoc == null) return undefined
+                const assocFs = tryGetNormalizedFsPath(assoc)
+                return assocFs != null ? toCanonicalFileUri(dirnameNormalizedPath(assocFs)) : undefined
+            })()
+            if (classDefFolder != null) {
+                classFoldersToSync.add(classDefFolder)
+            }
+        }
+
+        for (const classDefFolder of classFoldersToSync) {
+            this.throwIfCancelled()
+            if (this.deps.workspaceIndexer != null && typeof this.deps.workspaceIndexer.indexClassFolderSiblings === 'function') {
+                await this.deps.workspaceIndexer.indexClassFolderSiblings(classDefFolder, { doNotJoinActiveWorkspaceScan: true })
+            } else if (typeof this.deps.indexer.indexFolders === 'function') {
+                await this.deps.indexer.indexFolders([classDefFolder])
+            }
+        }
+
+        await this.verifyAllLiveSources()
+        this.assertAllCurrent()
+
+        const results: PreparedMultiSeedFile[] = []
+        for (const binding of this.bindings) {
+            const entry = this.deps.fileInfoIndex.getEntry(binding.canonicalUri)
+            if (entry?.status === 'ok') {
+                binding.generation = entry.generation
+            } else if (entry?.status === 'error' || entry?.status === 'skippedSizeLimit') {
+                binding.settledTerminal = true
+            }
+            if (entry?.status === 'skippedSizeLimit') {
+                results.push({
+                    sourceId: binding.sourceId,
+                    canonicalUri: binding.canonicalUri,
+                    fileKey: binding.fileKey,
+                    source: binding.source,
+                    status: 'skippedSizeLimit',
+                    entry,
+                    errorReason: entry.errorInfo ?? `Seed file exceeds MATLAB.maxFileSizeForAnalysis: ${binding.canonicalUri}`
+                })
+                continue
+            }
+            if (entry == null || entry.status !== 'ok' || entry.codeInfo == null || entry.normalizedSourceText == null) {
+                results.push({
+                    sourceId: binding.sourceId,
+                    canonicalUri: binding.canonicalUri,
+                    fileKey: binding.fileKey,
+                    source: binding.source,
+                    status: 'failed',
+                    entry,
+                    errorReason: entry?.errorInfo ?? `Seed file "${binding.canonicalUri}" lacks committed parse evidence.`
+                })
+                continue
+            }
+            const record = buildCommittedSource(entry, binding.fileKey)
+            if (record == null) {
+                results.push({
+                    sourceId: binding.sourceId,
+                    canonicalUri: binding.canonicalUri,
+                    fileKey: binding.fileKey,
+                    source: binding.source,
+                    status: 'failed',
+                    entry,
+                    errorReason: `Seed file "${binding.canonicalUri}" lacks valid committed source evidence.`
+                })
+                continue
+            }
+            if (!sameSourceRevision(record, binding.source)) {
+                throw new BoundInputStaleError(
+                    `Committed parse entry for "${binding.canonicalUri}" does not match bound ${binding.source.lifecycleState} source revision.`
+                )
+            }
+            results.push({
+                sourceId: binding.sourceId,
+                canonicalUri: binding.canonicalUri,
+                fileKey: binding.fileKey,
+                source: binding.source,
+                status: 'ok',
+                entry
+            })
+        }
+
+        return results
+    }
+
+    async createTracker (pathEpoch: number, prepared: readonly PreparedMultiSeedFile[]): Promise<NavigationReadTracker> {
+        // Re-verify all bound live sources after workspace settlement and path synchronization.
+        await this.verifyAllLiveSources()
+        this.assertAllCurrent()
+        const boundKeys = new Set(this.bindings.map(b => b.fileKey))
+        const tracker = new NavigationReadTracker(
+            this.deps.fileInfoIndex,
+            this.deps.pathSynchronizer,
+            this.deps.pathResolver,
+            this.deps.matlabLifecycleManager,
+            pathEpoch,
+            this.deps.pathResolver.getCacheEpoch?.() ?? 0,
+            this.initialSessionRevision,
+            boundKeys
+        )
+        this.tracker = tracker
+        for (const item of prepared) {
+            const entry = tracker.getEntry(item.canonicalUri)
+            if (item.status === 'ok') {
+                const record = buildCommittedSource(entry, item.fileKey)
+                if (record == null || !sameSourceRevision(record, item.source)) {
+                    throw new BoundInputStaleError(
+                        `Committed parse entry for "${item.canonicalUri}" does not match bound ${item.source.lifecycleState} source revision.`
+                    )
+                }
+            }
+        }
+        return tracker
+    }
+
+    async run<T, R> (
+        execute: (guard: MultiBoundSourceGuard) => Promise<T>,
+        finalize: (value: T) => R
+    ): Promise<R> {
+        for (let attempt = 1; ; attempt++) {
+            this.validators.length = 0
+            this.tracker = undefined
+            try {
+                this.assertAllCurrent()
+                this.beginSession()
+                return await this.executeAttempt(execute, finalize)
+            } catch (error) {
+                if (error instanceof ConsistencyInvalidatedError && attempt < MAX_CONSISTENCY_ATTEMPTS) continue
+                if (error instanceof BoundInputStaleError || error instanceof ConsistencyInvalidatedError) {
+                    throw new ResponseError(LSPErrorCodes.ContentModified, error.message)
+                }
+                if (error instanceof UnverifiedResultError) throw new ResponseError(LSPErrorCodes.RequestFailed, error.message)
+                if (error instanceof SourcePreparationError) throw new ResponseError(error.code, error.message)
+                throw error
+            }
+        }
+    }
+
+    private async executeAttempt<T, R> (
+        execute: (guard: MultiBoundSourceGuard) => Promise<T>,
+        finalize: (value: T) => R
+    ): Promise<R> {
+        let outcome: { result: T } | { error: unknown }
+        try {
+            outcome = { result: await execute(this) }
+        } catch (error) {
+            if (!(error instanceof UnverifiedResultError || error instanceof SourcePreparationError ||
+                error instanceof ConsistencyInvalidatedError)) {
+                throw error
+            }
+            outcome = { error }
+        }
+
+        // Any bound seed change takes precedence over a simultaneous dependency change.
+        await this.verifyAllLiveSources()
+        this.assertAllCurrent()
+        const check = this.tracker?.checkConsistency()
+        if (check != null && !check.consistent && check.kind === 'bound_input') {
+            throw new BoundInputStaleError(check.reason)
+        }
+        if (check != null && !check.consistent) throw new ConsistencyInvalidatedError(check.reason)
+        for (const validate of this.validators) validate()
+        if ('error' in outcome) throw outcome.error
+        this.throwIfCancelled()
+        return finalize(outcome.result)
+    }
+}
+
 export interface BoundAnalysisOptions {
     readonly cancellationToken?: CancellationToken
     readonly onAttempt?: () => void
@@ -988,131 +1498,24 @@ export default class MatlabNavigationSession {
         analysis: PhysicalFileAnalysis | undefined,
         builder: NavigationFileBuilder
     ): (range: Range) => ReferenceOwner | null {
-        if (analysis == null) {
-            return () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
-        }
-        const errorInfo = entry.errorInfo
-        if (errorInfo != null && errorInfo.trim().length > 0) {
-            return () => ({ kind: 'unresolved', reason: `File has parse errors: ${errorInfo}` })
-        }
-
-        const file = analysis.fileEntity
-        const flattened = analysis.symbols
-        let callableSymbols: typeof flattened | undefined
-        let classSymbols: typeof flattened | undefined
-        let sectionSymbols: typeof flattened | undefined
-        let boundarySymbols: typeof flattened | undefined
-
-        // Resolve containment per site, but register each physical owner only once for this file.
-        type OwnerNode = typeof flattened[number] | null
-        const owners = new Map<OwnerNode, ReferenceOwner>()
-        const ownerFor = (node: OwnerNode): ReferenceOwner | null => {
-            const existing = owners.get(node)
-            if (existing != null) return existing
-
-            const entity = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
-            const entityId = builder.addEntity(entity, source)
-            if (entityId == null) return null
-            const owner: ReferenceOwner = { kind: 'entity', entityId }
-            owners.set(node, owner)
-            return owner
-        }
-
-        const containsFullRange = (outer: Range, inner: Range): boolean =>
-            comparePositions(outer.start, inner.start) <= 0 && comparePositions(inner.end, outer.end) <= 0
-
-        const pickDeepest = <T extends { readonly leaf: { readonly symbol: { readonly range: Range } } }>(
-            candidates: readonly T[]
-        ): { status: 'unique', item: T } | { status: 'ambiguous' } | { status: 'none' } => {
-            if (candidates.length === 0) {
-                return { status: 'none' }
-            }
-            // Minimal elements under range containment: no other candidate is strictly contained inside them
-            const minimal = candidates.filter(cand =>
-                !candidates.some(other =>
-                    other !== cand &&
-                    containsFullRange(cand.leaf.symbol.range, other.leaf.symbol.range) &&
-                    !areRangesEqual(cand.leaf.symbol.range, other.leaf.symbol.range)
-                )
-            )
-            if (minimal.length !== 1) {
-                return { status: 'ambiguous' }
-            }
-            // Verify every other enclosing candidate genuinely encloses the chosen one (strict nesting)
-            const chosen = minimal[0]
-            for (const other of candidates) {
-                if (other !== chosen && !containsFullRange(other.leaf.symbol.range, chosen.leaf.symbol.range)) {
-                    return { status: 'ambiguous' }
-                }
-            }
-            return { status: 'unique', item: chosen }
-        }
-
+        const resolve = createPhysicalOwnerResolver(canonicalUri, entry, analysis)
+        const entityIds = new Map<NavigationEntitySpec, ReferenceOwner>()
         return occRange => {
-            if (!containsFullRange(file.range, occRange)) {
-                return { kind: 'unresolved', reason: 'Occurrence range is outside committed file bounds.' }
+            const resolved = resolve(occRange)
+            if (resolved.kind === 'unresolved') {
+                return resolved
             }
-
-            // Priority 1: Deepest enclosing callable (function, method, constructor)
-            callableSymbols ??= flattened.filter(f =>
-                f.leaf.symbol.kind === SymbolKind.Function ||
-                f.leaf.symbol.kind === SymbolKind.Method ||
-                f.leaf.symbol.kind === SymbolKind.Constructor
-            )
-            const callables = callableSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
-            const bestCallable = pickDeepest(callables)
-            if (bestCallable.status === 'ambiguous') {
-                return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
+            const cached = entityIds.get(resolved.entity)
+            if (cached != null) {
+                return cached
             }
-            if (bestCallable.status === 'unique') {
-                return ownerFor(bestCallable.item)
+            const entityId = builder.addEntity(resolved.entity, source)
+            if (entityId == null) {
+                return null
             }
-
-            classSymbols ??= flattened.filter(f => f.leaf.symbol.kind === SymbolKind.Class)
-            const enclosingClasses = classSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
-
-            // Priority 2: Explicit section for script-level code (never inside a callable or class)
-            if (enclosingClasses.length === 0) {
-                sectionSymbols ??= flattened.filter(f => f.leaf.symbol.kind === SymbolKind.Module)
-                const sections = sectionSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
-                const bestSection = pickDeepest(sections)
-                if (bestSection.status === 'ambiguous') {
-                    return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
-                }
-                if (bestSection.status === 'unique') {
-                    return ownerFor(bestSection.item)
-                }
-            }
-
-            // Priority 3: Enclosing class for class-level code outside a callable
-            const bestClass = pickDeepest(enclosingClasses)
-            if (bestClass.status === 'ambiguous') {
-                return { kind: 'unresolved', reason: 'Conflicting enclosing class ranges for occurrence.' }
-            }
-            if (bestClass.status === 'unique') {
-                return ownerFor(bestClass.item)
-            }
-
-            // Priority 4: Actual file ONLY for proven top-level code (reject partial boundary straddles)
-            boundarySymbols ??= flattened.filter(f => {
-                const k = f.leaf.symbol.kind
-                return k === SymbolKind.Function ||
-                    k === SymbolKind.Method ||
-                    k === SymbolKind.Constructor ||
-                    k === SymbolKind.Class ||
-                    k === SymbolKind.Module
-            })
-            const straddlesBoundary = boundarySymbols.some(f => {
-                const r = f.leaf.symbol.range
-                const startIn = isPositionWithinRange(occRange.start, r)
-                const endIn = isPositionWithinRange(occRange.end, r)
-                return startIn !== endIn
-            })
-            if (straddlesBoundary) {
-                return { kind: 'unresolved', reason: 'Occurrence straddles enclosing symbol boundary.' }
-            }
-
-            return ownerFor(null)
+            const owner: ReferenceOwner = { kind: 'entity', entityId }
+            entityIds.set(resolved.entity, owner)
+            return owner
         }
     }
 

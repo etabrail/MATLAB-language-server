@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v54
+# MATLAB Analysis Protocol v55
 
 ## Overview
 
@@ -7,7 +7,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 54 }
+    "matlabAnalysisProtocol": { "version": 55 }
   }
 }
 ```
@@ -16,7 +16,7 @@ Serena and the server accept only the exact version object shown above. Other ve
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 
-Install both repositories as a matched v54 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51, v52 and v53. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v55 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51, v52, v53 and v54. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -172,6 +172,7 @@ Every request below requires a `target` object. The table lists the only accepte
 | `matlab/referencesWithStatus` | position, name | `includeDeclaration` and `includeImports`, both booleans |
 | `matlab/resolveImplementations` | position, name | None |
 | `matlab/resolveOutgoingCalls` | name, script | None |
+| `matlab/resolveTestImpact` | multi-seed (`sources[]` + `seeds[]`) | `maxDepth` (`0..12`) and `maxNodes` (`1..1024`) |
 | `matlab/fieldPathUsagesWithStatus` | position | None |
 | `matlab/structShapeWithStatus` | position | `maxDepth` is an integer from 1 to 8. Serena supplies 4 by default. `siteMode` must be `sampled` or `counts`. |
 | `matlab/planMutation` | position, name | `operation` and, for rename only, `newName` |
@@ -192,6 +193,38 @@ The server retains the original source and document lifecycle across both attemp
 - A dependency change permits one new server attempt with fresh tracking. A second invalidation ends the request with `ContentModified`. Cancellation and unrelated failures retain their original errors.
 - The server checks for client cancellation before MATLAB startup, between analysis stages and before it returns a result. An active MATLAB operation can finish first. The server discards the attempt without changing the plan registry and returns `RequestCancelled` (`-32800`) without a retry.
 - Serena sends one request for an admitted target. It excludes these methods from `retryOnContentModified` and propagates `ContentModified`. A new request requires a new selection.
+
+### Test impact resolution (`matlab/resolveTestImpact`)
+
+`matlab/resolveTestImpact` classifies MATLAB tests and runs bounded reverse test-impact traversal against one consistent workspace snapshot per request.
+
+#### Request schema
+
+Reject unknown keys, explicit `null` values, malformed URIs or selectors, out-of-range bounds, empty `sources` or `seeds`, duplicate canonical file keys in `sources[]`, out-of-range `sourceId`, or unreferenced `sources[]` entries with `InvalidParams` (`-32602`) before acquiring MATLAB.
+
+- `sources`: Non-empty array of unique `NavigationSourceRecord`s (`open` or `closed`), at most one record per canonical file key.
+- `seeds`: Non-empty array of `{ kind: "file", sourceId }` or `{ kind: "name", sourceId, selector }`. Each `sourceId` is a 0-based index into `sources[]`, and every `sources[]` entry must be referenced by at least one seed. Named selectors require `namePath` or `qualifiedName` with `exact` or `suffix` match mode.
+- `maxDepth`: Required integer in `0..12`.
+- `maxNodes`: Required integer in `1..1024`.
+
+#### Response schema
+
+Every response is a closed discriminated union on `outcome` with no `null` values and no unknown keys. Individual seed issues (unresolved name, empty file, multi-match selector, committed parse error or size-skipped seed) populate `seedResults[]`, `gaps[]`, `failedFiles[]` and `skippedFiles[]` instead of throwing `RequestFailed`, so healthy seeds in the same batch still run.
+
+- `outcome: "unsupported"` has exact keys `{ outcome, code }` where `code` is `"matlab_unavailable" | "indexing_disabled"`.
+- `outcome: "analyzed"` has exact keys `{ outcome, files, seedResults, selections, visitedSymbolCount, analyzedNonTestCount, gaps, limitations, failedFiles, skippedFiles }`:
+  - `files[]`: `{ revision, entities }` groups from `NavigationFileBuilder`, sorted by indexed URI, with response-wide unique entity IDs in strict 1-to-1 closure against every entity ID referenced in `seedResults[]`, `selections[]` and `gaps[]`.
+  - `seedResults[]`: Length equals `seeds.length`, ordered by `seedIndex` (`0..seeds.length - 1`), with exact keys `{ seedIndex, rootIds }`.
+  - `selections[]`: Required `{ suiteId, kind, runnable, chainIds }` plus `procedure` (required non-empty string iff `kind === "unittest_method"`, forbidden otherwise). `kind` is `"unittest_method" | "unittest_class" | "function_test" | "test_file"`. `runnable` is `false` for abstract or unknown-abstractness `TestCase` owners retained as evidence. `chainIds` must be non-empty, contain distinct entity IDs, and begin with an entity ID present in `seedResults[].rootIds`.
+  - `visitedSymbolCount`: Non-negative integer in `len(distinct seedResults[].rootIds)..maxNodes`.
+  - `analyzedNonTestCount`: Non-negative integer in `0..visitedSymbolCount` counting visited non-test declarations whose reference analysis ran (`outcome !== "unsupported"`).
+  - `gaps[]`: Required `{ stage, code, reason }` plus at most one mutually exclusive anchor: `seedIndex` (`0..seeds.length - 1`, required when `stage === "seed"`), `entityId` (in `files[]`), `uri` (canonical absolute `file://` URI), or no anchor. `stage` is `"seed" | "classification" | "references" | "implementations" | "budget"`. `code` is `"unresolved_seed" | "no_symbols_in_file" | "seed_failed" | "seed_skipped_size_limit" | "unsupported_script" | "unknown_class_attribute" | "unknown_member_attribute" | "unresolved_superclass" | "hierarchy_cycle" | "unknown_hierarchy_legality" | "unresolved_function_test_dispatch" | "unsupported_symbol" | "unresolved_candidate" | "unresolved_owner" | "unsupported_implementation" | "unverified_implementation" | "max_depth_reached" | "max_nodes_reached"`.
+  - `limitations[]`: Distinct lexically sorted array over `"workspace_discovery" | "release_unavailable" | "unverified_implementation" | "indexing_failed" | "indexing_timeout"`.
+  - `failedFiles[]`, `skippedFiles[]`: Disjoint sorted unique canonical absolute `file://` URIs.
+
+#### Multi-seed consistency and project admission
+
+All submitted `sources[]` are bound upfront in a single multi-source guard. Changing any submitted seed ends the request with `ContentModified` (`-32801`), taking priority over simultaneous dependency invalidation. A dependency change permits at most one retry. Serena keeps `matlab/resolveTestImpact` excluded from `retryOnContentModified`, validates all submitted seed revisions before and after admission, omits excluded roots and selections with path-free coverage gaps, and synthesizes static path-free gap explanations whenever a gap is unanchored or its anchor fails project admission.
 
 ### Field usages and struct shape
 
@@ -821,5 +854,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 624-626 | A post-loop `isfield` check after a scalar-or-empty loop drops the prebound value and attributes only the scalar producer unconditionally (`visit-after-check`). |
 | 627-629 | Rebinding the loop variable inside a scalar-or-empty loop supplies the post-loop check without checking the source struct (`visit-after-rebind`). |
 | 630-632 | A scalar-or-empty loop with both a body read and a post-loop check marks the read conditional and the check unconditional (`visit-read-check`). |
+| 634-643 | Server-owned `matlab/resolveTestImpact`: `billing.TestCase` vs `billing.Record` parity, two-hop `from_git_diff`, `perftest`/`uitest`/missing metadata, `TestParameterDefinition`/accessors/constructors, `@FolderTest`/nested helpers/abstract `runnable=false`, `functiontests`/scripts/empty files, `Worker`/events/`private/`/path-free ignored redaction/broken siblings, `Sealed` at `maxDepth`/open buffer/retry/second-seed `ContentModified`/disabled indexing, two-suite `TestSuite.fromFile` commands, and v54 rejection. |
 
 Release or roll back the two builds together.

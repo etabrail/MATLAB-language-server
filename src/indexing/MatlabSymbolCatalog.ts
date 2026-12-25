@@ -2,7 +2,7 @@
 
 import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
-import FileInfoIndex from './FileInfoIndex'
+import FileInfoIndex, { TrackedFileInfoView } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
@@ -94,6 +94,7 @@ export interface BuildMatlabSymbolCatalogInput {
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
     readonly fileInfoIndex: FileInfoIndex
+    readonly trackedView?: TrackedFileInfoView
 }
 
 export interface ExecuteSymbolCatalogQueryOptions {
@@ -369,7 +370,9 @@ export default class MatlabSymbolCatalog {
             if (failed.has(key) || skipped.has(key)) {
                 continue
             }
-            const entry = input.fileInfoIndex.getEntryByCanonicalKey(key)
+            const entry = input.trackedView != null
+                ? input.trackedView.getEntryByCanonicalKey(key)
+                : input.fileInfoIndex.getEntryByCanonicalKey(key)
             if (entry == null || !matchesIndexedFile(entry, key)) {
                 failed.set(key, toCanonicalFileUri(key.slice('file:'.length)))
                 continue

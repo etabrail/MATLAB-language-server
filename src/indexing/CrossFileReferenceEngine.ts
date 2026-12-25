@@ -39,7 +39,7 @@ import {
 import WorkspaceIndexer, { WorkspaceIndexDiagnosticState, WorkspaceIndexState, WorkspaceIndexStatusView } from './WorkspaceIndexer'
 import Indexer from './Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
-import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
+import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs, Settings } from '../lifecycle/ConfigurationManager'
 import PathResolver from '../providers/navigation/PathResolver'
 import MatlabRunResolver, { BARE_SCRIPT_NAME_RE } from './MatlabRunResolver'
 import { resolveExpressionFileOnly } from './ExpressionFileResolver'
@@ -180,6 +180,10 @@ export interface SingleReferenceAttemptOptions {
     readonly includeContentHashes: boolean
     /** A settled workspace captured after flushing open documents in this attempt. */
     readonly preparedWorkspace?: WorkspaceIndexState
+    /** Optional pre-resolved configuration for multi-hop callers sharing one attempt. */
+    readonly preparedConfig?: Settings
+    /** Optional pre-synchronized MATLAB path epoch for multi-hop callers sharing one attempt. */
+    readonly preparedPathEpoch?: number
 }
 
 export interface ReferenceCoverage {
@@ -7196,7 +7200,7 @@ export async function runSingleCrossFileReferencesAttempt (
     uri: string,
     position: Position,
     deps: CrossFileReferencesDependencies,
-    { includeContentHashes, preparedWorkspace }: SingleReferenceAttemptOptions = {
+    { includeContentHashes, preparedWorkspace, preparedConfig, preparedPathEpoch }: SingleReferenceAttemptOptions = {
         includeContentHashes: false
     }
 ): Promise<SingleReferenceAttemptOutcome> {
@@ -7273,7 +7277,7 @@ export async function runSingleCrossFileReferencesAttempt (
             const inspectedCodeInfo = targetEntry.codeInfo
             const inspectedGeneration = targetEntry.generation
             if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
-            const cfg = await ConfigurationManager.getConfiguration()
+            const cfg = preparedConfig ?? await ConfigurationManager.getConfiguration()
             if (!cfg.indexWorkspace || typeof deps.workspaceIndexer.ensureWorkspaceIndexed !== 'function') {
                 callerWorkspaceCoverage = {
                     failedFiles: [],
@@ -7301,7 +7305,9 @@ export async function runSingleCrossFileReferencesAttempt (
                     callerWorkspaceCoverage = eligible
                 }
             }
-            const current = deps.fileInfoIndex.getEntry(canonicalUri)
+            const current = deps.trackedView != null
+                ? deps.trackedView.getEntry(canonicalUri)
+                : deps.fileInfoIndex.getEntry(canonicalUri)
             if (current?.codeInfo !== inspectedCodeInfo || current.generation !== inspectedGeneration) {
                 return { kind: 'invalidated', reason: 'Target changed during local variable caller discovery.' }
             }
@@ -7372,11 +7378,15 @@ export async function runSingleCrossFileReferencesAttempt (
             return { kind: 'invalidated', reason: 'Class folder indexing was in progress during private-static reference analysis.' }
         }
         let pathEpoch: number
-        try {
-            pathEpoch = await deps.pathSynchronizer.ensurePathReady()
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err)
-            throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+        if (preparedPathEpoch != null) {
+            pathEpoch = preparedPathEpoch
+        } else {
+            try {
+                pathEpoch = await deps.pathSynchronizer.ensurePathReady()
+            } catch (err: unknown) {
+                const msg = err instanceof Error ? err.message : String(err)
+                throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+            }
         }
         const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
             workspaceState: wsState,
@@ -7407,7 +7417,7 @@ export async function runSingleCrossFileReferencesAttempt (
     }
 
     // Workspace-scoped target or external usage site: single attempt!
-    const config = await ConfigurationManager.getConfiguration()
+    const config = preparedConfig ?? await ConfigurationManager.getConfiguration()
     if (!config.indexWorkspace) {
         throw new ResponseError(
             LSPErrorCodes.ServerCancelled,
@@ -7417,11 +7427,13 @@ export async function runSingleCrossFileReferencesAttempt (
 
     const timeoutMs = resolveWorkspaceIndexTimeoutMs(
         deps.workspaceIndexTimeoutMs,
-        (await ConfigurationManager.getConfiguration()).workspaceIndexTimeoutMs
+        config.workspaceIndexTimeoutMs
     )
     if (preparedWorkspace == null) await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
 
-    const refreshedTargetEntry = deps.fileInfoIndex.getEntry(canonicalUri)
+    const refreshedTargetEntry = deps.trackedView != null
+        ? deps.trackedView.getEntry(canonicalUri)
+        : deps.fileInfoIndex.getEntry(canonicalUri)
     if (refreshedTargetEntry == null || refreshedTargetEntry.status !== 'ok' || refreshedTargetEntry.codeInfo == null) {
         const reason = refreshedTargetEntry?.errorInfo ?? `Target document failed to index: ${canonicalUri}`
         throw new ResponseError(ErrorCodes.InternalError, reason)
@@ -7442,11 +7454,15 @@ export async function runSingleCrossFileReferencesAttempt (
     }
 
     let pathEpoch: number
-    try {
-        pathEpoch = await deps.pathSynchronizer.ensurePathReady()
-    } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err)
-        throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+    if (preparedPathEpoch != null) {
+        pathEpoch = preparedPathEpoch
+    } else {
+        try {
+            pathEpoch = await deps.pathSynchronizer.ensurePathReady()
+        } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : String(err)
+            throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+        }
     }
 
     const eligible = collectEligibleWorkspaceKeys(wsState, config, deps)

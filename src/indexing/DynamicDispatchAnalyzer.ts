@@ -1541,6 +1541,9 @@ export interface FileDynamicDispatchAnalysis {
     readonly hasGlobalScriptClearOrLoad: boolean
     readonly scopesWithCd: ReadonlySet<string>
     readonly hasFunctionTestPrimitive: boolean
+    readonly hasFunctionTestsPrimitive: boolean
+    readonly hasLocalFunctionsPrimitive: boolean
+    readonly hasPrimaryFunctionTestsPrimitive: boolean
     readonly hasUnresolvedFunctionTestDispatch: boolean
 }
 
@@ -1660,6 +1663,9 @@ export function analyzeFileDynamicDispatch (
             hasGlobalScriptClearOrLoad: false,
             scopesWithCd: new Set(),
             hasFunctionTestPrimitive: false,
+            hasFunctionTestsPrimitive: false,
+            hasLocalFunctionsPrimitive: false,
+            hasPrimaryFunctionTestsPrimitive: false,
             hasUnresolvedFunctionTestDispatch: false
         }
     }
@@ -1672,8 +1678,32 @@ export function analyzeFileDynamicDispatch (
     const cdCalls: CdDispatchCall[] = []
     let hasGlobalScriptClearOrLoad = false
     const scopesWithCd = new Set<string>()
-    let hasFunctionTestPrimitive = false
+    let hasFunctionTestsPrimitive = false
+    let hasLocalFunctionsPrimitive = false
+    let hasPrimaryFunctionTestsPrimitive = false
     let hasUnresolvedFunctionTestDispatch = false
+
+    const recordFunctionTestPrimitive = (
+        targetName: string,
+        scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
+    ): boolean => {
+        if (!FUNCTION_TEST_BUILTINS.has(targetName)) {
+            return false
+        }
+        if (targetName === 'functiontests') {
+            hasFunctionTestsPrimitive = true
+            if (
+                scope instanceof MatlabFunctionScopeInfo &&
+                scope.parentScope === codeInfo.globalScopeInfo &&
+                scope.functionInfo.isPublic
+            ) {
+                hasPrimaryFunctionTestsPrimitive = true
+            }
+        } else if (targetName === 'localfunctions') {
+            hasLocalFunctionsPrimitive = true
+        }
+        return true
+    }
 
     const handleSensitiveIndirectTarget = (
         dispatchKind: 'feval' | 'str2func' | 'builtin' | 'handle',
@@ -1686,8 +1716,7 @@ export function analyzeFileDynamicDispatch (
             importTable: ScopeImportTable
         }
     ): boolean => {
-        if (FUNCTION_TEST_BUILTINS.has(targetName)) {
-            hasFunctionTestPrimitive = true
+        if (recordFunctionTestPrimitive(targetName, ctx.scope)) {
             return true
         }
         if (DYNAMIC_EXECUTION_BUILTINS.has(targetName)) {
@@ -1782,8 +1811,7 @@ export function analyzeFileDynamicDispatch (
                     continue
                 }
 
-                if (FUNCTION_TEST_BUILTINS.has(fnName)) {
-                    hasFunctionTestPrimitive = true
+                if (recordFunctionTestPrimitive(fnName, ctx.scope)) {
                     continue
                 }
 
@@ -2486,7 +2514,10 @@ export function analyzeFileDynamicDispatch (
         cdCalls,
         hasGlobalScriptClearOrLoad,
         scopesWithCd,
-        hasFunctionTestPrimitive,
+        hasFunctionTestPrimitive: hasFunctionTestsPrimitive || hasLocalFunctionsPrimitive,
+        hasFunctionTestsPrimitive,
+        hasLocalFunctionsPrimitive,
+        hasPrimaryFunctionTestsPrimitive,
         hasUnresolvedFunctionTestDispatch
     }
 }

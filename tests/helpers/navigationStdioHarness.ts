@@ -50,6 +50,7 @@ import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import ImplementationProvider from '../../src/providers/navigation/ImplementationProvider'
 import NavigationSupportProvider from '../../src/providers/navigation/NavigationSupportProvider'
+import TestImpactProvider from '../../src/providers/navigation/TestImpactProvider'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import {
@@ -86,7 +87,7 @@ export interface NavigationStdioFileSpec {
     readonly diagnosticReports?: readonly (readonly Diagnostic[])[]
 }
 
-export type NavigationMutationTrigger = 'ensurePathReady' | 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation' | 'validatePlanFreshness'
+export type NavigationMutationTrigger = 'ensurePathReady' | 'resolvePath' | 'indexFile' | 'getMetadata' | 'planMutation' | 'validatePlanFreshness' | 'resolveTestImpact'
 
 export type NavigationScriptedMutation = { readonly onRequest?: number } & NavigationMutation
 
@@ -216,6 +217,7 @@ export interface NavigationStdioStats {
     externalMetadataCalls: number
     implementationAttempts: number
     outgoingAttempts: number
+    testImpactAttempts: number
     planningAttempts: number[]
     didOpenUris: string[]
     lazyIndexedUris: string[]
@@ -263,6 +265,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         externalMetadataCalls: 0,
         implementationAttempts: 0,
         outgoingAttempts: 0,
+        testImpactAttempts: 0,
         planningAttempts: [],
         didOpenUris: [],
         lazyIndexedUris: [],
@@ -299,7 +302,9 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         return spec.codeInfo ?? buildNavigationCodeInfo(spec.source, {
             pkg: spec.pkg,
             classDefFolder: spec.classDefFolder != null ? toCanonicalFileUri(spec.classDefFolder) : undefined,
-            isExternalClassMethod: spec.isExternalClassMethod
+            isExternalClassMethod: spec.isExternalClassMethod,
+            parseEventsBlocks: true,
+            parseNestedFunctions: true
         })
     }
 
@@ -940,6 +945,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         renameEnvProvider
     }
     const mutationPlanManager = new MutationPlanManager({ ...deps, documentManager: liveDocumentManager })
+    const testImpactProvider = new TestImpactProvider(deps)
     const rename = new RenameSymbolProvider(matlabLifecycleManager, documentIndexer, fileInfoIndex, deps)
     const safeDelete = new SafeDeleteProvider(deps)
     const recordRequest = (method: string): void => {
@@ -1089,6 +1095,40 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             )
             stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             stats.outgoingResults.push(result)
+            writeStats()
+            return result
+        } catch (err: unknown) {
+            stats.outcomes.push({
+                method,
+                kind: 'error',
+                errorCode: err instanceof ResponseError ? err.code : undefined,
+                message: err instanceof Error ? err.message : String(err)
+            })
+            writeStats()
+            throw err
+        }
+    })
+
+    connection.onRequest('matlab/resolveTestImpact', async (rawParams: unknown, cancellationToken) => {
+        const method = 'matlab/resolveTestImpact'
+        analysisProtocol.requireAccepted(method)
+        stats.rpcCounts[method] = (stats.rpcCounts[method] ?? 0) + 1
+        stats.totalCustomRpcCount += 1
+        writeStats()
+        try {
+            const result = await testImpactProvider.handleResolveTestImpactRequest(
+                rawParams,
+                liveDocumentManager,
+                {
+                    cancellationToken,
+                    onAttempt: () => {
+                        stats.testImpactAttempts += 1
+                        applyMatchingMutations('resolveTestImpact', stats.testImpactAttempts)
+                        writeStats()
+                    }
+                }
+            )
+            stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             writeStats()
             return result
         } catch (err: unknown) {

@@ -103,6 +103,8 @@ export const EMPTY_IMPLEMENTATION_DIAGNOSTICS: ImplementationDiagnostics = {
     failedFiles: [], skippedFiles: [], unresolvedSuperclasses: [], cycles: []
 }
 
+export type ImplementationUnsupportedDisposition = 'inapplicable' | 'unsupported'
+
 export type ImplementationEvaluation = {
     readonly target: EvaluatedImplementationTarget
     readonly diagnostics: ImplementationDiagnostics
@@ -118,6 +120,7 @@ export type ImplementationEvaluation = {
     | {
         readonly outcome: 'unsupported'
         readonly reason: string
+        readonly disposition: ImplementationUnsupportedDisposition
     }
 )
 
@@ -131,6 +134,7 @@ export interface ImplementationDependencies {
     readonly pathResolver: PathResolver
     readonly indexer: Indexer
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
+    readonly classHierarchyIndex?: ClassHierarchyIndex
     readonly workspaceIndexTimeoutMs?: number
     /** Null means release information was unavailable for this request. */
     readonly inheritNestedImports: boolean | null
@@ -163,6 +167,7 @@ type ResolvedImplementationTarget =
     | {
         readonly kind: 'unsupported'
         readonly reason: string
+        readonly disposition?: ImplementationUnsupportedDisposition
         readonly declarationLocation?: Location
         readonly expectedKinds?: ReadonlySet<SymbolKind>
         readonly qualifiedName?: string
@@ -477,6 +482,7 @@ async function resolveImplementationTarget (
                 if (methodName.includes('.')) {
                     return {
                         kind: 'unsupported',
+                        disposition: 'inapplicable',
                         reason: 'find_implementations is not supported for property accessors or converter methods.',
                         declarationLocation: protoLoc,
                         expectedKinds: METHOD_EXPECTED_KINDS,
@@ -511,6 +517,7 @@ async function resolveImplementationTarget (
             if (isPositionWithinRange(position, enumInfo.range)) {
                 return {
                     kind: 'unsupported',
+                    disposition: 'inapplicable',
                     reason: 'find_implementations is not supported for class enumeration members.',
                     declarationLocation: Location.create(classUri, enumInfo.range),
                     expectedKinds: ENUM_EXPECTED_KINDS,
@@ -546,6 +553,7 @@ async function resolveImplementationTarget (
             const assocCodeInfo = assocClassdef?.parentScope.codeInfo
             return {
                 kind: 'unsupported',
+                disposition: 'inapplicable',
                 reason: 'find_implementations is not supported for property accessors or converter methods.',
                 declarationLocation: fnLoc,
                 expectedKinds: METHOD_EXPECTED_KINDS,
@@ -592,6 +600,7 @@ async function resolveImplementationTarget (
         }
         return {
             kind: 'unsupported',
+            disposition: 'inapplicable',
             reason: 'find_implementations is only supported for MATLAB classes, methods, and Abstract properties (not standalone, local, or nested functions).',
             declarationLocation: fnLoc,
             expectedKinds: FUNCTION_EXPECTED_KINDS,
@@ -714,6 +723,7 @@ async function resolveImplementationTarget (
         const declLoc = target.declarations[0]
         return {
             kind: 'unsupported',
+            disposition: 'inapplicable',
             reason: 'find_implementations is not supported for standalone MATLAB functions.',
             ...(declLoc != null ? { declarationLocation: Location.create(toCanonicalFileUri(declLoc.uri), declLoc.range), expectedKinds: FUNCTION_EXPECTED_KINDS } : {}),
             qualifiedName: target.qualifiedName,
@@ -726,6 +736,7 @@ async function resolveImplementationTarget (
         const declLoc = isLocalFn ? target.localDeclarations[0] : undefined
         return {
             kind: 'unsupported',
+            disposition: 'inapplicable',
             reason: `find_implementations is not supported for file-local symbol (${target.localSubtype}).`,
             ...(declLoc != null ? { declarationLocation: Location.create(toCanonicalFileUri(declLoc.uri), declLoc.range), expectedKinds: FUNCTION_EXPECTED_KINDS } : {})
         }
@@ -1032,8 +1043,12 @@ type WorkspaceEvidence = Pick<EligibleWorkspaceFilesResult, 'failedFiles' | 'ski
 type ClassMemberTarget = Extract<ResolvedImplementationTarget, { classKey: string }>
 type MethodAttributes = Pick<MethodBlockAttributes, 'accessLevel' | 'isSealed' | 'isStrictlyPrivateAccess' | 'isStatic' | 'isAbstract'>
 
-function unsupported (target: EvaluatedImplementationTarget, reason: string): ImplementationEvaluation {
-    return { outcome: 'unsupported', target, reason, diagnostics: EMPTY_IMPLEMENTATION_DIAGNOSTICS }
+function unsupported (
+    target: EvaluatedImplementationTarget,
+    reason: string,
+    disposition: ImplementationUnsupportedDisposition = 'unsupported'
+): ImplementationEvaluation {
+    return { outcome: 'unsupported', target, reason, disposition, diagnostics: EMPTY_IMPLEMENTATION_DIAGNOSTICS }
 }
 
 /** Bind findings to a single selection and retain all independent limitations. */
@@ -1179,7 +1194,8 @@ function evaluateProperty (
 ): ImplementationEvaluation {
     if (isAbstract === false) {
         return unsupported(selection.target,
-            `find_implementations is only supported for Abstract properties; "${owner.name}.${propName}" is concrete.`)
+            `find_implementations is only supported for Abstract properties; "${owner.name}.${propName}" is concrete.`,
+            'inapplicable')
     }
     const extraReasons: string[] = []
     if (isAbstract === 'unknown') {
@@ -1282,7 +1298,7 @@ export async function evaluateImplementations (
             config,
             externalFallback
         )
-        return unsupported(evaluatedTarget, target.reason)
+        return unsupported(evaluatedTarget, target.reason, target.disposition ?? 'unsupported')
     }
 
     if (target.kind === 'external_class' || target.kind === 'external_class_error') {
@@ -1298,7 +1314,7 @@ export async function evaluateImplementations (
                 reason: target.reason
             })
         }
-        const hierarchy = await buildClassHierarchyIndex(deps, snapshot, workspace.keysToIndex)
+        const hierarchy = deps.classHierarchyIndex ?? await buildClassHierarchyIndex(deps, snapshot, workspace.keysToIndex)
         const externalTarget = target.uri != null
             ? createFileExternalTarget(target.qualifiedName, 'class', target.uri)
             : createMetadataExternalTarget(target.qualifiedName, 'class')
@@ -1316,7 +1332,8 @@ export async function evaluateImplementations (
     if (target.isInPrivateFolder) {
         return unsupported(
             selectMember(target, ownerName, deps, config).target,
-            'find_implementations is not supported for classes or members inside private/ folders.'
+            'find_implementations is not supported for classes or members inside private/ folders.',
+            'inapplicable'
         )
     }
 
@@ -1326,13 +1343,14 @@ export async function evaluateImplementations (
         if (classifyPropertyAttributes(source, classdef, target.prop).isAbstract === false) {
             return unsupported(
                 selectMember(target, ownerName, deps, config).target,
-                `find_implementations is only supported for Abstract properties; "${ownerName}.${target.propName}" is concrete.`
+                `find_implementations is only supported for Abstract properties; "${ownerName}.${target.propName}" is concrete.`,
+                'inapplicable'
             )
         }
     }
 
     const workspace = collectEligibleWorkspaceKeys(wsState, config, deps)
-    const hierarchy = await buildClassHierarchyIndex(deps, snapshot, workspace.keysToIndex)
+    const hierarchy = deps.classHierarchyIndex ?? await buildClassHierarchyIndex(deps, snapshot, workspace.keysToIndex)
     const node = hierarchy.getWorkspaceClass(target.classKey)
     if (node != null) {
         const selection = selectMember(target, node.qualifiedName, deps, config)

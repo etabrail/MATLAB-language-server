@@ -3,7 +3,7 @@
 import { ClientCapabilities, ErrorCodes, ResponseError } from 'vscode-languageserver/node'
 
 export const MATLAB_ANALYSIS_PROTOCOL_KEY = 'matlabAnalysisProtocol' as const
-export const MATLAB_ANALYSIS_PROTOCOL_VERSION = 54 as const
+export const MATLAB_ANALYSIS_PROTOCOL_VERSION = 55 as const
 
 export interface MatlabAnalysisProtocolCapability {
     readonly version: typeof MATLAB_ANALYSIS_PROTOCOL_VERSION

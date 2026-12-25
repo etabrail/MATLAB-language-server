@@ -22,8 +22,9 @@ import type {
 } from '../../indexing/CrossFileReferenceEngine'
 import type { ReferenceRole } from '../../indexing/ReferenceOccurrences'
 import type { ImplementationDiagnostics, ImplementationLimitation } from '../../indexing/ImplementationEngine'
+import type { MatlabTestSelectionKind } from '../../indexing/MatlabTestSemantics'
 import { ExternalTarget } from './ExternalTarget'
-import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
 export type NavigationSourceRecord = SymbolSourceRecord
 export type OpenNavigationSourceRecord = OpenSymbolSourceRecord
@@ -221,6 +222,110 @@ export interface ReferencesParams {
 export interface ImplementationsParams {
     readonly target: BoundSymbolTarget
 }
+
+export type TestImpactSeed =
+    | {
+        readonly kind: 'file'
+        readonly sourceId: number
+    }
+    | {
+        readonly kind: 'name'
+        readonly sourceId: number
+        readonly selector: NamedNavigationSelector
+    }
+
+export interface TestImpactParams {
+    readonly sources: readonly NavigationSourceRecord[]
+    readonly seeds: readonly TestImpactSeed[]
+    readonly maxDepth: number
+    readonly maxNodes: number
+}
+
+export type TestImpactUnsupportedCode = 'matlab_unavailable' | 'indexing_disabled'
+
+export type TestImpactLimitation =
+    | 'workspace_discovery'
+    | 'release_unavailable'
+    | 'unverified_implementation'
+    | 'indexing_failed'
+    | 'indexing_timeout'
+
+export type TestImpactGapStage =
+    | 'seed'
+    | 'classification'
+    | 'references'
+    | 'implementations'
+    | 'budget'
+
+export type TestImpactGapCode =
+    | 'unresolved_seed'
+    | 'no_symbols_in_file'
+    | 'seed_failed'
+    | 'seed_skipped_size_limit'
+    | 'unsupported_script'
+    | 'unknown_class_attribute'
+    | 'unknown_member_attribute'
+    | 'unresolved_superclass'
+    | 'hierarchy_cycle'
+    | 'unknown_hierarchy_legality'
+    | 'unresolved_function_test_dispatch'
+    | 'unsupported_symbol'
+    | 'unresolved_candidate'
+    | 'unresolved_owner'
+    | 'unsupported_implementation'
+    | 'unverified_implementation'
+    | 'max_depth_reached'
+    | 'max_nodes_reached'
+
+export interface TestImpactGapBase {
+    readonly stage: TestImpactGapStage
+    readonly code: TestImpactGapCode
+    readonly reason: string
+}
+
+export type TestImpactGap =
+    | TestImpactGapBase
+    | (TestImpactGapBase & { readonly seedIndex: number })
+    | (TestImpactGapBase & { readonly entityId: string })
+    | (TestImpactGapBase & { readonly uri: string })
+
+export interface TestImpactSeedResult {
+    readonly seedIndex: number
+    readonly rootIds: readonly string[]
+}
+
+export type TestImpactSelection =
+    | {
+        readonly suiteId: string
+        readonly kind: 'unittest_method'
+        readonly procedure: string
+        readonly runnable: boolean
+        readonly chainIds: readonly string[]
+    }
+    | {
+        readonly suiteId: string
+        readonly kind: Exclude<MatlabTestSelectionKind, 'unittest_method'>
+        readonly runnable: boolean
+        readonly chainIds: readonly string[]
+    }
+
+export type TestImpactResult =
+    | {
+        readonly outcome: 'unsupported'
+        readonly code: TestImpactUnsupportedCode
+    }
+    | {
+        readonly outcome: 'analyzed'
+        readonly files: readonly NavigationFile[]
+        readonly seedResults: readonly TestImpactSeedResult[]
+        readonly selections: readonly TestImpactSelection[]
+        readonly visitedSymbolCount: number
+        readonly analyzedNonTestCount: number
+        readonly gaps: readonly TestImpactGap[]
+        readonly limitations: readonly TestImpactLimitation[]
+        readonly failedFiles: readonly string[]
+        readonly skippedFiles: readonly string[]
+    }
 
 export type NavigationDeclarationRole = 'definition' | 'prototype' | 'implementation'
 
@@ -804,6 +909,89 @@ export function parseImplementationsParams (raw: unknown): ImplementationsParams
     }
     assertExactKeys(raw, ['target'], method, 'params')
     return { target: parseSymbolTarget(raw.target, method) }
+}
+
+export function parseTestImpactParams (raw: unknown): TestImpactParams {
+    const method = 'matlab/resolveTestImpact'
+    if (!isPlainObject(raw)) {
+        invalidParams(method, 'expected parameter object with required keys "sources", "seeds", "maxDepth", and "maxNodes".')
+    }
+    assertExactKeys(raw, ['sources', 'seeds', 'maxDepth', 'maxNodes'], method, 'params')
+
+    if (!Array.isArray(raw.sources) || raw.sources.length === 0) {
+        invalidParams(method, 'params.sources must be a non-empty array.')
+    }
+    const sources: NavigationSourceRecord[] = []
+    const seenSourceKeys = new Set<string>()
+    for (let i = 0; i < raw.sources.length; i++) {
+        const record = parseNavigationSourceRecord(raw.sources[i], method, `params.sources[${i}]`)
+        const key = canonicalFileKey(record.uri)
+        if (seenSourceKeys.has(key)) {
+            invalidParams(method, `params.sources[${i}] duplicates canonical file "${record.uri}".`)
+        }
+        seenSourceKeys.add(key)
+        sources.push(record)
+    }
+
+    if (!Array.isArray(raw.seeds) || raw.seeds.length === 0) {
+        invalidParams(method, 'params.seeds must be a non-empty array.')
+    }
+    const referencedSourceIds = new Set<number>()
+    const seeds: TestImpactSeed[] = []
+    for (let i = 0; i < raw.seeds.length; i++) {
+        const rawSeed = raw.seeds[i]
+        const ctx = `params.seeds[${i}]`
+        if (!isPlainObject(rawSeed)) {
+            invalidParams(method, `${ctx} must be an object.`)
+        }
+        if (rawSeed.kind === 'file') {
+            assertExactKeys(rawSeed, ['kind', 'sourceId'], method, ctx)
+            const sourceId = parseNonNegativeInt(rawSeed.sourceId, method, `${ctx}.sourceId`)
+            if (sourceId >= sources.length) {
+                invalidParams(method, `${ctx}.sourceId ${sourceId} is out of range (sources length ${sources.length}).`)
+            }
+            referencedSourceIds.add(sourceId)
+            seeds.push({ kind: 'file', sourceId })
+        } else if (rawSeed.kind === 'name') {
+            assertExactKeys(rawSeed, ['kind', 'sourceId', 'selector'], method, ctx)
+            const sourceId = parseNonNegativeInt(rawSeed.sourceId, method, `${ctx}.sourceId`)
+            if (sourceId >= sources.length) {
+                invalidParams(method, `${ctx}.sourceId ${sourceId} is out of range (sources length ${sources.length}).`)
+            }
+            const selector = parseSymbolSelector(rawSeed.selector, method, `${ctx}.selector`)
+            if (selector.kind === 'all' || (selector.matchMode !== 'exact' && selector.matchMode !== 'suffix')) {
+                invalidParams(method, `${ctx}.selector requires a namePath or qualifiedName selector with exact or suffix matching.`)
+            }
+            referencedSourceIds.add(sourceId)
+            seeds.push({
+                kind: 'name',
+                sourceId,
+                selector: { ...selector, matchMode: selector.matchMode }
+            })
+        } else {
+            invalidParams(method, `${ctx}.kind must be "file" or "name".`)
+        }
+    }
+
+    for (let i = 0; i < sources.length; i++) {
+        if (!referencedSourceIds.has(i)) {
+            invalidParams(method, `params.sources[${i}] is not referenced by any seed.`)
+        }
+    }
+
+    if (typeof raw.maxDepth !== 'number' || !Number.isInteger(raw.maxDepth) || raw.maxDepth < 0 || raw.maxDepth > 12) {
+        invalidParams(method, 'params.maxDepth must be an integer from 0 through 12.')
+    }
+    if (typeof raw.maxNodes !== 'number' || !Number.isInteger(raw.maxNodes) || raw.maxNodes < 1 || raw.maxNodes > 1024) {
+        invalidParams(method, 'params.maxNodes must be an integer from 1 through 1024.')
+    }
+
+    return {
+        sources,
+        seeds,
+        maxDepth: raw.maxDepth,
+        maxNodes: raw.maxNodes
+    }
 }
 
 function parseBoundScriptTarget (raw: Record<string, unknown>, method: string, context: string): BoundScriptTarget {

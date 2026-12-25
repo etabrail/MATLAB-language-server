@@ -157,6 +157,8 @@ export function buildNavigationCodeInfo (
         readonly pkg?: string
         readonly classDefFolder?: string
         readonly isExternalClassMethod?: boolean
+        readonly parseEventsBlocks?: boolean
+        readonly parseNestedFunctions?: boolean
     } = {}
 ): CodeInfo {
     const normalized = normalizeMatlabSourceText(source)
@@ -187,6 +189,7 @@ export function buildNavigationCodeInfo (
         const methodsBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
         const propertiesBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
         const enumerationsBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
+        const eventsBlocks: Array<{ name: string, range: [number, number, number, number] }> = []
         const properties: Array<{ name: string, range: [number, number, number, number], isPublic: boolean }> = []
         const enumerations: Array<{ name: string, range: [number, number, number, number], isPublic: boolean }> = []
         let inMethods = false
@@ -194,9 +197,11 @@ export function buildNavigationCodeInfo (
         let inMethodsPublic = true
         let inProperties = false
         let inEnumerations = false
+        let inEvents = false
         let methodsStartLine = -1
         let propsStartLine = -1
         let enumStartLine = -1
+        let eventsStartLine = -1
         let endLine = lines.length - 1
         while (endLine > 0 && lines[endLine].trim() === '') {
             endLine -= 1
@@ -221,6 +226,11 @@ export function buildNavigationCodeInfo (
                 enumStartLine = li
                 continue
             }
+            if (options.parseEventsBlocks === true && /^events\b/.test(trimmed)) {
+                inEvents = true
+                eventsStartLine = li
+                continue
+            }
             if (trimmed === 'end') {
                 if (inMethods) {
                     const startCol = Math.max(0, lines[methodsStartLine].search(/\S/))
@@ -234,6 +244,10 @@ export function buildNavigationCodeInfo (
                     const startCol = Math.max(0, lines[enumStartLine].search(/\S/))
                     enumerationsBlocks.push({ name: 'enumeration', range: [enumStartLine, startCol, li, lines[li].length] })
                     inEnumerations = false
+                } else if (inEvents) {
+                    const startCol = Math.max(0, lines[eventsStartLine].search(/\S/))
+                    eventsBlocks.push({ name: 'events', range: [eventsStartLine, startCol, li, lines[li].length] })
+                    inEvents = false
                 }
                 continue
             }
@@ -254,47 +268,16 @@ export function buildNavigationCodeInfo (
                 continue
             }
             if (inMethods && trimmed.length > 0 && !trimmed.startsWith('%')) {
-                const fm = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*(?:\.[A-Za-z]\w*)?)(?:\s*\(([^)]*)\))?/.exec(lines[li])
-                if (fm != null) {
-                    const fnName = fm[3]
-                    const searchFrom = lines[li].indexOf('=', lines[li].indexOf('function')) + 1 || lines[li].indexOf('function') + 8
-                    const fnCol = lines[li].indexOf(fnName, searchFrom)
-                    let fnEnd = li
-                    let blockDepth = 0
-                    for (let j = li + 1; j <= endLine; j++) {
-                        const bodyTrimmed = lines[j].trim()
-                        if (/^(?:if|for|parfor|while|switch|try|spmd|arguments)\b/.test(bodyTrimmed)) {
-                            blockDepth += 1
-                        } else if (bodyTrimmed === 'end') {
-                            if (blockDepth === 0) {
-                                fnEnd = j
-                                break
-                            }
-                            blockDepth -= 1
-                        }
-                    }
-                    const outRaw = fm[1] ?? fm[2] ?? ''
-                    const outputs = outRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
-                    const inRaw = fm[4] ?? ''
-                    const inputs = inRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
-                    const { varDefs, varRefs, unboundRefs } = scanBodyStatements(lines, li + 1, fnEnd - 1, new Set([...inputs, ...outputs]))
-                    nestedScopes.push({
-                        declarationNameId: { name: fnName, range: [li, fnCol, li, fnCol + fnName.length] },
-                        range: [li, 0, fnEnd, lines[fnEnd].length],
-                        isPublic: inMethodsPublic,
-                        isPrototype: false,
-                        isConstructor: fnName === className,
-                        isStaticMethod: inMethodsStatic,
-                        variableDefinitions: varDefs,
-                        variableReferences: varRefs,
-                        functionOrUnboundReferences: unboundRefs,
-                        globals: [],
-                        nestedScopes: [],
-                        inputArgs: inputs,
-                        outputArgs: outputs,
-                        argumentsBlocks: []
-                    })
-                    li = fnEnd
+                const parsedMethod = tryParseEndTerminatedFunction(lines, li, endLine, {
+                    isPublic: inMethodsPublic,
+                    isConstructor: fnName => fnName === className,
+                    isStaticMethod: inMethodsStatic,
+                    inheritedVars: new Set(),
+                    parseNestedFunctions: options.parseNestedFunctions === true
+                })
+                if (parsedMethod != null) {
+                    nestedScopes.push(parsedMethod.fn)
+                    li = parsedMethod.endLine
                 } else {
                     // Method prototype signature line like `y = compute(obj, x)`
                     const protoM = /^\s*(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*)\s*\(([^)]*)\)/.exec(lines[li])
@@ -348,7 +331,7 @@ export function buildNavigationCodeInfo (
                     propertiesBlocks,
                     enumerationsBlocks,
                     methodsBlocks,
-                    eventsBlocks: [],
+                    eventsBlocks,
                     properties,
                     enumerations,
                     nestedScopes
@@ -419,37 +402,74 @@ export function buildNavigationCodeInfo (
     }
 
     const functionScopes: CodeInfo['globalScope']['functionScopes'] = []
-    for (let i = 0; i < fnHeaders.length; i++) {
-        const cur = fnHeaders[i]
-        let endLine = i + 1 < fnHeaders.length ? fnHeaders[i + 1].line - 1 : lines.length - 1
-        while (endLine > cur.line && lines[endLine].trim() === '') {
-            endLine -= 1
+    if (fnHeaders.length > 0) {
+        let structuredOk = false
+        const structured: CodeInfo['globalScope']['functionScopes'] = []
+        if (options.parseNestedFunctions === true) {
+            const lastNonEmptyLine = (() => {
+                let idx = lines.length - 1
+                while (idx > 0 && lines[idx].trim() === '') idx -= 1
+                return idx
+            })()
+            structuredOk = true
+            let cursor = firstFnLine
+            while (cursor <= lastNonEmptyLine) {
+                const trimmed = lines[cursor].trim()
+                if (trimmed.length === 0 || trimmed.startsWith('%')) {
+                    cursor += 1
+                    continue
+                }
+                const parsed = tryParseEndTerminatedFunction(lines, cursor, lastNonEmptyLine, {
+                    isPublic: structured.length === 0 && !isScript,
+                    isConstructor: () => false,
+                    isStaticMethod: false,
+                    inheritedVars: new Set(),
+                    parseNestedFunctions: true
+                })
+                if (parsed == null || !parsed.hasExplicitEnd) {
+                    structuredOk = false
+                    break
+                }
+                structured.push(parsed.fn)
+                cursor = parsed.endLine + 1
+            }
         }
-        const { varDefs, varRefs, unboundRefs } = scanBodyStatements(
-            lines,
-            cur.line + 1,
-            endLine - 1,
-            new Set([...cur.inputs, ...cur.outputs])
-        )
-        functionScopes.push({
-            declarationNameId: {
-                name: cur.name,
-                range: [cur.line, cur.nameCol, cur.line, cur.nameCol + cur.name.length]
-            },
-            range: [cur.line, 0, endLine, lines[endLine].length],
-            isPublic: i === 0 && !isScript,
-            isPrototype: false,
-            isConstructor: false,
-            isStaticMethod: false,
-            variableDefinitions: varDefs,
-            variableReferences: varRefs,
-            functionOrUnboundReferences: unboundRefs,
-            globals: [],
-            nestedScopes: [],
-            inputArgs: cur.inputs,
-            outputArgs: cur.outputs,
-            argumentsBlocks: []
-        })
+        if (structuredOk && structured.length > 0) {
+            functionScopes.push(...structured)
+        } else {
+            for (let i = 0; i < fnHeaders.length; i++) {
+                const cur = fnHeaders[i]
+                let endLine = i + 1 < fnHeaders.length ? fnHeaders[i + 1].line - 1 : lines.length - 1
+                while (endLine > cur.line && lines[endLine].trim() === '') {
+                    endLine -= 1
+                }
+                const { varDefs, varRefs, unboundRefs } = scanBodyStatements(
+                    lines,
+                    cur.line + 1,
+                    endLine - 1,
+                    new Set([...cur.inputs, ...cur.outputs])
+                )
+                functionScopes.push({
+                    declarationNameId: {
+                        name: cur.name,
+                        range: [cur.line, cur.nameCol, cur.line, cur.nameCol + cur.name.length]
+                    },
+                    range: [cur.line, 0, endLine, lines[endLine].length],
+                    isPublic: i === 0 && !isScript,
+                    isPrototype: false,
+                    isConstructor: false,
+                    isStaticMethod: false,
+                    variableDefinitions: varDefs,
+                    variableReferences: varRefs,
+                    functionOrUnboundReferences: unboundRefs,
+                    globals: [],
+                    nestedScopes: [],
+                    inputArgs: cur.inputs,
+                    outputArgs: cur.outputs,
+                    argumentsBlocks: []
+                })
+            }
+        }
     }
 
     return {
@@ -469,22 +489,124 @@ export function buildNavigationCodeInfo (
     }
 }
 
+function tryParseEndTerminatedFunction (
+    lines: readonly string[],
+    startLine: number,
+    maxLine: number,
+    options: {
+        readonly isPublic: boolean
+        readonly isConstructor: (fnName: string) => boolean
+        readonly isStaticMethod: boolean
+        readonly inheritedVars: ReadonlySet<string>
+        readonly parseNestedFunctions: boolean
+    }
+): {
+    readonly fn: CodeInfo['globalScope']['functionScopes'][number]
+    readonly endLine: number
+    readonly hasExplicitEnd: boolean
+} | null {
+    const fm = /^\s*function\s+(?:(?:\[([^\]]*)\]|([A-Za-z]\w*))\s*=\s*)?([A-Za-z]\w*(?:\.[A-Za-z]\w*)?)(?:\s*\(([^)]*)\))?/.exec(lines[startLine])
+    if (fm == null) {
+        return null
+    }
+    const fnName = fm[3]
+    const fnEndKeyword = lines[startLine].indexOf('function') + 8
+    const eqIdx = lines[startLine].indexOf('=', fnEndKeyword)
+    const fnCol = lines[startLine].indexOf(fnName, eqIdx >= 0 ? eqIdx + 1 : fnEndKeyword)
+    const outRaw = fm[1] ?? fm[2] ?? ''
+    const outputs = outRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
+    const inRaw = fm[4] ?? ''
+    const inputs = inRaw.split(/[\s,]+/).filter(x => /^[A-Za-z]\w*$/.test(x))
+    const localKnownVars = new Set<string>([...options.inheritedVars, ...inputs, ...outputs])
+
+    const nestedScopes: CodeInfo['globalScope']['functionScopes'] = []
+    const excludedRanges: Array<[number, number]> = []
+    let fnEnd = startLine
+    let hasExplicitEnd = false
+    let blockDepth = 0
+    for (let j = startLine + 1; j <= maxLine; j++) {
+        const bodyTrimmed = lines[j].trim()
+        if (bodyTrimmed.startsWith('%') || bodyTrimmed.length === 0) {
+            continue
+        }
+        if (options.parseNestedFunctions && /^function\b/.test(bodyTrimmed)) {
+            const nested = tryParseEndTerminatedFunction(lines, j, maxLine, {
+                isPublic: false,
+                isConstructor: () => false,
+                isStaticMethod: false,
+                inheritedVars: localKnownVars,
+                parseNestedFunctions: true
+            })
+            if (nested == null || !nested.hasExplicitEnd) {
+                return null
+            }
+            nestedScopes.push(nested.fn)
+            excludedRanges.push([j, nested.endLine])
+            j = nested.endLine
+            continue
+        }
+        if (/^(?:if|for|parfor|while|switch|try|spmd|arguments)\b/.test(bodyTrimmed)) {
+            blockDepth += 1
+        } else if (bodyTrimmed === 'end') {
+            if (blockDepth === 0) {
+                fnEnd = j
+                hasExplicitEnd = true
+                break
+            }
+            blockDepth -= 1
+        }
+    }
+
+    const { varDefs, varRefs, unboundRefs } = scanBodyStatements(
+        lines,
+        startLine + 1,
+        hasExplicitEnd ? fnEnd - 1 : maxLine,
+        localKnownVars,
+        excludedRanges
+    )
+    return {
+        fn: {
+            declarationNameId: { name: fnName, range: [startLine, fnCol, startLine, fnCol + fnName.length] },
+            range: [startLine, 0, fnEnd, lines[fnEnd].length],
+            isPublic: options.isPublic,
+            isPrototype: false,
+            isConstructor: options.isConstructor(fnName),
+            isStaticMethod: options.isStaticMethod,
+            variableDefinitions: varDefs,
+            variableReferences: varRefs,
+            functionOrUnboundReferences: unboundRefs,
+            globals: [],
+            nestedScopes,
+            inputArgs: inputs,
+            outputArgs: outputs,
+            argumentsBlocks: []
+        },
+        endLine: fnEnd,
+        hasExplicitEnd
+    }
+}
+
 function scanBodyStatements (
     lines: readonly string[],
     startLine: number,
     endLine: number,
-    knownVars: Set<string>
+    knownVars: Set<string>,
+    excludedRanges: readonly (readonly [number, number])[] = []
 ): {
     varDefs: CodeInfo['globalScope']['variableDefinitions']
     varRefs: CodeInfo['globalScope']['variableReferences']
     unboundRefs: CodeInfo['globalScope']['functionOrUnboundReferences']
 } {
+    const isExcluded = (line: number): boolean => excludedRanges.some(([s, e]) => line >= s && line <= e)
     const varDefs: CodeInfo['globalScope']['variableDefinitions'] = []
     const varRefs: CodeInfo['globalScope']['variableReferences'] = []
     const unboundRefs: CodeInfo['globalScope']['functionOrUnboundReferences'] = []
 
     // First pass: collect LHS variable roots
     for (let li = startLine; li <= endLine; li++) {
+        if (isExcluded(li)) {
+            continue
+        }
         const code = lines[li].split('%')[0]
         const lhsM = /^\s*([A-Za-z]\w*(?:\.[A-Za-z]\w*)*)\s*=(?!=)/.exec(code)
         if (lhsM != null) {
@@ -495,6 +617,9 @@ function scanBodyStatements (
 
     // Second pass: collect definitions, variable refs, and unbound/function refs
     for (let li = startLine; li <= endLine; li++) {
+        if (isExcluded(li)) {
+            continue
+        }
         const line = lines[li]
         const commentIdx = line.indexOf('%')
         const code = commentIdx >= 0 ? line.slice(0, commentIdx) : line

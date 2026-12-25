@@ -30,6 +30,7 @@ import ImplementationProvider from './providers/navigation/ImplementationProvide
 import TypeHierarchyProvider from './providers/navigation/TypeHierarchyProvider'
 import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
 import FieldPathProvider from './providers/navigation/FieldPathProvider'
+import TestImpactProvider from './providers/navigation/TestImpactProvider'
 import WorkspaceSymbolProvider from './providers/navigation/WorkspaceSymbolProvider'
 import MutationPlanningSession from './refactoring/MutationPlanningSession'
 import SafeDeleteProvider from './providers/refactoring/SafeDeleteProvider'
@@ -191,6 +192,7 @@ export async function startServer (): Promise<void> {
         ...analysisDeps,
         navigation: new MatlabNavigationSession(analysisDeps)
     })
+    const testImpactProvider = new TestImpactProvider(analysisDeps)
     const safeDeleteProvider = new SafeDeleteProvider(analysisDeps)
     const typeHierarchyProvider = new TypeHierarchyProvider(analysisDeps)
     let supportsHierarchicalDocumentSymbols = false
@@ -638,6 +640,10 @@ export async function startServer (): Promise<void> {
 
     registerAnalysisRequest('matlab/resolveOutgoingCalls', async (params: unknown, options) => {
         return await navigationSupportProvider.handleResolveOutgoingCallsRequest(params, documentManager, options)
+    })
+
+    registerAnalysisRequest('matlab/resolveTestImpact', async (params: unknown, options) => {
+        return await testImpactProvider.handleResolveTestImpactRequest(params, documentManager, options)
     })
 
     connection.onDocumentSymbol(async params => {

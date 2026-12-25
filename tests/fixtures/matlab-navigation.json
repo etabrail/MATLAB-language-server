@@ -1,5 +1,5 @@
 {
-  "protocolVersion": 54,
+  "protocolVersion": 55,
   "fixtures": {
     "basic_function": {
       "callee": {
@@ -598,6 +598,108 @@
         "relativePath": "raceScript.m",
         "source": "run setup % edited\n",
         "sha256": "456e94a50ac14dbee744304018c043564e1ee70c3d7cd6b327a826686d3880b2"
+      }
+    },
+    "test_impact": {
+      "externalMetadata": {
+        "matlab.unittest.TestCase": {
+          "status": "ok",
+          "metadata": {
+            "name": "matlab.unittest.TestCase",
+            "isAbstract": true,
+            "isSealed": false,
+            "restrictsSubclassing": false,
+            "directSuperclasses": [],
+            "transitiveSuperclasses": [],
+            "abstractMethods": [],
+            "abstractProperties": [],
+            "methods": [],
+            "properties": []
+          }
+        },
+        "matlab.perftest.TestCase": {
+          "status": "ok",
+          "metadata": {
+            "name": "matlab.perftest.TestCase",
+            "isAbstract": true,
+            "isSealed": false,
+            "restrictsSubclassing": false,
+            "directSuperclasses": ["matlab.unittest.TestCase"],
+            "transitiveSuperclasses": ["matlab.unittest.TestCase"],
+            "abstractMethods": [],
+            "abstractProperties": [],
+            "methods": [],
+            "properties": []
+          }
+        },
+        "matlab.uitest.TestCase": {
+          "status": "ok",
+          "metadata": {
+            "name": "matlab.uitest.TestCase",
+            "isAbstract": true,
+            "isSealed": false,
+            "restrictsSubclassing": false,
+            "directSuperclasses": ["matlab.unittest.TestCase"],
+            "transitiveSuperclasses": ["matlab.unittest.TestCase"],
+            "abstractMethods": [],
+            "abstractProperties": [],
+            "methods": [],
+            "properties": []
+          }
+        },
+        "external.CustomTestBase": {
+          "status": "ok",
+          "metadata": {
+            "name": "external.CustomTestBase",
+            "isAbstract": true,
+            "isSealed": false,
+            "restrictsSubclassing": false,
+            "directSuperclasses": ["matlab.unittest.TestCase"],
+            "transitiveSuperclasses": ["matlab.unittest.TestCase"],
+            "abstractMethods": [],
+            "abstractProperties": [],
+            "methods": [],
+            "properties": []
+          }
+        }
+      },
+      "invoice": {
+        "billingTestCase": {
+          "relativePath": "+billing/TestCase.m",
+          "pkg": "billing",
+          "source": "classdef TestCase\nend\n"
+        },
+        "billingRecord": {
+          "relativePath": "+billing/Record.m",
+          "pkg": "billing",
+          "source": "classdef Record\nend\n"
+        },
+        "invoiceTestCase": {
+          "relativePath": "Invoice.m",
+          "source": "classdef Invoice < billing.TestCase\nend\n"
+        },
+        "invoiceRecord": {
+          "relativePath": "Invoice.m",
+          "source": "classdef Invoice < billing.Record\nend\n"
+        },
+        "invoiceTest": {
+          "relativePath": "InvoiceTest.m",
+          "source": "classdef InvoiceTest < matlab.unittest.TestCase\n    methods (Test)\n        function testInvoice(tc)\n            tc.verifyClass(Invoice(), \"Invoice\");\n        end\n    end\nend\n"
+        }
+      },
+      "twoHop": {
+        "helper": {
+          "relativePath": "helper.m",
+          "source": "function y = helper(x)\n    y = x + 1;\nend\n"
+        },
+        "wrapper": {
+          "relativePath": "wrapper.m",
+          "source": "function y = wrapper(x)\n    y = helper(x);\nend\n"
+        },
+        "wrapperTest": {
+          "relativePath": "WrapperTest.m",
+          "source": "classdef WrapperTest < matlab.unittest.TestCase\n    methods (Test)\n        function testWrapper(tc)\n            tc.verifyEqual(wrapper(1), 2);\n        end\n    end\nend\n"
+        }
       }
     }
   }

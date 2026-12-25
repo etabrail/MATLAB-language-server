@@ -2,24 +2,33 @@
 
 import { TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex, {
-    MatlabCodeInfo,
-    MatlabFunctionScopeInfo,
-    MatlabGlobalScopeInfo
-} from '../indexing/FileInfoIndex'
+import FileInfoIndex, { MatlabCodeInfo } from '../indexing/FileInfoIndex'
 import {
     ClassHierarchyIndex,
     evaluateMethodOverrideLegality,
-    ExternalClassNode,
     ExternalMethodMetadata,
     ExternalPropertyMetadata,
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
-import { analyzeFileDynamicDispatch } from '../indexing/DynamicDispatchAnalyzer'
-import { collectOwnedScopes, SourceIndex } from '../indexing/MatlabSourceRecovery'
+import { SourceIndex } from '../indexing/MatlabSourceRecovery'
+import {
+    collectTransitiveAncestors,
+    findFrameworkTestBaseClass,
+    FunctionBasedTestDetection,
+    getUnresolvedSuperclassesOnAncestors,
+    inspectFunctionBasedTestFile,
+    MATLAB_FUNCTION_TEST_HOOK_NAMES,
+    MATLAB_TEST_BASE_CLASSES
+} from '../indexing/MatlabTestSemantics'
 import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
-import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
+
+export {
+    FunctionBasedTestDetection,
+    inspectFunctionBasedTestFile,
+    MATLAB_FUNCTION_TEST_HOOK_NAMES,
+    MATLAB_TEST_BASE_CLASSES
+}
 
 export type ContractGuardOperation = 'delete' | 'rename'
 
@@ -84,26 +93,6 @@ function isExternalMethodStrictlyPrivate (method: ExternalMethodMetadata): boole
 function isExternalPropertyStrictlyPrivate (prop: ExternalPropertyMetadata): boolean {
     return prop.getAccess === 'private' && prop.setAccess === 'private'
 }
-
-/**
- * External MATLAB unit-test base classes whose subclasses are dynamically discovered
- * and invoked by `runtests` / test runners without static call sites.
- */
-export const MATLAB_TEST_BASE_CLASSES: readonly string[] = [
-    'matlab.unittest.TestCase',
-    'matlab.perftest.TestCase',
-    'matlab.uitest.TestCase'
-]
-
-/**
- * Function-based test hook names automatically discovered by `functiontests(localfunctions)`.
- */
-export const MATLAB_FUNCTION_TEST_HOOK_NAMES: ReadonlySet<string> = new Set([
-    'setup',
-    'teardown',
-    'setupOnce',
-    'teardownOnce'
-])
 
 /**
  * Canonical MATLAB lifecycle, handle, serialization, display, indexing, equality/hash,
@@ -195,62 +184,6 @@ function block (
     return { blocked: true, status, reasonCode, reason }
 }
 
-export type FunctionBasedTestDetection = 'confirmed' | 'unresolved' | 'no'
-
-/**
- * Classifies whether a MATLAB `.m` file participates in function-based unit tests,
- * covering direct calls (`functiontests(localfunctions)`), indirect variable flow
- * (`f = localfunctions; tests = functiontests(f)`), literal string dispatch
- * (`feval('localfunctions')`, `feval('functiontests', f)`, `str2func('functiontests')`),
- * and failing closed (`'unresolved'`) on unclassifiable dynamic dispatch (`feval(fn)`, `eval(...)`).
- */
-export function inspectFunctionBasedTestFile (
-    codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null = null
-): FunctionBasedTestDetection {
-    const visitScope = (scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo): boolean => {
-        if (
-            scope.functionOrUnboundReferences.has('functiontests') ||
-            scope.functionOrUnboundReferences.has('localfunctions')
-        ) {
-            return true
-        }
-        for (const fn of scope.functionScopes.values()) {
-            if (fn.functionScopeInfo != null && visitScope(fn.functionScopeInfo)) {
-                return true
-            }
-        }
-        return false
-    }
-
-    if (visitScope(codeInfo.globalScopeInfo)) {
-        return 'confirmed'
-    }
-
-    const classScope = codeInfo.globalScopeInfo.classScope
-    if (classScope != null) {
-        for (const method of classScope.functionScopes.values()) {
-            if (method.functionScopeInfo != null && visitScope(method.functionScopeInfo)) {
-                return 'confirmed'
-            }
-        }
-    }
-
-    if (sourceIndex != null) {
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
-        const fileFsPath = tryGetNormalizedFsPath(codeInfo.uri) ?? ''
-        const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
-        if (dynamic.hasFunctionTestPrimitive) {
-            return 'confirmed'
-        }
-        if (dynamic.hasUnresolvedFunctionTestDispatch) {
-            return 'unresolved'
-        }
-    }
-
-    return 'no'
-}
-
 /**
  * Detects whether a MATLAB `.m` file participates in function-based unit tests.
  */
@@ -261,118 +194,8 @@ export function isFunctionBasedTestFile (
     return inspectFunctionBasedTestFile(codeInfo, sourceIndex) !== 'no'
 }
 
-interface AncestorWalkResult {
-    readonly workspaceAncestors: readonly WorkspaceClassNode[]
-    readonly externalAncestors: readonly ExternalClassNode[]
-    readonly ancestorKeys: ReadonlySet<string>
-    readonly hasCycle: boolean
-    readonly hasUnknownEdge: boolean
-    readonly unknownReason?: string
-}
-
-/**
- * Walks all transitive superclasses (both workspace and external MVM intermediaries)
- * upward from `classKey`, detecting upward cycles and unknown inheritance edges.
- */
-function collectTransitiveAncestors (
-    hierarchy: ClassHierarchyIndex,
-    classKey: string
-): AncestorWalkResult {
-    const workspaceAncestors: WorkspaceClassNode[] = []
-    const externalAncestors: ExternalClassNode[] = []
-    const ancestorKeys = new Set<string>()
-    const activeStack = new Set<string>([classKey])
-    const visited = new Set<string>([classKey])
-    let hasCycle = false
-    let hasUnknownEdge = false
-    let unknownReason: string | undefined
-
-    const dfs = (curKey: string): void => {
-        const edges = hierarchy.getDirectParentEdges(curKey)
-        for (const edge of edges) {
-            if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
-                continue
-            }
-            if (edge.legality === 'unknown') {
-                hasUnknownEdge = true
-                if (unknownReason == null) {
-                    unknownReason = edge.reason ?? `Undetermined inheritance legality for "${edge.rawBaseName}".`
-                }
-            }
-            if (activeStack.has(edge.parentKey)) {
-                hasCycle = true
-                continue
-            }
-            const parentNode = hierarchy.getNode(edge.parentKey)
-            if (parentNode == null) {
-                continue
-            }
-            if (!ancestorKeys.has(edge.parentKey)) {
-                ancestorKeys.add(edge.parentKey)
-                if (parentNode.kind === 'workspace') {
-                    workspaceAncestors.push(parentNode)
-                } else {
-                    externalAncestors.push(parentNode)
-                }
-            }
-            if (visited.has(edge.parentKey)) {
-                continue
-            }
-            visited.add(edge.parentKey)
-            activeStack.add(edge.parentKey)
-            dfs(edge.parentKey)
-            activeStack.delete(edge.parentKey)
-        }
-    }
-
-    dfs(classKey)
-
-    return {
-        workspaceAncestors,
-        externalAncestors,
-        ancestorKeys,
-        hasCycle,
-        hasUnknownEdge,
-        unknownReason
-    }
-}
-
-function getUnresolvedSuperclassesOnAncestors (
-    hierarchy: ClassHierarchyIndex,
-    classKey: string,
-    ancestorKeys: ReadonlySet<string>
-): string[] {
-    const allUnresolved = hierarchy.getUnresolvedSuperclasses()
-    const matching: string[] = []
-    const relevantUris = new Set<string>()
-    const relevantExternalNames = new Set<string>()
-    const rootNode = hierarchy.getWorkspaceClass(classKey)
-    if (rootNode != null) {
-        relevantUris.add(canonicalFileKey(rootNode.defUri))
-    }
-    for (const ancKey of ancestorKeys) {
-        const ancNode = hierarchy.getNode(ancKey)
-        if (ancNode?.kind === 'workspace') {
-            relevantUris.add(canonicalFileKey(ancNode.defUri))
-        } else if (ancNode?.kind === 'external') {
-            relevantExternalNames.add(ancNode.qualifiedName)
-        }
-    }
-    for (const item of allUnresolved) {
-        if (relevantUris.has(canonicalFileKey(item.subclassUri)) || relevantExternalNames.has(item.subclassName)) {
-            matching.push(`${item.subclassName} < ${item.superclassName} (${item.reason})`)
-        }
-    }
-    return matching
-}
-
 function isTestClass (hierarchy: ClassHierarchyIndex, classKey: string): string | null {
-    for (const testBase of MATLAB_TEST_BASE_CLASSES) {
-        if (hierarchy.hasTransitiveAncestorByName(classKey, testBase)) {
-            return testBase
-        }
-    }
-    return null
+    return findFrameworkTestBaseClass(hierarchy, classKey)
 }
 
 function checkMethodTestAttributes (

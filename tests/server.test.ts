@@ -1068,6 +1068,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         ['matlab/resolveOutgoingCalls', { target: { kind: 'script', source } }],
         ['matlab/fieldPathUsagesWithStatus', { target: positionTarget }],
         ['matlab/structShapeWithStatus', { target: positionTarget, maxDepth: 2, siteMode: 'sampled' }],
+        ['matlab/resolveTestImpact', { sources: [source], seeds: [{ kind: 'file', sourceId: 0 }], maxDepth: 4, maxNodes: 128 }],
         ['matlab/planMutation', { operation: 'safeDelete', target: positionTarget }]
     ] as const) {
         it('honors client cancellation before MATLAB startup for ' + method, async () => {
@@ -1085,7 +1086,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
         })
     }
 
-    it('routes mutation protocol endpoints and enforces accepted matlabAnalysisProtocol across all 10 custom methods', async () => {
+    it('routes mutation protocol endpoints and enforces accepted matlabAnalysisProtocol across all 11 custom methods', async () => {
         const allCustomMethods = [
             'matlab/definitionWithStatus',
             'matlab/resolveImplementations',
@@ -1093,6 +1094,7 @@ describe('server lifecycle and diagnostics orchestration', () => {
             'matlab/fieldPathUsagesWithStatus',
             'matlab/structShapeWithStatus',
             'matlab/resolveOutgoingCalls',
+            'matlab/resolveTestImpact',
             'matlab/querySymbols',
             'matlab/planMutation',
             'matlab/validatePlanFreshness',
@@ -1178,14 +1180,14 @@ describe('server lifecycle and diagnostics orchestration', () => {
         assert.strictEqual(stdRenameStub.calledOnce, true)
         await assertAllCustomRejected(lsp)
 
-        // 3. Matching matlabAnalysisProtocol v54 accepts and routes mutation endpoints
-        assert.strictEqual(MATLAB_ANALYSIS_PROTOCOL_VERSION, 54)
+        // 3. Matching matlabAnalysisProtocol v55 accepts and routes mutation endpoints
+        assert.strictEqual(MATLAB_ANALYSIS_PROTOCOL_VERSION, 55)
         const protoInit = lsp.triggerInitialize({
             workspace: { workspaceFolders: true, configuration: true },
             textDocument: { diagnostic: { dynamicRegistration: false } },
-            experimental: { matlabAnalysisProtocol: { version: 54 } }
+            experimental: { matlabAnalysisProtocol: { version: 55 } }
         })
-        assert.deepStrictEqual(protoInit.capabilities.experimental, { matlabAnalysisProtocol: { version: 54 } })
+        assert.deepStrictEqual(protoInit.capabilities.experimental, { matlabAnalysisProtocol: { version: 55 } })
         assert.strictEqual(ClientCapabilitiesManager.hasPullDiagnostics(), true)
 
         const source = { uri: 'file:///C:/repo/a.m', lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
@@ -1215,6 +1217,9 @@ describe('server lifecycle and diagnostics orchestration', () => {
             { version: 49 },
             { version: 50 },
             { version: 51 },
+            { version: 52 },
+            { version: 53 },
+            { version: 54 },
             { version: MATLAB_ANALYSIS_PROTOCOL_VERSION + 1 },
             { version: String(MATLAB_ANALYSIS_PROTOCOL_VERSION) },
             { version: MATLAB_ANALYSIS_PROTOCOL_VERSION + 0.5 },
