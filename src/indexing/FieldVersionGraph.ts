@@ -1780,10 +1780,10 @@ export class VersionGraph {
     ): 'always' | 'conditional' | 'never' | 'unknown' {
         const inProgress = seen ?? new Set<string>()
         const localMemo = frame != null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : undefined
-        return this.getPathPresenceInner(vs, path, inProgress, new Map(), false, frame, localMemo).val
+        return runTraversal(this.getPathPresenceInner(vs, path, inProgress, new Map(), false, frame, localMemo)).val
     }
 
-    private getPathPresenceInner (
+    private * getPathPresenceInner (
         vs: VersionSet,
         path: readonly string[],
         inProgress: Set<string>,
@@ -1791,7 +1791,7 @@ export class VersionGraph {
         witnessOnly = false,
         frame: SubstFrame | null = null,
         localMemo?: Map<string, 'always' | 'conditional' | 'never' | 'unknown'>
-    ): { readonly val: 'always' | 'conditional' | 'never' | 'unknown', readonly hitCycle: boolean } {
+    ): Traversal<{ readonly val: 'always' | 'conditional' | 'never' | 'unknown', readonly hitCycle: boolean }> {
         if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             return { val: 'unknown', hitCycle: true }
         }
@@ -1848,7 +1848,7 @@ export class VersionGraph {
                 let defVal: 'always' | 'conditional' | 'never' | 'unknown' = 'never'
                 let defCycle = false
                 try {
-                    const sub = this.getPathPresenceInner(defRes.versions, path, inProgress, activeNodeCounts, witnessOnly, defRes.nextFrame, memoStore)
+                    const sub = yield this.getPathPresenceInner(defRes.versions, path, inProgress, activeNodeCounts, witnessOnly, defRes.nextFrame, memoStore)
                     defVal = sub.val
                     defCycle = sub.hitCycle
                 } finally {
@@ -1897,7 +1897,7 @@ export class VersionGraph {
                         } else if (path.length === 1) {
                             nodeVal = 'always'
                         } else {
-                            const sub = this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            const sub = yield this.getPathPresenceInner(child, path.slice(1), inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -1907,11 +1907,11 @@ export class VersionGraph {
                         if (pathsEqual(node.path, path) || isPathPrefix(path, node.path)) {
                             nodeVal = 'always'
                         } else if (isPathPrefix(node.path, path)) {
-                            const sub = this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            const sub = yield this.getPathPresenceInner(node.rhs, path.slice(node.path.length), inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
-                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            const sub = yield this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -1921,20 +1921,20 @@ export class VersionGraph {
                         if (isPathPrefix(node.path, path)) {
                             nodeVal = 'never'
                         } else {
-                            const sub = this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            const sub = yield this.getPathPresenceInner(node.prev, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
                         break
                     }
                     case 'copy': {
-                        const sub = this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                        const sub = yield this.getPathPresenceInner(node.from, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
                     }
                     case 'project': {
-                        const sub = this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                        const sub = yield this.getPathPresenceInner(node.base, [...node.prefix, ...path], inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                         nodeVal = sub.val
                         nodeCycle = sub.hitCycle
                         break
@@ -1948,11 +1948,11 @@ export class VersionGraph {
                             }
                             const nextFrame = pushSubstFrame(frame, node.lazyBinding)
                             const nextMemo = frame == null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : memoStore
-                            const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly, nextFrame, nextMemo)
+                            const sub = yield this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly, nextFrame, nextMemo)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
-                            const sub = this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            const sub = yield this.getPathPresenceInner(node.body, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         }
@@ -1961,7 +1961,7 @@ export class VersionGraph {
                     case 'branch_join': {
                         const brOutcomes: Array<'always' | 'conditional' | 'never' | 'unknown'> = []
                         for (const br of node.branches) {
-                            const sub = this.getPathPresenceInner(br, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                            const sub = yield this.getPathPresenceInner(br, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                             brOutcomes.push(sub.val)
                             if (sub.hitCycle) {
                                 nodeCycle = true
@@ -1975,8 +1975,8 @@ export class VersionGraph {
                     }
                     case 'merge': {
                         const topKey = path[0]
-                        const dTopRes = this.getPathPresenceInner(node.dst, [topKey], inProgress, activeNodeCounts, false, frame, memoStore)
-                        const sTopRes = this.getPathPresenceInner(node.src, [topKey], inProgress, activeNodeCounts, false, frame, memoStore)
+                        const dTopRes = yield this.getPathPresenceInner(node.dst, [topKey], inProgress, activeNodeCounts, false, frame, memoStore)
+                        const sTopRes = yield this.getPathPresenceInner(node.src, [topKey], inProgress, activeNodeCounts, false, frame, memoStore)
                         nodeCycle = dTopRes.hitCycle || sTopRes.hitCycle
                         const dTop = dTopRes.val
                         const sTop = sTopRes.val
@@ -1994,16 +1994,16 @@ export class VersionGraph {
                             const { primary, secondary } = getMergePrecedence(node)
                             const pTop = node.mode === 'fill_missing' ? dTop : sTop
                             if (pTop === 'always') {
-                                const sub = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                const sub = yield this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
                             } else if (pTop === 'never') {
-                                const sub = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                const sub = yield this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = sub.val
                                 nodeCycle = nodeCycle || sub.hitCycle
                             } else if (pTop === 'conditional') {
-                                const subP = this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
-                                const subS = this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                const subP = yield this.getPathPresenceInner(primary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                const subS = yield this.getPathPresenceInner(secondary, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = combineOutcomes([subP.val, subS.val])
                                 nodeCycle = nodeCycle || subP.hitCycle || subS.hitCycle
                             } else {
@@ -2014,7 +2014,7 @@ export class VersionGraph {
                     }
                     case 'persistent': {
                         if (node.mode === 'init_once') {
-                            const sub = this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts, witnessOnly, null)
+                            const sub = yield this.getPathPresenceInner(node.init, path, inProgress, activeNodeCounts, witnessOnly, null)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
@@ -2025,7 +2025,7 @@ export class VersionGraph {
                     case 'param': {
                         const pRes = this.resolveParamInFrame(node, frame)
                         if (pRes.kind === 'supplied') {
-                            const sub = this.getPathPresenceInner(pRes.versions, path, inProgress, activeNodeCounts, witnessOnly, pRes.nextFrame, pRes.nextFrame == null ? undefined : memoStore)
+                            const sub = yield this.getPathPresenceInner(pRes.versions, path, inProgress, activeNodeCounts, witnessOnly, pRes.nextFrame, pRes.nextFrame == null ? undefined : memoStore)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else if (pRes.kind === 'omitted') {
@@ -2033,7 +2033,7 @@ export class VersionGraph {
                         } else {
                             const incoming = this.paramIncomingArgs.get(node.id)
                             if (incoming != null && incoming.size > 0) {
-                                const sub = this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts, witnessOnly, null)
+                                const sub = yield this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts, witnessOnly, null)
                                 nodeVal = sub.val
                                 nodeCycle = sub.hitCycle
                             } else {
@@ -2053,7 +2053,7 @@ export class VersionGraph {
                             const nextMemo = slotRes.frame == null
                                 ? undefined
                                 : (frame == null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : memoStore)
-                            const sub = this.getPathPresenceInner(slotRes.versions, path, inProgress, activeNodeCounts, witnessOnly, slotRes.frame, nextMemo)
+                            const sub = yield this.getPathPresenceInner(slotRes.versions, path, inProgress, activeNodeCounts, witnessOnly, slotRes.frame, nextMemo)
                             nodeVal = sub.val
                             nodeCycle = sub.hitCycle
                         } else {
@@ -2062,11 +2062,11 @@ export class VersionGraph {
                                 const nextMemo = payloadRes.frame == null
                                     ? undefined
                                     : (frame == null ? new Map<string, 'always' | 'conditional' | 'never' | 'unknown'>() : memoStore)
-                                const sub = this.getPathPresenceInner(payloadRes.versions, path, inProgress, activeNodeCounts, witnessOnly, payloadRes.frame, nextMemo)
+                                const sub = yield this.getPathPresenceInner(payloadRes.versions, path, inProgress, activeNodeCounts, witnessOnly, payloadRes.frame, nextMemo)
                                 nodeVal = sub.val
                                 nodeCycle = sub.hitCycle
                             } else if (node.cell != null) {
-                                const sub = this.getPathPresenceInner(node.inputVersions, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
+                                const sub = yield this.getPathPresenceInner(node.inputVersions, path, inProgress, activeNodeCounts, witnessOnly, frame, memoStore)
                                 nodeVal = sub.val
                                 nodeCycle = sub.hitCycle
                             } else nodeVal = node.numericProduct === true ? 'never' : 'unknown'
@@ -2123,7 +2123,7 @@ export class VersionGraph {
                 for (const key of keys.keys) {
                     // A partial object can still have individually proven members.
                     if (!keys.isComplete) {
-                        const proof = this.getPathPresenceInner(source, [...prefix, key], new Set(), new Map(), true)
+                        const proof = runTraversal(this.getPathPresenceInner(source, [...prefix, key], new Set(), new Map(), true))
                         if (proof.val !== 'always' && proof.val !== 'conditional') continue
                     }
                     if (--budget < 0) return
@@ -2257,18 +2257,18 @@ export class VersionGraph {
     ): { readonly keys: Set<string>, readonly isComplete: boolean } {
         const inProgress = seen ?? new Set<string>()
         const localMemo = frame != null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : undefined
-        const res = this.collectKnownTopLevelKeysInner(vs, prefix, inProgress, new Map(), frame, localMemo)
+        const res = runTraversal(this.collectKnownTopLevelKeysInner(vs, prefix, inProgress, new Map(), frame, localMemo))
         return { keys: new Set(res.keys), isComplete: res.isComplete }
     }
 
-    private collectKnownTopLevelKeysInner (
+    private * collectKnownTopLevelKeysInner (
         vs: VersionSet,
         prefix: readonly string[],
         inProgress: Set<string>,
         activeNodeCounts: Map<string, number>,
         frame: SubstFrame | null = null,
         localMemo?: Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>
-    ): { readonly keys: Set<string>, readonly isComplete: boolean, readonly hitCycle: boolean } {
+    ): Traversal<{ readonly keys: Set<string>, readonly isComplete: boolean, readonly hitCycle: boolean }> {
         if (prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
             return { keys: new Set(), isComplete: false, hitCycle: true }
         }
@@ -2307,7 +2307,7 @@ export class VersionGraph {
                 let subRes: { readonly keys: Set<string>, readonly isComplete: boolean, readonly hitCycle: boolean } =
                     { keys: new Set(), isComplete: true, hitCycle: false }
                 try {
-                    subRes = this.collectKnownTopLevelKeysInner(defRes.versions, prefix, inProgress, activeNodeCounts, defRes.nextFrame, defRes.nextFrame == null ? undefined : memoStore)
+                    subRes = yield this.collectKnownTopLevelKeysInner(defRes.versions, prefix, inProgress, activeNodeCounts, defRes.nextFrame, defRes.nextFrame == null ? undefined : memoStore)
                 } finally {
                     inProgress.delete(visitKey)
                     popActiveNode(activeNodeCounts, activeKey, curStackCount)
@@ -2368,24 +2368,24 @@ export class VersionGraph {
                         } else {
                             const child = node.fields.get(prefix[0])
                             if (child != null && child.size > 0) {
-                                mergeSub(this.collectKnownTopLevelKeysInner(child, prefix.slice(1), inProgress, activeNodeCounts, frame, memoStore))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(child, prefix.slice(1), inProgress, activeNodeCounts, frame, memoStore))
                             }
                         }
                         break
                     }
                     case 'write': {
                         if (pathsEqual(node.path, prefix)) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, [], inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.rhs, [], inProgress, activeNodeCounts, frame, memoStore))
                         } else if (isPathPrefix(node.path, prefix)) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.rhs, prefix.slice(node.path.length), inProgress, activeNodeCounts, frame, memoStore))
                         } else if (isPathPrefix(prefix, node.path)) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             const rel = node.path.slice(prefix.length)
                             if (rel.length > 0) {
                                 nodeKeys.add(rel[0])
                             }
                         } else {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     }
@@ -2394,7 +2394,7 @@ export class VersionGraph {
                             // Killed completely
                         } else if (isPathPrefix(prefix, node.path)) {
                             const rel = node.path.slice(prefix.length)
-                            const prevSub = this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore)
+                            const prevSub = yield this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore)
                             for (const k of prevSub.keys) {
                                 if (rel.length === 1 && rel[0] === k) {
                                     continue
@@ -2408,15 +2408,15 @@ export class VersionGraph {
                                 nodeCycle = true
                             }
                         } else {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     }
                     case 'copy':
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.from, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                        mergeSub(yield this.collectKnownTopLevelKeysInner(node.from, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         break
                     case 'project':
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts, frame, memoStore))
+                        mergeSub(yield this.collectKnownTopLevelKeysInner(node.base, [...node.prefix, ...prefix], inProgress, activeNodeCounts, frame, memoStore))
                         break
                     case 'call_return':
                         if (node.lazyBinding != null) {
@@ -2427,29 +2427,29 @@ export class VersionGraph {
                             }
                             const nextFrame = pushSubstFrame(frame, node.lazyBinding)
                             const nextMemo = frame == null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : memoStore
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts, nextFrame, nextMemo))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts, nextFrame, nextMemo))
                         } else {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.body, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     case 'branch_join':
                         for (const br of node.branches) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(br, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(br, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     case 'merge': {
                         if (prefix.length === 0) {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.dst, [], inProgress, activeNodeCounts, frame, memoStore))
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.src, [], inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.dst, [], inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.src, [], inProgress, activeNodeCounts, frame, memoStore))
                         } else {
                             const k = prefix[0]
                             const { primary, secondary } = getMergePrecedence(node)
                             const pP = this.getTopLevelKeyPresence(primary, k, undefined, frame)
                             if (pP !== 'never') {
-                                mergeSub(this.collectKnownTopLevelKeysInner(primary, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(primary, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             }
                             if (pP !== 'always') {
-                                mergeSub(this.collectKnownTopLevelKeysInner(secondary, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(secondary, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             }
                             if (pP === 'unknown') {
                                 nodeComplete = false
@@ -2462,20 +2462,20 @@ export class VersionGraph {
                             nodeComplete = false
                             break
                         }
-                        mergeSub(this.collectKnownTopLevelKeysInner(node.init, prefix, inProgress, activeNodeCounts, null))
+                        mergeSub(yield this.collectKnownTopLevelKeysInner(node.init, prefix, inProgress, activeNodeCounts, null))
                         break
                     case 'param': {
                         const pRes = this.resolveParamInFrame(node, frame)
                         if (pRes.kind === 'supplied') {
                             if (pRes.versions.size > 0) {
-                                mergeSub(this.collectKnownTopLevelKeysInner(pRes.versions, prefix, inProgress, activeNodeCounts, pRes.nextFrame, pRes.nextFrame == null ? undefined : memoStore))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(pRes.versions, prefix, inProgress, activeNodeCounts, pRes.nextFrame, pRes.nextFrame == null ? undefined : memoStore))
                             }
                         } else if (pRes.kind === 'omitted') {
                             nodeComplete = false
                         } else {
                             const incoming = this.paramIncomingArgs.get(node.id)
                             if (incoming != null && incoming.size > 0) {
-                                mergeSub(this.collectKnownTopLevelKeysInner(incoming, prefix, inProgress, activeNodeCounts, null))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(incoming, prefix, inProgress, activeNodeCounts, null))
                             } else {
                                 nodeComplete = false
                             }
@@ -2487,7 +2487,7 @@ export class VersionGraph {
                     case 'dynamic_project':
                         nodeComplete = false
                         if (node.kind !== 'dynamic_project') {
-                            mergeSub(this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                            mergeSub(yield this.collectKnownTopLevelKeysInner(node.prev, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
                         break
                     case 'unknown': {
@@ -2497,7 +2497,7 @@ export class VersionGraph {
                                 const nextMemo = slotRes.frame == null
                                     ? undefined
                                     : (frame == null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : memoStore)
-                                mergeSub(this.collectKnownTopLevelKeysInner(slotRes.versions, prefix, inProgress, activeNodeCounts, slotRes.frame, nextMemo))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(slotRes.versions, prefix, inProgress, activeNodeCounts, slotRes.frame, nextMemo))
                             }
                         } else {
                             const payloadRes = this.resolveCellPayloadInFrame(node, frame)
@@ -2505,9 +2505,9 @@ export class VersionGraph {
                                 const nextMemo = payloadRes.frame == null
                                     ? undefined
                                     : (frame == null ? new Map<string, { readonly keys: ReadonlySet<string>, readonly isComplete: boolean }>() : memoStore)
-                                mergeSub(this.collectKnownTopLevelKeysInner(payloadRes.versions, prefix, inProgress, activeNodeCounts, payloadRes.frame, nextMemo))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(payloadRes.versions, prefix, inProgress, activeNodeCounts, payloadRes.frame, nextMemo))
                             } else if (node.cell != null) {
-                                mergeSub(this.collectKnownTopLevelKeysInner(node.inputVersions, prefix, inProgress, activeNodeCounts, frame, memoStore))
+                                mergeSub(yield this.collectKnownTopLevelKeysInner(node.inputVersions, prefix, inProgress, activeNodeCounts, frame, memoStore))
                             } else nodeComplete = nodeComplete && node.numericProduct === true
                         }
                         break

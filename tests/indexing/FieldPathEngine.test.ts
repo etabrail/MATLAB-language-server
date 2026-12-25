@@ -14,6 +14,7 @@ import {
     findFieldPathUsages,
     StructShapeAnalysis
 } from '../../src/indexing/FieldPathEngine'
+import { VersionGraph } from '../../src/indexing/FieldVersionGraph'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 import { buildFunctionCodeInfo } from '../helpers/fieldAnalysisTestSupport'
 import { loadMatlabFixture } from '../helpers/matlabAnalysisFixtures'
@@ -3981,6 +3982,36 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
             }
         })
     }
+
+    it('traverses a 6000-node VersionGraph chain in getPathPresence and collectKnownTopLevelKeys without overflowing the JS stack', () => {
+        const graph = new VersionGraph(10000)
+        const zeroRange = { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }
+        let cur = graph.addNode({
+            kind: 'struct_literal',
+            id: graph.allocId('lit'),
+            uri: 'file:///repo/deep.m',
+            range: zeroRange,
+            shape: 'scalar',
+            fields: new Map([['signal', new Set<string>()], ['label', new Set<string>()]]),
+            fieldWrites: new Map(),
+            label: 'struct'
+        })
+        for (let i = 0; i < 6000; i++) {
+            cur = graph.addNode({
+                kind: 'copy',
+                id: graph.allocId('copy'),
+                from: new Set([cur]),
+                uri: 'file:///repo/deep.m',
+                range: zeroRange
+            })
+        }
+        const tip = new Set([cur])
+        assert.strictEqual(graph.getPathPresence(tip, ['signal']), 'always')
+        assert.strictEqual(graph.getPathPresence(tip, ['missing']), 'never')
+        const keysRes = graph.collectKnownTopLevelKeys(tip)
+        assert.strictEqual(keysRes.isComplete, true)
+        assert.deepStrictEqual(Array.from(keysRes.keys).sort(), ['label', 'signal'])
+    })
 
     it('isolates readers of two calls with the same input and respects a later assignment', async () => {
         const src = [
