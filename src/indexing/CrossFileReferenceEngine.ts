@@ -2279,6 +2279,19 @@ async function resolveExternalUsageToTarget (
                 const reason = defEntry?.status === 'skippedSizeLimit'
                     ? `Target declaration file exceeds MATLAB.maxFileSizeForAnalysis: ${res.uri}`
                     : (defEntry?.errorInfo ?? `Target declaration file "${res.uri}" could not be indexed.`)
+                const wsConfig = await ConfigurationManager.getConfiguration()
+                const isExternalOrIneligible = deps.workspaceIndexer.isUriEligibleForWorkspace != null &&
+                    !deps.workspaceIndexer.isUriEligibleForWorkspace(res.uri, wsConfig)
+                if (isExternalOrIneligible) {
+                    return {
+                        kind: 'unsupported',
+                        symbolScope: 'workspace',
+                        selectedDeclarationKind: 'usage',
+                        reason: `Target declaration is outside the indexed workspace or excluded by workspace ignore rules (${reason}).`,
+                        localLocations: [],
+                        localDeclarations: []
+                    }
+                }
                 throw new ResponseError(ErrorCodes.InternalError, reason)
             }
 
@@ -2326,6 +2339,19 @@ async function resolveExternalUsageToTarget (
                     const reason = defEntry?.status === 'skippedSizeLimit'
                         ? `Target declaration file exceeds MATLAB.maxFileSizeForAnalysis: ${classRes.uri}`
                         : (defEntry?.errorInfo ?? `Target declaration file "${classRes.uri}" could not be indexed.`)
+                    const wsConfig = await ConfigurationManager.getConfiguration()
+                    const isExternalOrIneligible = deps.workspaceIndexer.isUriEligibleForWorkspace != null &&
+                        !deps.workspaceIndexer.isUriEligibleForWorkspace(classRes.uri, wsConfig)
+                    if (isExternalOrIneligible) {
+                        return {
+                            kind: 'unsupported',
+                            symbolScope: 'workspace',
+                            selectedDeclarationKind: 'usage',
+                            reason: `Target declaration is outside the indexed workspace or excluded by workspace ignore rules (${reason}).`,
+                            localLocations: [],
+                            localDeclarations: []
+                        }
+                    }
                     throw new ResponseError(ErrorCodes.InternalError, reason)
                 }
                 const memberTarget = classifyMemberInDefinitionFile(
@@ -6635,6 +6661,23 @@ function collectLocalFileDynamicDispatch (
         }
     }
 
+    // 1b. Unassigned `load` or workspace-serializing `save` inside a relevant scope dynamically
+    // binds or reads local variables by identifier name -> partial for variable targets.
+    if (isVariableTarget) {
+        for (const wsCall of dynamic.workspaceLoadSaveCalls) {
+            if (!relevantScopeKeys.has(wsCall.scopeKey)) {
+                continue
+            }
+            extraUnresolved.push({
+                causeCode: 'dynamic_dispatch',
+                uri: entry.uri,
+                range: wsCall.range,
+                expression: wsCall.expression,
+                reason: `${wsCall.kind === 'load' ? 'Unassigned load' : 'Workspace save'} inside enclosing scope dynamically ${wsCall.kind === 'load' ? 'binds or overwrites' : 'references'} local variable "${target.symbolName ?? ''}" by name.`
+            })
+        }
+    }
+
     // 2. Enclosing / relevant scope run(...) calls
     for (const runCall of dynamic.runCalls) {
         if (!relevantScopeKeys.has(runCall.scopeKey)) {
@@ -6994,6 +7037,55 @@ function collectLocalClassUnresolvedReceiverCandidates (
                 }
             }
         }
+
+        // 3. Constructor/class-reference chained or dynamic accesses (`MyClass().secretProp`, `MyClass().secretMethod()`, `MyClass.(k)`)
+        if (sourceIndex != null) {
+            for (const classRefInfo of codeInfo.classReferences.values()) {
+                for (const classRef of classRefInfo.references) {
+                    const recovered = recoverClassRefMember(sourceIndex, classRef)
+                    const firstMember = recovered.trailingComponents[0]
+                    if (
+                        firstMember != null &&
+                        firstMember.name === memberName &&
+                        !recordedKeys.has(referenceLocationKey(Location.create(entry.uri, firstMember.range)))
+                    ) {
+                        pushCandidate(
+                            'dynamic_dispatch',
+                            entry.uri,
+                            firstMember.range,
+                            `${classRef.name}.${memberName}`,
+                            `Class-qualified access to private class ${memberKind} "${memberName}" inside class file cannot be statically excluded.`
+                        )
+                    } else if (firstMember == null && recovered.hasDynamicMemberAccess) {
+                        pushCandidate(
+                            'dynamic_dispatch',
+                            entry.uri,
+                            classRef.range,
+                            `${classRef.name}.(...)`,
+                            `Dynamic class-qualified access inside class file could target private ${memberKind} "${memberName}".`
+                        )
+                    }
+
+                    const classEndOffset = sourceIndex.positionToOffset(classRef.range.end)
+                    const inspected = inspectChainedOrDynamicReceiverAccess(sourceIndex, classEndOffset, memberName)
+                    if (inspected.kind !== 'no_match') {
+                        const exprStart = sourceIndex.positionToOffset(classRef.range.start)
+                        const exprRange = Range.create(
+                            sourceIndex.offsetToPosition(exprStart),
+                            sourceIndex.offsetToPosition(inspected.endOffset)
+                        )
+                        const exprText = sourceIndex.text.slice(exprStart, inspected.endOffset).trim()
+                        pushCandidate(
+                            'dynamic_dispatch',
+                            entry.uri,
+                            exprRange,
+                            exprText.length > 0 ? exprText : `${classRef.name}().${memberName}`,
+                            `Chained or dynamic constructor-result access inside class file could target private ${memberKind} "${memberName}".`
+                        )
+                    }
+                }
+            }
+        }
     }
 
     return unresolved
@@ -7197,79 +7289,6 @@ function collectClassFolderDiagnostics (
  * `computeCodeData` emits `hasClassInfo = 0` for them, so any matching member reference
  * inside `@Class/private/` must be reported as an unresolved candidate (`partial`).
  */
-function collectUnresolvedPrivateHelperCandidates (
-    validPrivateHelperKeys: ReadonlySet<string>,
-    memberName: string,
-    memberKind: 'method' | 'property',
-    fileInfoIndex: FileInfoIndex,
-    documentManager: TextDocuments<TextDocument>,
-    inheritNestedImports: boolean = true,
-    trackedView?: TrackedFileInfoView
-): UnresolvedCandidateInfo[] {
-    const unresolved: UnresolvedCandidateInfo[] = []
-    for (const helperKey of validPrivateHelperKeys) {
-        const entry = trackedView != null
-            ? trackedView.getEntryByCanonicalKey(helperKey)
-            : fileInfoIndex.getEntryByCanonicalKey(helperKey)
-        const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
-        if (codeInfo == null) {
-            continue
-        }
-        const sourceIndex = SourceIndex.forEntry(entry, documentManager, trackedView)
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
-
-        for (const ctx of ownedScopes) {
-            for (const varInfo of ctx.scope.variables.values()) {
-                for (const varRef of varInfo.references) {
-                    for (let k = 1; k < varRef.components.length; k++) {
-                        if (varRef.components[k].name === memberName) {
-                            unresolved.push({
-                                causeCode: 'dynamic_dispatch',
-                                uri: codeInfo.uri,
-                                range: varRef.components[k].range,
-                                expression: varRef.components.slice(0, k + 1).map(c => c.name).join('.'),
-                                reason: `Dynamic receiver access to private class ${memberKind} "${memberName}" inside @Class/private helper file cannot be statically resolved.`
-                            })
-                        }
-                    }
-                }
-            }
-
-            if (memberKind === 'method') {
-                for (const refInfo of ctx.scope.functionOrUnboundReferences.values()) {
-                    for (const ref of refInfo.references) {
-                        if (ref.components.length === 1 && ref.components[0].name === memberName) {
-                            const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
-                            if (localBinding == null || localBinding.kind === 'ambiguous_import') {
-                                unresolved.push({
-                                    causeCode: 'unverified_reference',
-                                    uri: codeInfo.uri,
-                                    range: ref.components[0].range,
-                                    expression: memberName,
-                                    reason: `Potential function-syntax call to private class method "${memberName}" inside @Class/private helper file cannot be statically resolved.`
-                                })
-                            }
-                        } else {
-                            for (let k = 1; k < ref.components.length; k++) {
-                                if (ref.components[k].name === memberName) {
-                                    unresolved.push({
-                                        causeCode: 'dynamic_dispatch',
-                                        uri: codeInfo.uri,
-                                        range: ref.components[k].range,
-                                        expression: ref.components.slice(0, k + 1).map(c => c.name).join('.'),
-                                        reason: `Dynamic receiver access to private class method "${memberName}" inside @Class/private helper file cannot be statically resolved.`
-                                    })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return unresolved
-}
-
 function analyzeClassFolderReferences (
     target: Extract<TargetDescriptor, { kind: 'local_class' }>,
     deps: CrossFileReferencesDependencies,
@@ -7317,17 +7336,7 @@ function analyzeClassFolderReferences (
             target.memberName,
             target.memberKind,
             recordedKeys,
-            deps,
-            diag.validPrivateHelperKeys
-        ),
-        ...collectUnresolvedPrivateHelperCandidates(
-            diag.validPrivateHelperKeys,
-            target.memberName,
-            target.memberKind,
-            deps.fileInfoIndex,
-            deps.documentManager,
-            deps.inheritNestedImports !== false,
-            deps.trackedView
+            deps
         ),
         ...dyn.extraUnresolved
     ]

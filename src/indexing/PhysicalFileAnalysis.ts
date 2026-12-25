@@ -31,8 +31,11 @@ export default class PhysicalFileAnalysis {
     get fileEntity (): FileNavigationEntitySpec {
         if (this.entity == null) {
             const uri = toCanonicalFileUri(this.codeInfo.uri)
-            const { fileStem, isPrivate, packageParts } = parseMatlabPathContext(uri)
-            const containerName = isPrivate ? 'private' : packageParts.join('.')
+            const { fileStem, isPrivate, packageParts, classFolder, isClassdefFile } = parseMatlabPathContext(uri)
+            const isExternalClassMethodFile = !isPrivate && classFolder != null && !isClassdefFile
+            const containerName = isPrivate
+                ? 'private'
+                : (isExternalClassMethodFile ? [...packageParts, classFolder].join('.') : packageParts.join('.'))
             // MATLAB excludes only the empty line introduced by the last newline.
             const end = this.text.endsWith('\n') ? this.text.length - 1 : this.text.length
             const range = this.sourceIndex.rangeFromOffsets(0, end)
@@ -45,7 +48,7 @@ export default class PhysicalFileAnalysis {
                 symbolKind: SymbolKind.File,
                 range,
                 selectionRange: range,
-                ...(!isPrivate && packageParts.length > 0 ? { qualifiedName: `${containerName}.${fileStem}` } : {})
+                ...(!isPrivate && containerName.length > 0 ? { qualifiedName: `${containerName}.${fileStem}` } : {})
             }
         }
         return this.entity

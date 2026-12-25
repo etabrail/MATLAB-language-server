@@ -399,6 +399,16 @@ export async function startServer (): Promise<void> {
         // Always bind the lifecycle manager so toggling signIn at runtime works safely.
         setLicensingLifecycleManager(matlabLifecycleManager)
 
+        // Register workspace, path, and watched-file listeners synchronously before awaiting
+        // workspace/configuration or licensing RPCs so early client events are never dropped.
+        workspaceIndexer.setupCallbacks()
+        pathSynchronizer.setupWorkspaceListeners()
+        connection.onDidChangeWatchedFiles(params => {
+            cleanReadOnlyOpens.clear()
+            invalidateExternalCaches()
+            void workspaceIndexer.handleDidChangeWatchedFiles(params)
+        })
+
         // Add callbacks when settings change.
         ConfigurationManager.addSettingCallback('signIn', handleSignInChanged)
         ConfigurationManager.addSettingCallback('installPath', handleInstallPathSettingChanged)
@@ -420,15 +430,6 @@ export async function startServer (): Promise<void> {
                 setInstallPath(configuration.installPath)
             }
         }
-
-        workspaceIndexer.setupCallbacks()
-        pathSynchronizer.setupWorkspaceListeners()
-
-        connection.onDidChangeWatchedFiles(params => {
-            cleanReadOnlyOpens.clear()
-            invalidateExternalCaches()
-            void workspaceIndexer.handleDidChangeWatchedFiles(params)
-        })
 
         if (ClientCapabilitiesManager.hasDidChangeWatchedFilesDynamicRegistration()) {
             const watcherOptions: DidChangeWatchedFilesRegistrationOptions = {

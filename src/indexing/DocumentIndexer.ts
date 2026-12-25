@@ -213,7 +213,10 @@ export default class DocumentIndexer {
 
         const runPostParse = async (): Promise<void> => {
             const entry = this.fileInfoIndex.getEntry(update.textDocument.uri)
-            if (entry?.status === 'ok' && entry.codeInfo?.classDefFolder != null && this.classSiblingCoordinator != null) {
+            if (entry == null || entry.lifecycleState !== 'open' || entry.generation !== update.token.generation) {
+                return
+            }
+            if (entry.status === 'ok' && entry.codeInfo?.classDefFolder != null && this.classSiblingCoordinator != null) {
                 try {
                     await this.classSiblingCoordinator(entry.codeInfo.classDefFolder)
                 } catch (err) {
@@ -222,6 +225,13 @@ export default class DocumentIndexer {
             }
 
             const refreshedEntry = this.fileInfoIndex.getEntry(update.textDocument.uri)
+            if (
+                refreshedEntry == null ||
+                refreshedEntry.lifecycleState !== 'open' ||
+                refreshedEntry.generation !== update.token.generation
+            ) {
+                return
+            }
             for (const listener of this.openIndexedListeners) {
                 listener({
                     uri: update.textDocument.uri,

@@ -4,7 +4,7 @@ import * as fs from 'fs/promises'
 import path from 'path'
 import { ErrorCodes, ResponseError } from 'vscode-languageserver'
 import { FileDynamicDispatchAnalysis } from './DynamicDispatchAnalyzer'
-import { FileIndexEntry } from './FileInfoIndex'
+import { FileIndexEntry, MatlabCodeInfo } from './FileInfoIndex'
 import { buildCommittedSource } from './CommittedSource'
 import { createFileExternalTarget, FileExternalTarget } from '../providers/navigation/ExternalTarget'
 import {
@@ -65,6 +65,44 @@ export interface MatlabRunResolverDependencies {
     readonly pathExistsOnDisk?: (fsPath: string) => Promise<boolean>
 }
 
+function hasExecutableCodeOutsideFunctions (
+    text: string,
+    codeInfo: Readonly<MatlabCodeInfo>
+): boolean {
+    const lines = text.split('\n')
+    const fnSpans: Array<{ startLine: number, endLine: number }> = []
+    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
+        if (fn.functionScopeInfo != null) {
+            fnSpans.push({
+                startLine: fn.functionScopeInfo.range.start.line,
+                endLine: fn.functionScopeInfo.range.end.line
+            })
+        }
+    }
+    let blockCommentDepth = 0
+    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+        if (fnSpans.some(span => lineIdx >= span.startLine && lineIdx <= span.endLine)) {
+            continue
+        }
+        const trimmed = lines[lineIdx].trim()
+        if (trimmed === '%{') {
+            blockCommentDepth += 1
+            continue
+        }
+        if (blockCommentDepth > 0) {
+            if (trimmed === '%}') {
+                blockCommentDepth -= 1
+            }
+            continue
+        }
+        if (trimmed.length === 0 || trimmed.startsWith('%') || trimmed.startsWith('...')) {
+            continue
+        }
+        return true
+    }
+    return false
+}
+
 export function isScriptEntry (entry: Readonly<FileIndexEntry>): boolean {
     const codeInfo = entry.codeInfo
     if (entry.status !== 'ok' || codeInfo == null) {
@@ -73,10 +111,16 @@ export function isScriptEntry (entry: Readonly<FileIndexEntry>): boolean {
     if (codeInfo.globalScopeInfo.classScope != null) {
         return false
     }
+    if (codeInfo.associatedClassInfo != null || codeInfo.classDefFolder != null) {
+        return false
+    }
     for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
-        if (fn.isPublic) {
+        if (fn.isPublic || fn.isMethod) {
             return false
         }
+    }
+    if (codeInfo.globalScopeInfo.functionScopes.size > 0 && typeof entry.normalizedSourceText === 'string') {
+        return hasExecutableCodeOutsideFunctions(entry.normalizedSourceText, codeInfo)
     }
     return true
 }

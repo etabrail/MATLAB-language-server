@@ -157,8 +157,11 @@ export function classifyMatlabFileKind (
     if (codeInfo.globalScopeInfo.classScope != null) {
         return 'classdef'
     }
+    if (codeInfo.associatedClassInfo != null || codeInfo.classDefFolder != null) {
+        return 'function'
+    }
     for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
-        if (fn.isPublic) {
+        if (fn.isPublic || fn.isMethod) {
             return 'function'
         }
     }
@@ -166,20 +169,25 @@ export function classifyMatlabFileKind (
         return 'empty'
     }
 
-    // Determine where top-level script statements end (before the first local function, if any).
-    let topLevelEndOffset = sourceIndex.text.length
+    // Check executable code outside all top-level function definitions (supports R2024a+
+    // scripts with local functions while distinguishing mismatched-name function files).
+    const lines = sourceIndex.text.split('\n')
+    const fnSpans: Array<{ startLine: number, endLine: number }> = []
     for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
-        const scope = fn.functionScopeInfo
-        if (scope != null) {
-            const startOffset = sourceIndex.positionToOffset(scope.range.start)
-            if (startOffset < topLevelEndOffset) {
-                topLevelEndOffset = startOffset
-            }
+        if (fn.functionScopeInfo != null) {
+            fnSpans.push({
+                startLine: fn.functionScopeInfo.range.start.line,
+                endLine: fn.functionScopeInfo.range.end.line
+            })
         }
     }
-
-    const prefix = sourceIndex.text.slice(0, topLevelEndOffset)
-    return hasExecutableMatlabCode(prefix) ? 'script' : 'empty'
+    const outsideLines = fnSpans.length === 0
+        ? lines
+        : lines.filter((_, idx) => !fnSpans.some(span => idx >= span.startLine && idx <= span.endLine))
+    if (hasExecutableMatlabCode(outsideLines.join('\n'))) {
+        return 'script'
+    }
+    return codeInfo.globalScopeInfo.functionScopes.size > 0 ? 'function' : 'empty'
 }
 
 function hasExecutableMatlabCode (text: string): boolean {

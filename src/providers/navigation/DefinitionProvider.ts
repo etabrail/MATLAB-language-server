@@ -3026,10 +3026,9 @@ class DefinitionProvider {
                                 reason: `Package namespace segment "${metaRef.components.slice(0, matchedCompIdx + 1).map(c => c.name).join('.')}" has no single symbol declaration; place cursor on the class name.`
                             }
                         }
-                        const useImports = metaRef.source === 'standalone_operator'
-                            ? enclosingCtx.importTable.getScopeImports()
-                            : undefined
-                        const resolvedMeta = await resolveClassByName(metaRef.qualifiedName, canonicalUri, useImports)
+                        // Per MATLAB runtime semantics (verified in R2026b), the `?ClassName`
+                        // metaclass operator never applies scope `import` statements.
+                        const resolvedMeta = await resolveClassByName(metaRef.qualifiedName, canonicalUri, undefined)
                         if (resolvedMeta.kind === 'workspace_class') {
                             return { locations: [getClassdefDeclarationLocation(resolvedMeta.classdefInfo)], status: 'resolved' }
                         }

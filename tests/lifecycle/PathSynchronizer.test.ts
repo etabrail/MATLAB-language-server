@@ -614,4 +614,52 @@ describe('PathSynchronizer', () => {
         )
         assert.strictEqual(persistentCdCalls, 1, 'Persistent failure without queued recovery must reject promptly without auto-retry spinning')
     })
+
+    it('moves CWD to a remaining workspace folder before rmpath, advances pathEpoch on partial mutation failure, and hides active paths while failed', async () => {
+        const events: string[] = []
+        let failRmpathOnce = true
+
+        mockMvm.isReady.returns(true)
+        mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
+            events.push(`${fn}:${String(args?.[0] ?? '')}`)
+            if (fn === 'pwd') {
+                return { result: ['C:\\repo\\matlab'] }
+            }
+            if (fn === 'path') {
+                return { result: ['C:\\repo\\matlab\\tests'] }
+            }
+            if (fn === 'rmpath' && failRmpathOnce) {
+                failRmpathOnce = false
+                return { error: { msg: 'rmpath partial failure' } }
+            }
+            return { result: [] }
+        })
+
+        pathSynchronizer.initialize()
+        pathSynchronizer.setupWorkspaceListeners()
+        assert.strictEqual(await pathSynchronizer.ensurePathReady(), 1)
+        events.length = 0
+
+        // Removing the folder holding CWD must cd to the remaining folder before rmpath;
+        // when rmpath then fails, pathEpoch must advance because CWD already changed.
+        await assert.rejects(
+            async () => {
+                await pathSynchronizer.handleWorkspaceFoldersChanged({
+                    added: [],
+                    removed: [{ uri: 'file:///C:/repo/matlab', name: 'matlab' }]
+                })
+            },
+            /rmpath partial failure/
+        )
+        const cdIndex = events.findIndex(e => e.startsWith('cd:') && e.includes('tests'))
+        const rmIndex = events.findIndex(e => e.startsWith('rmpath:'))
+        assert.ok(cdIndex >= 0 && rmIndex > cdIndex, `Expected cd to remaining folder before rmpath, saw ${JSON.stringify(events)}`)
+        assert.strictEqual(pathSynchronizer.getPathEpoch(), 2)
+        assert.strictEqual(await pathSynchronizer.getOrderedActivePaths(), null)
+
+        // Recovering via resyncPath clears the error and restores active path queries
+        assert.strictEqual(await pathSynchronizer.resyncPath(), 3)
+        const activePaths = await pathSynchronizer.getOrderedActivePaths()
+        assert.ok(activePaths != null && activePaths.length === 1)
+    })
 })

@@ -866,6 +866,9 @@ export class ClassHierarchyIndex {
         const queue: string[] = [classKey]
         while (queue.length > 0) {
             const curKey = queue.shift() as string
+            if (!this.evaluateAllParentEdges(curKey).valid) {
+                continue
+            }
             const edges = this.forwardEdgesByChild.get(curKey) ?? []
             for (const edge of edges) {
                 if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
@@ -894,6 +897,9 @@ export class ClassHierarchyIndex {
         const queue: string[] = [classKey]
         while (queue.length > 0) {
             const curKey = queue.shift() as string
+            if (!this.evaluateAllParentEdges(curKey).valid) {
+                continue
+            }
             const edges = this.forwardEdgesByChild.get(curKey) ?? []
             for (const edge of edges) {
                 if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
@@ -931,6 +937,9 @@ export class ClassHierarchyIndex {
         const queue: string[] = [classKey]
         while (queue.length > 0) {
             const curKey = queue.shift() as string
+            if (!this.evaluateAllParentEdges(curKey).valid) {
+                continue
+            }
             const edges = this.forwardEdgesByChild.get(curKey) ?? []
             for (const edge of edges) {
                 if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
@@ -1588,14 +1597,15 @@ export async function buildClassHierarchyIndex (
                     continue
                 }
 
-                // If the resolved file is in the index with non-ok status, record unresolved superclass
+                // If the resolved file is in the workspace/index (including an open buffer edited
+                // into a non-classdef), never fall through to stale on-disk MVM metadata.
                 const resolvedEntry = readEntryByKey(pathRes.canonicalKey)
-                if (resolvedEntry != null && resolvedEntry.status !== 'ok') {
+                if (resolvedEntry != null) {
                     recordUnresolvedSuperclass(childNode.canonicalKey, {
                         subclassUri: childNode.defUri,
                         subclassName: childNode.qualifiedName,
                         superclassName: baseName,
-                        cause: 'failed_file'
+                        cause: resolvedEntry.status !== 'ok' ? 'failed_file' : 'not_found'
                     })
                     continue
                 }

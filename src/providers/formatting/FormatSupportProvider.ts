@@ -27,7 +27,7 @@ class FormatSupportProvider {
             return null
         }
 
-        return await this.formatWithMatlab(docToFormat, params.options)
+        return await this.formatWithMatlab(docToFormat, documentManager, params.options)
     }
 
     async handleDocumentRangeFormatRequest (params: DocumentRangeFormattingParams, documentManager: TextDocuments<TextDocument>): Promise<TextEdit[] | null> {
@@ -36,11 +36,18 @@ class FormatSupportProvider {
             return null
         }
 
-        return await this.formatWithMatlab(docToFormat, params.options, params.range)
+        return await this.formatWithMatlab(docToFormat, documentManager, params.options, params.range)
     }
 
-    private async formatWithMatlab (doc: TextDocument, options: FormattingOptions, formatRange?: Range): Promise<TextEdit[]> {
+    private async formatWithMatlab (
+        doc: TextDocument,
+        documentManager: TextDocuments<TextDocument>,
+        options: FormattingOptions,
+        formatRange?: Range
+    ): Promise<TextEdit[]> {
         const telemetryAction = (formatRange != null) ? Actions.FormatDocumentRange : Actions.FormatDocument
+        const initialVersion = doc.version
+        const isDocUnchanged = (): boolean => documentManager.get(doc.uri) === doc && doc.version === initialVersion
 
         // For formatting, we try to instantiate MATLAB® if it is not already running
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection(true)
@@ -56,8 +63,13 @@ class FormatSupportProvider {
             // As this action may have triggered MATLAB to launch, we may
             // need to wait until the MVM is ready before proceeding
             await this.mvm.waitUntilReady()
+            if (!isDocUnchanged()) {
+                return []
+            }
 
-            const maxLine = Math.max(0, doc.lineCount - 1)
+            const originalText = doc.getText()
+            const snapshotDoc = TextDocument.create(doc.uri, doc.languageId, initialVersion, originalText)
+            const maxLine = Math.max(0, snapshotDoc.lineCount - 1)
             let startLine = 0
             let endLine = maxLine
 
@@ -74,7 +86,6 @@ class FormatSupportProvider {
                 }
             }
 
-            const originalText = doc.getText()
             const hasBom = originalText.startsWith('\uFEFF')
             const textForMatlab = hasBom ? originalText.slice(1) : originalText
 
@@ -82,8 +93,8 @@ class FormatSupportProvider {
             // never flips an entire CRLF file and range formatting matches its surrounding lines.
             const eolSample = formatRange != null
                 ? originalText.slice(
-                    doc.offsetAt(Position.create(startLine, 0)),
-                    doc.offsetAt(TextDocumentUtils.getRangeUntilLineEnd(doc, endLine, 0).end)
+                    snapshotDoc.offsetAt(Position.create(startLine, 0)),
+                    snapshotDoc.offsetAt(TextDocumentUtils.getRangeUntilLineEnd(snapshotDoc, endLine, 0).end)
                 )
                 : originalText
             const crlfMatches = eolSample.match(/\r\n/g)
@@ -93,6 +104,10 @@ class FormatSupportProvider {
             const useCrlf = crlfCount > 0 && crlfCount >= lfOnlyCount
 
             const formattedText = await this.getFormattedText(textForMatlab, startLine, endLine, options)
+
+            if (!isDocUnchanged()) {
+                return []
+            }
 
             if (formattedText == null) {
                 reportTelemetryAction(telemetryAction, 'Error formatting')
@@ -110,10 +125,10 @@ class FormatSupportProvider {
                 textToReplace = '\uFEFF' + textToReplace
             }
 
-            // Strip trailing `\r` from the line-end character offset on CRLF files so range formatting
-            // does not delete the final line's `\r` and create mixed CRLF/LF line endings.
-            const rawLineEnd = TextDocumentUtils.getRangeUntilLineEnd(doc, endLine, 0).end
-            const lineText = TextDocumentUtils.getTextOnLine(doc, endLine)
+            // Compute replacement range strictly against the snapshotted document, stripping trailing
+            // `\r` on CRLF lines so range formatting never creates mixed CRLF/LF line endings.
+            const rawLineEnd = TextDocumentUtils.getRangeUntilLineEnd(snapshotDoc, endLine, 0).end
+            const lineText = TextDocumentUtils.getTextOnLine(snapshotDoc, endLine)
             const endChar = lineText.endsWith('\r') ? rawLineEnd.character - 1 : rawLineEnd.character
 
             const edit = TextEdit.replace(

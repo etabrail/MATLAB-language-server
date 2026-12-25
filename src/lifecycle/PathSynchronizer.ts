@@ -221,7 +221,7 @@ export default class PathSynchronizer {
      * if MATLAB is unavailable or the query fails.
      */
     async getOrderedActivePaths (): Promise<readonly string[] | null> {
-        if (!this.mvm.isReady()) {
+        if (!this.mvm.isReady() || this.lastPathSyncError != null) {
             return null
         }
 
@@ -460,6 +460,7 @@ export default class PathSynchronizer {
         seedFromWorkspace: boolean,
         updateCwd: boolean
     ): Promise<number> {
+        let mutatedMatlabState = false
         try {
             this.assertGenerationCurrent(generation)
 
@@ -489,11 +490,13 @@ export default class PathSynchronizer {
 
             if (updateCwd && desiredEntries.length > 0) {
                 await this.setWorkingDirectory(desiredEntries[0][1])
+                mutatedMatlabState = true
                 this.assertGenerationCurrent(generation)
             }
 
             if (toAdd.length > 0) {
                 await this.addToPath(toAdd)
+                mutatedMatlabState = true
                 this.assertGenerationCurrent(generation)
                 for (const folderPath of toAdd) {
                     this.appliedPaths.set(this.normalizePathKey(folderPath), folderPath)
@@ -503,13 +506,20 @@ export default class PathSynchronizer {
             if (toRemove.length > 0) {
                 const cwd = await this.getCurrentWorkingDirectory()
                 this.assertGenerationCurrent(generation)
+                if (cwd.length > 0 && this.isCwdInPaths(toRemove, cwd)) {
+                    if (desiredEntries.length > 0) {
+                        await this.setWorkingDirectory(desiredEntries[0][1])
+                        mutatedMatlabState = true
+                        this.assertGenerationCurrent(generation)
+                    } else {
+                        Logger.warn('The current working directory was removed from the workspace.')
+                    }
+                }
                 await this.removeFromPath(toRemove)
+                mutatedMatlabState = true
                 this.assertGenerationCurrent(generation)
                 for (const folderPath of toRemove) {
                     this.appliedPaths.delete(this.normalizePathKey(folderPath))
-                }
-                if (cwd.length > 0 && this.isCwdInPaths(toRemove, cwd)) {
-                    Logger.warn('The current working directory was removed from the workspace.')
                 }
             }
 
@@ -521,6 +531,9 @@ export default class PathSynchronizer {
             // Stale pre-disconnect completions/rejections MUST NOT touch newer connection state
             if (err instanceof StaleConnectionError || !this.isGenerationCurrent(generation)) {
                 throw err instanceof StaleConnectionError ? err : new StaleConnectionError()
+            }
+            if (mutatedMatlabState) {
+                this.advanceEpoch()
             }
             const syncError = err instanceof Error ? err : new Error(String(err))
             this.lastPathSyncError = syncError

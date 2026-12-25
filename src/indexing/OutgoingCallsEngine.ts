@@ -47,6 +47,7 @@ import {
     getScopeUri,
     parseClassdefAttributes,
     parsePersistentDeclarations,
+    recoverClassRefMember,
     recoverDottedChainAt,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
@@ -247,6 +248,95 @@ function isPrecededByAtSign (sourceIndex: SourceIndex, startPos: Position): bool
         i--
     }
     return i >= 0 && text[i] === '@'
+}
+
+function isPrecededByQuestionOrDot (sourceIndex: SourceIndex, startPos: Position): boolean {
+    const text = sourceIndex.text
+    let i = sourceIndex.positionToOffset(startPos) - 1
+    while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) {
+        i--
+    }
+    return i >= 0 && (text[i] === '?' || text[i] === '.')
+}
+
+/**
+ * Inspects chained call/index suffixes and dynamic member accesses (`obj.(m)(1)`,
+ * `arr(1).doWork()`, `obj.getChild().doWork()`, `MyClass().doWork()`) following `tailEndPos`.
+ * Returns a descriptor when the suffix contains a dynamic member invocation or a chained
+ * member call with parentheses that is not an assignment LHS.
+ */
+function inspectTrailingChainedOrDynamicCall (
+    sourceIndex: SourceIndex,
+    tailEndPos: Position
+): { kind: 'dynamic' | 'chained', endOffset: number } | null {
+    const text = sourceIndex.text
+    let pos = skipWhitespaceAndContinuationsForward(text, sourceIndex.positionToOffset(tailEndPos))
+    let sawDynamic = false
+    let sawChainedAfterIndex = false
+    let sawIndexOrCall = false
+    let lastMemberHasCallParens = false
+    let lastEndOffset = pos
+
+    for (let step = 0; step < 32 && pos < text.length; step++) {
+        const ch = text[pos]
+        if (ch === '(' || ch === '{') {
+            const close = findMatchingCloseDelimiter(text, pos, ch, ch === '(' ? ')' : '}')
+            if (close < 0) {
+                break
+            }
+            sawIndexOrCall = true
+            if (ch === '(' && (sawDynamic || sawChainedAfterIndex)) {
+                lastMemberHasCallParens = true
+            }
+            lastEndOffset = close + 1
+            pos = skipWhitespaceAndContinuationsForward(text, close + 1)
+            continue
+        }
+        if (ch === '.' && !text.startsWith('...', pos)) {
+            const afterDot = skipWhitespaceAndContinuationsForward(text, pos + 1)
+            if (afterDot < text.length && text[afterDot] === '(') {
+                const close = findMatchingCloseDelimiter(text, afterDot, '(', ')')
+                if (close < 0) {
+                    break
+                }
+                sawDynamic = true
+                lastMemberHasCallParens = false
+                lastEndOffset = close + 1
+                pos = skipWhitespaceAndContinuationsForward(text, close + 1)
+                continue
+            }
+            if (afterDot < text.length && /[A-Za-z]/.test(text[afterDot])) {
+                let end = afterDot + 1
+                while (end < text.length && /[A-Za-z0-9_]/.test(text[end])) {
+                    end++
+                }
+                if (sawIndexOrCall) {
+                    sawChainedAfterIndex = true
+                }
+                lastMemberHasCallParens = false
+                lastEndOffset = end
+                pos = skipWhitespaceAndContinuationsForward(text, end)
+                continue
+            }
+            break
+        }
+        break
+    }
+
+    if (!sawDynamic && !sawChainedAfterIndex) {
+        return null
+    }
+    if (!lastMemberHasCallParens) {
+        return null
+    }
+    const endPos = sourceIndex.offsetToPosition(lastEndOffset)
+    if (isAssignmentLhs(sourceIndex, endPos)) {
+        return null
+    }
+    return {
+        kind: sawDynamic ? 'dynamic' : 'chained',
+        endOffset: lastEndOffset
+    }
 }
 
 function findMatchingCloseDelimiter (text: string, openOffset: number, openChar: string, closeChar: string, limit: number = text.length): number {
@@ -1970,11 +2060,34 @@ export async function analyzeOutgoingCalls (
             // Function-syntax `method(obj, ...)` dispatches on the first argument instance
             const viaInstance = ref.firstArgIdName != null && !recovered.isFunctionHandle && superSuffix == null
             recordResolutionOutcome(res, callRange, exprText, edgeKind, viaInstance)
+
+            // Also inspect chained/dynamic calls hanging off the return value (e.g. `getObj().doWork()`, `getObj().(m)()`)
+            if (
+                sourceIndex != null &&
+                (recovered.hasChainedAccessAfterCallOrIndex || recovered.hasDynamicMemberAccess || recovered.parseAmbiguous)
+            ) {
+                const trailing = inspectTrailingChainedOrDynamicCall(sourceIndex, lastComp.range.end)
+                if (trailing != null) {
+                    const fullRange = Range.create(callRange.start, sourceIndex.offsetToPosition(trailing.endOffset))
+                    const fullExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(callRange.start), trailing.endOffset).trim()
+                    recordUnresolvedSite(
+                        fullRange,
+                        fullExpr.length > 0 ? fullExpr : `${exprText}(...).(...)`,
+                        {
+                            issue: trailing.kind === 'dynamic' ? 'dynamic_dispatch' : 'untyped_receiver',
+                            reason: trailing.kind === 'dynamic'
+                                ? `Dynamic member invocation "${fullExpr}" on call result cannot be statically resolved.`
+                                : `Chained method invocation "${fullExpr}" on call result cannot be statically resolved.`,
+                            candidates: []
+                        }
+                    )
+                }
+            }
         }
     }
 
     // =========================================================================
-    // PASS B2: Constructor calls recorded in `codeInfo.classReferences` inside caller body
+    // PASS B2: Constructor and same-class static calls recorded in `codeInfo.classReferences`
     // =========================================================================
     for (const classRefInfo of codeInfo.classReferences.values()) {
         for (const classRef of classRefInfo.references) {
@@ -1987,13 +2100,72 @@ export async function analyzeOutgoingCalls (
             if (sourceIndex != null && isInsideImportStatement(sourceIndex, classRef.range.start)) {
                 continue
             }
+            if (sourceIndex != null && isPrecededByQuestionOrDot(sourceIndex, classRef.range.start)) {
+                continue
+            }
             const isHandle = sourceIndex != null && isPrecededByAtSign(sourceIndex, classRef.range.start)
             const isCall = sourceIndex != null && isFollowedByOpenParen(sourceIndex, classRef.range.end)
             const isDottedStatic = sourceIndex != null && isFollowedByDot(sourceIndex, classRef.range.end)
-            if (!isHandle && !isCall) {
+
+            // Same-class static method / dynamic member access (`LocalClass.staticMethod()`, `LocalClass.(m)()`)
+            if (isDottedStatic && sourceIndex != null) {
+                const recoveredStatic = recoverClassRefMember(sourceIndex, classRef)
+                if (recoveredStatic.trailingComponents.length === 0) {
+                    if (recoveredStatic.hasDynamicMemberAccess) {
+                        const trailing = inspectTrailingChainedOrDynamicCall(sourceIndex, classRef.range.end)
+                        if (trailing != null) {
+                            markHandledPos(classRef.range.start)
+                            const fullRange = Range.create(classRef.range.start, sourceIndex.offsetToPosition(trailing.endOffset))
+                            const fullExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(classRef.range.start), trailing.endOffset).trim()
+                            recordUnresolvedSite(
+                                fullRange,
+                                fullExpr.length > 0 ? fullExpr : `${classRef.name}.(...)()`,
+                                {
+                                    issue: 'dynamic_dispatch',
+                                    reason: `Dynamic static member invocation "${fullExpr}" cannot be statically resolved.`,
+                                    candidates: []
+                                }
+                            )
+                        }
+                    }
+                    continue
+                }
+                const lastMember = recoveredStatic.trailingComponents[recoveredStatic.trailingComponents.length - 1]
+                const fullRange = Range.create(classRef.range.start, lastMember.range.end)
+                const staticExpr = [classRef.name, ...recoveredStatic.trailingComponents.map(c => c.name)].join('.')
+                const staticHasParens = isFollowedByOpenParen(sourceIndex, lastMember.range.end)
+                if (!isAssignmentLhs(sourceIndex, lastMember.range.end)) {
+                    markHandledPos(classRef.range.start)
+                    const res = await session.resolveAtPosition(lastMember.range.start)
+                    if (res.status === 'resolved') {
+                        recordLocalCalls(res.locations, fullRange, staticExpr, 'direct_call', false)
+                    } else if (res.status === 'external' && res.externalTarget != null) {
+                        if (!isNonCallableExternalKind(res.externalTarget.kind)) {
+                            recordResolutionOutcome(res, fullRange, staticExpr, 'direct_call', false)
+                        }
+                    } else if (staticHasParens) {
+                        recordResolutionOutcome(res, fullRange, staticExpr, 'direct_call', false)
+                    }
+                }
+                const trailing = inspectTrailingChainedOrDynamicCall(sourceIndex, lastMember.range.end)
+                if (trailing != null) {
+                    const chainRange = Range.create(classRef.range.start, sourceIndex.offsetToPosition(trailing.endOffset))
+                    const chainExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(classRef.range.start), trailing.endOffset).trim()
+                    recordUnresolvedSite(
+                        chainRange,
+                        chainExpr.length > 0 ? chainExpr : `${staticExpr}(...).(...)`,
+                        {
+                            issue: trailing.kind === 'dynamic' ? 'dynamic_dispatch' : 'untyped_receiver',
+                            reason: `Chained or dynamic invocation "${chainExpr}" cannot be statically resolved.`,
+                            candidates: []
+                        }
+                    )
+                }
                 continue
             }
-            if (isDottedStatic) {
+
+            // Skip assignment LHS (not a constructor call)
+            if (!isHandle && !isCall && sourceIndex != null && isAssignmentLhs(sourceIndex, classRef.range.end)) {
                 continue
             }
             markHandledPos(classRef.range.start)
@@ -2003,6 +2175,26 @@ export async function analyzeOutgoingCalls (
                 ? Position.create(classRef.range.end.line, classRef.range.end.character - 1)
                 : classRef.range.start)
             recordResolutionOutcome(res, classRef.range, exprText, edgeKind, false)
+
+            // Also inspect chained/dynamic calls on the constructed instance (`MyClass().doWork()`, `MyClass().(m)()`)
+            if (isCall && sourceIndex != null) {
+                const trailing = inspectTrailingChainedOrDynamicCall(sourceIndex, classRef.range.end)
+                if (trailing != null) {
+                    const chainRange = Range.create(classRef.range.start, sourceIndex.offsetToPosition(trailing.endOffset))
+                    const chainExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(classRef.range.start), trailing.endOffset).trim()
+                    recordUnresolvedSite(
+                        chainRange,
+                        chainExpr.length > 0 ? chainExpr : `${classRef.name}().(...)`,
+                        {
+                            issue: trailing.kind === 'dynamic' ? 'dynamic_dispatch' : 'untyped_receiver',
+                            reason: trailing.kind === 'dynamic'
+                                ? `Dynamic member invocation "${chainExpr}" on constructed instance cannot be statically resolved.`
+                                : `Chained method invocation "${chainExpr}" on constructed instance cannot be statically resolved.`,
+                            candidates: []
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -2030,9 +2222,33 @@ export async function analyzeOutgoingCalls (
             const chainRange = Range.create(recovered.components[0].range.start, lastComp.range.end)
             const chainText = recovered.components.map(c => c.name).join('.')
             const hasParens = isFollowedByOpenParen(sourceIndex, lastComp.range.end)
+            const trailingChainCall = (
+                recovered.hasDynamicMemberAccess ||
+                recovered.hasChainedAccessAfterCallOrIndex ||
+                recovered.parseAmbiguous
+            )
+                ? inspectTrailingChainedOrDynamicCall(sourceIndex, lastComp.range.end)
+                : null
 
-            // C1: Bare handle-tainted variable invoked as `f(...)`
+            // C1: Bare handle-tainted variable invoked as `f(...)` or dynamic/indexed call (`obj.(m)(1)`, `arr(1).doWork()`)
             if (recovered.components.length === 1) {
+                if (trailingChainCall != null) {
+                    markHandledPos(chainRange.start)
+                    const fullRange = Range.create(chainRange.start, sourceIndex.offsetToPosition(trailingChainCall.endOffset))
+                    const fullExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(chainRange.start), trailingChainCall.endOffset).trim()
+                    recordUnresolvedSite(
+                        fullRange,
+                        fullExpr.length > 0 ? fullExpr : `${varName}.(...)()`,
+                        {
+                            issue: trailingChainCall.kind === 'dynamic' ? 'dynamic_dispatch' : 'untyped_receiver',
+                            reason: trailingChainCall.kind === 'dynamic'
+                                ? `Dynamic member invocation "${fullExpr}" cannot be statically resolved.`
+                                : `Indexed/chained member invocation "${fullExpr}" cannot be statically resolved.`,
+                            candidates: []
+                        }
+                    )
+                    continue
+                }
                 if (hasParens && handleTaintedVars.has(varName) && !isAssignmentLhs(sourceIndex, lastComp.range.end)) {
                     markHandledPos(chainRange.start)
                     if (await resolveHandle(varName, chainRange)) continue
@@ -2106,6 +2322,39 @@ export async function analyzeOutgoingCalls (
                 if (recordTypedReceiver(res, chainRange, chainText, hasParens)) {
                     markHandledPos(chainRange.start)
                 }
+                if (trailingChainCall != null) {
+                    const fullRange = Range.create(chainRange.start, sourceIndex.offsetToPosition(trailingChainCall.endOffset))
+                    const fullExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(chainRange.start), trailingChainCall.endOffset).trim()
+                    recordUnresolvedSite(
+                        fullRange,
+                        fullExpr.length > 0 ? fullExpr : `${chainText}(...).(...)`,
+                        {
+                            issue: trailingChainCall.kind === 'dynamic' ? 'dynamic_dispatch' : 'untyped_receiver',
+                            reason: trailingChainCall.kind === 'dynamic'
+                                ? `Dynamic member invocation "${fullExpr}" cannot be statically resolved.`
+                                : `Chained method invocation "${fullExpr}" cannot be statically resolved.`,
+                            candidates: []
+                        }
+                    )
+                }
+                continue
+            }
+
+            if (trailingChainCall != null) {
+                markHandledPos(chainRange.start)
+                const fullRange = Range.create(chainRange.start, sourceIndex.offsetToPosition(trailingChainCall.endOffset))
+                const fullExpr = sourceIndex.text.slice(sourceIndex.positionToOffset(chainRange.start), trailingChainCall.endOffset).trim()
+                recordUnresolvedSite(
+                    fullRange,
+                    fullExpr.length > 0 ? fullExpr : `${chainText}.(...)()`,
+                    {
+                        issue: trailingChainCall.kind === 'dynamic' ? 'dynamic_dispatch' : 'untyped_receiver',
+                        reason: trailingChainCall.kind === 'dynamic'
+                            ? `Dynamic member invocation "${fullExpr}" cannot be statically resolved.`
+                            : `Chained method invocation "${fullExpr}" cannot be statically resolved.`,
+                        candidates: []
+                    }
+                )
                 continue
             }
 

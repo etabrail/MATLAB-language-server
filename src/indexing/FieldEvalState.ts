@@ -320,7 +320,7 @@ function proveExactScalarStructNode (graph: VersionGraph, rootId: VersionId, pro
                 proven.add(id)
                 break
             case 'copy':
-                if (node.from.size === 0) {
+                if (node.nonScalarReplica === true || node.from.size === 0) {
                     return false
                 }
                 visiting.add(id)
@@ -347,6 +347,7 @@ function proveExactScalarStructNode (graph: VersionGraph, rootId: VersionId, pro
             case 'write':
                 // Only ordinary dotted writes preserve scalarity of an already-proven scalar struct.
                 if (
+                    node.nonScalarReplica === true ||
                     (node.occurrence.syntaxKind !== 'dotted_write' && node.occurrence.syntaxKind !== 'helper_write') ||
                     node.prev.size === 0
                 ) {
@@ -947,7 +948,7 @@ export class ScopeExecutionState {
                 } else if (item.kind === 'loop' && item.loopKind === 'for') {
                     collectVarMentionsInStmts([{ ...item, body: [] }], reads)
                 } else collectVarMentionsInStmts([item], reads)
-                const prior = [...reads].filter(v => written.has(v) && !fresh.has(v))
+                const prior = [...reads].filter(v => (written.has(v) && !fresh.has(v)) || carried.has(v))
                 for (const name of prior) carried.add(name)
                 if (item.kind === 'branch') {
                     const arms = item.branches.map(b => visit(b.body, new Set(fresh)))
@@ -973,7 +974,7 @@ export class ScopeExecutionState {
                 for (const target of item.kind === 'assign' ? [item.lhs] : item.targets) {
                     const v = target.kind === 'var' ? target.name : 'rootName' in target ? target.rootName : undefined
                     if (v == null) continue
-                    if (!prior.includes(v) && isTrackableLocalVar(this.sc, v) &&
+                    if (prior.length === 0 && !carried.has(v) && isTrackableLocalVar(this.sc, v) &&
                         (target.kind === 'var' || (target.kind === 'dotted' && fresh.has(v)))) {
                         fresh.add(v)
                         locals.add(v)
@@ -985,7 +986,14 @@ export class ScopeExecutionState {
             }
             return fresh
         }
-        visit(stmt.body, new Set([stmt.loopVar]))
+        // Propagate carried dependencies transitively across statements (e.g. `y = x; x = s; s = next(s)`).
+        const maxPasses = written.size + 2
+        for (let pass = 0; pass < maxPasses; pass++) {
+            const prevCarriedSize = carried.size
+            locals.clear()
+            visit(stmt.body, new Set([stmt.loopVar]))
+            if (carried.size === prevCarriedSize) break
+        }
         for (const v of carried) locals.delete(v)
         // A straight-line sweep can overwrite a member and then publish
         // a fresh cell. Reject a dependency on any prior iteration, including
@@ -1176,21 +1184,39 @@ export class ScopeExecutionState {
                         }
                         return { kind: 'always_throws' }
                     }
-                    // MATLAB iterates over columns. Every column of a literal of
-                    // primitives has the same layout for brace indexing.
-                    if (expr.kind === 'cell_literal' && expr.dimensions != null && expr.dimensions.columns > 0 &&
-                        iterGraph.cellLayout(headerVs)?.slots.every(slot => slot.size === 0) === true) {
-                        const scalar = iterGraph.addNode({
-                            kind: 'unknown',
-                            id: iterGraph.allocId('column'),
-                            uri: this.sc.uri,
-                            range: expr.range,
-                            originClass: 'aggregate_element',
-                            inputVersions: new Set(),
-                            reason: 'Primitive cell column.',
-                            cell: { rows: expr.dimensions.rows, columns: 1, slots: Array.from({ length: expr.dimensions.rows }, () => new Set()) }
-                        })
-                        return { kind: 'exact', count: expr.dimensions.columns, canThrow: false, scalarValue: new Set([scalar]) }
+                    // MATLAB iterates over columns. Bind each column of a rectangular cell literal
+                    // to its exact 1-column cell node so struct slots and cell-ness are never discarded.
+                    if (expr.kind === 'cell_literal') {
+                        const layout = iterGraph.cellLayout(headerVs)
+                        if (expr.dimensions != null && expr.dimensions.columns > 0 && layout != null &&
+                            layout.columns === expr.dimensions.columns && layout.rows === expr.dimensions.rows) {
+                            const columnValues: VersionSet[] = []
+                            for (let c = 0; c < layout.columns; c++) {
+                                const colSlots: VersionSet[] = []
+                                for (let r = 0; r < layout.rows; r++) {
+                                    colSlots.push(layout.slots[r * layout.columns + c] ?? new Set())
+                                }
+                                const colInput = unionSets(...colSlots)
+                                const colNode = iterGraph.addNode({
+                                    kind: 'unknown',
+                                    id: iterGraph.allocId('column'),
+                                    uri: this.sc.uri,
+                                    range: expr.range,
+                                    originClass: 'aggregate_element',
+                                    inputVersions: colInput,
+                                    reason: colInput.size > 0 ? 'Cell literal column.' : 'Primitive cell column.',
+                                    cell: { rows: layout.rows, columns: 1, slots: colSlots }
+                                })
+                                columnValues.push(new Set([colNode]))
+                            }
+                            return { kind: 'exact', count: layout.columns, canThrow: false, columnValues, unmodeledInput: headerVs }
+                        }
+                        if (expr.dimensions != null && expr.dimensions.columns === 0) {
+                            return { kind: 'known_empty', canThrow: false }
+                        }
+                        if (headerVs.size > 0) {
+                            return { kind: 'unknown', canThrow: false, unmodeledInput: headerVs }
+                        }
                     }
                     if (facts.count.kind === 'exact') {
                         if (facts.count.value === 0) {
@@ -1199,6 +1225,15 @@ export class ScopeExecutionState {
                                 canThrow: false,
                                 emptyNumeric: isEmptyNumericLiteralExpr(expr) || (expr.kind === 'composite' && expr.integerRange != null)
                             }
+                        }
+                        if (headerVs.size > 0) {
+                            if (facts.count.value === 1) {
+                                const exactScalar = resolveExactScalarStructValue(iterGraph, headerVs)
+                                if (exactScalar != null) {
+                                    return { kind: 'exact', count: 1, canThrow: false, scalarValue: exactScalar }
+                                }
+                            }
+                            return { kind: 'unknown', canThrow: false, unmodeledInput: headerVs }
                         }
                         return { kind: 'exact', count: facts.count.value, canThrow: false }
                     }
@@ -1241,13 +1276,17 @@ export class ScopeExecutionState {
                 },
                 hasEnvChanged: (prevEnv, nextEnv) =>
                     this.hasLoopEnvChanged(prevEnv, nextEnv, runtime.computeEnvVarSig),
-                onUnrollBudgetExceeded: (preLoopEnv, exitEnv) => {
+                onUnrollBudgetExceeded: (preLoopEnv, exitEnvs) => {
                     const touchedVars = new Set<string>()
                     collectVarMentionsInStmts(stmt.body, touchedVars)
                     collectWrittenVarsInStmts(stmt.body, touchedVars)
                     const budgetReason = `Static loop unrolling exceeded aggregate budget (${MAX_SCOPE_UNROLL_STEPS} per scope / ${MAX_WORKSPACE_UNROLL_STEPS} per workspace pass); fell back to conservative loop analysis.`
                     for (const v of touchedVars) {
-                        const vs = unionSets(preLoopEnv.getVersions(v) ?? new Set<VersionId>(), exitEnv.getVersions(v) ?? new Set<VersionId>())
+                        const sets: VersionSet[] = [preLoopEnv.getVersions(v) ?? new Set<VersionId>()]
+                        for (const exitEnv of exitEnvs) {
+                            sets.push(exitEnv.getVersions(v) ?? new Set<VersionId>())
+                        }
+                        const vs = unionSets(...sets)
                         if (vs.size > 0) {
                             iterGraph.addTaint(vs, {
                                 uri: this.sc.uri,
@@ -1261,33 +1300,40 @@ export class ScopeExecutionState {
                         }
                     }
                 },
-                onNonConverged: (preLoopEnv, exitEnv) => {
+                onNonConverged: (preLoopEnv, exitEnvs) => {
                     const local = this.iterationLocals(stmt)
-                    const allVars = new Set<string>([...preLoopEnv.versionKeys(), ...exitEnv.versionKeys()])
+                    const allVars = new Set<string>(preLoopEnv.versionKeys())
+                    for (const exitEnv of exitEnvs) {
+                        for (const v of exitEnv.versionKeys()) allVars.add(v)
+                    }
                     for (const v of allVars) {
                         if (local.has(v)) continue
                         const preVs = preLoopEnv.getVersions(v)
-                        const postVs = exitEnv.getVersions(v)
                         const preEmpty = preVs == null || preVs.size === 0
-                        const postEmpty = postVs == null || postVs.size === 0
-                        if ((preEmpty && postEmpty) || (preVs != null && postVs != null && (preVs === postVs || setsEqual(preVs, postVs)))) {
-                            continue
-                        }
-                        const preSig = runtime.computeEnvVarSig(preVs).sig
-                        const postSig = runtime.computeEnvVarSig(postVs).sig
-                        if (preSig !== postSig) {
-                            const vs = exitEnv.getVersions(v)
-                            if (vs != null && vs.size > 0) {
-                                iterGraph.addTaint(vs, {
-                                    uri: this.sc.uri,
-                                    range: stmt.range,
-                                    expression: v,
-                                    pathScope: this.loopWriteScope(stmt, v),
-                                    kind: 'loop_carried_taint',
-                                    role: 'all',
-                                    reason: `Loop-carried struct value "${v}" did not converge within ${ScopeExecutionState.MAX_LOOP_ITERS} iterations.`
-                                })
+                        const preRes = runtime.computeEnvVarSig(preVs)
+                        const toTaint = new Set<VersionId>()
+                        for (const exitEnv of exitEnvs) {
+                            const postVs = exitEnv.getVersions(v)
+                            const postEmpty = postVs == null || postVs.size === 0
+                            if (postEmpty) continue
+                            if (!preEmpty && (preVs === postVs || setsEqual(preVs, postVs)) && !preRes.truncated) {
+                                continue
                             }
+                            const postRes = runtime.computeEnvVarSig(postVs)
+                            if (preRes.sig !== postRes.sig || preRes.truncated || postRes.truncated) {
+                                for (const id of postVs) toTaint.add(id)
+                            }
+                        }
+                        if (toTaint.size > 0) {
+                            iterGraph.addTaint(toTaint, {
+                                uri: this.sc.uri,
+                                range: stmt.range,
+                                expression: v,
+                                pathScope: this.loopWriteScope(stmt, v),
+                                kind: 'loop_carried_taint',
+                                role: 'all',
+                                reason: `Loop-carried struct value "${v}" did not converge within ${ScopeExecutionState.MAX_LOOP_ITERS} iterations.`
+                            })
                         }
                     }
                 },

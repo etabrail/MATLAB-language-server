@@ -193,6 +193,29 @@ export function hasNestedMutationOfVar (fnScope: MatlabFunctionScopeInfo, varNam
     return false
 }
 
+export function hasNestedReferenceOfVar (fnScope: MatlabFunctionScopeInfo, varName: string): boolean {
+    for (const nestedInfo of fnScope.functionScopes.values()) {
+        const nestedScope = nestedInfo.functionScopeInfo
+        if (nestedScope == null) {
+            continue
+        }
+        if (functionScopeHasShadowingDeclaration(nestedScope, varName, true)) {
+            continue
+        }
+        if (nestedScope.variables.has(varName)) {
+            return true
+        }
+        if (hasNestedReferenceOfVar(nestedScope, varName)) {
+            return true
+        }
+    }
+    return false
+}
+
+export function isNestedScopeShadowingVar (fnScope: MatlabFunctionScopeInfo, varName: string): boolean {
+    return functionScopeHasShadowingDeclaration(fnScope, varName, true)
+}
+
 export function hasScopeDynamicTaint (scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo): boolean {
     for (const builtinName of SCOPE_TAINT_BUILTINS) {
         if (scope.functionOrUnboundReferences.has(builtinName)) {
@@ -818,9 +841,14 @@ async function resolveMonomorphicCallReturnClass (
         if (clsHit.kind !== 'not_found') {
             return clsHit
         }
-        // Static method `ClassName.staticFactory(...)`
         const parts = qualifiedExpr.split('.')
         if (parts.length >= 2) {
+            // In MATLAB, package namespace function `+Class/member.m` outranks `@Class` static method `Class.member`.
+            const fnHit = await tryResolveWorkspaceFn(qualifiedExpr)
+            if (fnHit != null) {
+                return await resolveOutputTypeOfFn(fnHit.fnScope, fnHit.uri, fnHit.codeInfo, fnHit.sourceIndex)
+            }
+            // Static method `ClassName.staticFactory(...)`
             const classExpr = parts.slice(0, -1).join('.')
             const memberName = parts[parts.length - 1]
             const ownerCls = await resolveClassByName(classExpr, canonicalUri, undefined, deps)
@@ -852,67 +880,13 @@ async function resolveMonomorphicCallReturnClass (
                 return { kind: 'not_found' }
             }
         }
-        // Package-qualified workspace function (always monomorphic in MATLAB)
-        if (parts.length >= 2) {
-            const fnHit = await tryResolveWorkspaceFn(qualifiedExpr)
-            if (fnHit != null) {
-                return await resolveOutputTypeOfFn(fnHit.fnScope, fnHit.uri, fnHit.codeInfo, fnHit.sourceIndex)
-            }
-        }
         return { kind: 'not_found' }
     }
 
-    // Step 2 (MATLAB R2019b+): Exact `import pkg.Sym` outranks nested, local, wildcard, private, and bare symbols
-    const exact = activeImports?.exactByAlias.get(rawParts[0])
-    if (exact != null) {
-        const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
-        return await resolveQualifiedSymbolExpr(expanded)
-    }
-
-    // Step 3 & 4: Nested functions, then local / same-file primary functions
-    if (!rawExpr.includes('.')) {
-        const searchScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
-            ownerScope,
-            ...[...ownerCtx.parentFunctionScopes].reverse()
-        ]
-        for (const sc of searchScopes) {
-            const nested = sc.functionScopes.get(rawExpr)
-            if (nested?.functionScopeInfo != null) {
-                const nestedCtx = ownedScopes.find(s => s.scope === nested.functionScopeInfo)
-                return await resolveOutputTypeOfFn(
-                    nested.functionScopeInfo,
-                    canonicalUri,
-                    codeInfo,
-                    sourceIndex,
-                    nestedCtx?.importTable.getScopeImports()
-                )
-            }
+    const resolveWildcardImports = async (): Promise<ResolvedClassHandle | null> => {
+        if (activeImports == null || activeImports.wildcardPrefixes.length === 0) {
+            return null
         }
-        const localFn = codeInfo.globalScopeInfo.functionScopes.get(rawExpr)
-        if (localFn?.functionScopeInfo != null && !localFn.isMethod) {
-            if (localFn.isPublic) {
-                // Inside a packaged file (`+pkg/foo.m`), bare `foo(...)` does not call the same-file
-                // primary directly; fail closed rather than falling through to unrelated top-level `foo.m`.
-                // Inside a top-level file, bare `foo(arg)` may still dispatch to an object method on `arg`.
-                if (codeInfo.package.length > 0 || !isNonObjectCallArgs) {
-                    return { kind: 'not_found' }
-                }
-            }
-            const localCtx = ownedScopes.find(s => s.scope === localFn.functionScopeInfo)
-            return await resolveOutputTypeOfFn(
-                localFn.functionScopeInfo,
-                canonicalUri,
-                codeInfo,
-                sourceIndex,
-                localCtx?.importTable.getScopeImports()
-            )
-        }
-    }
-
-    // Step 5 (MATLAB R2019b+): Wildcard `import pkg.*` outranks `private/` and bare workspace symbols.
-    // Count ANY resolved match (including external, `.p`/`.mex`, class, or failed/skipped workspace files)
-    // so external/unindexed wildcard hits block fallback to shadowed `private/` or bare workspace symbols.
-    if (activeImports != null && activeImports.wildcardPrefixes.length > 0) {
         const wildcardHits = new Map<string, { readonly label: string, readonly resolved: ResolvedClassHandle }>()
         for (const prefix of activeImports.wildcardPrefixes) {
             const cand = `${prefix}.${rawExpr}`
@@ -968,6 +942,92 @@ async function resolveMonomorphicCallReturnClass (
         if (wildcardHits.size === 1) {
             const only = Array.from(wildcardHits.values())[0]
             return only != null ? only.resolved : { kind: 'not_found' }
+        }
+        return null
+    }
+
+    const inheritNestedImports = deps.inheritNestedImports ?? true
+    const searchScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
+        ownerScope,
+        ...[...ownerCtx.parentFunctionScopes].reverse()
+    ]
+
+    // In R2019b+, walk enclosing frames innermost-first so a direct nested function inside an
+    // inner frame outranks an exact `import` inherited from an enclosing outer frame.
+    if (inheritNestedImports && !rawExpr.includes('.') && ownerScope instanceof MatlabFunctionScopeInfo) {
+        const ownExact = ownerCtx.importTable.getOwnExactByAlias().get(rawParts[0])
+        if (ownExact != null) {
+            return await resolveQualifiedSymbolExpr(ownExact)
+        }
+        const directNested = ownerScope.functionScopes.get(rawExpr)
+        if (directNested?.functionScopeInfo != null) {
+            const nestedCtx = ownedScopes.find(s => s.scope === directNested.functionScopeInfo)
+            return await resolveOutputTypeOfFn(
+                directNested.functionScopeInfo,
+                canonicalUri,
+                codeInfo,
+                sourceIndex,
+                nestedCtx?.importTable.getScopeImports()
+            )
+        }
+    }
+
+    // Step 2: Exact `import pkg.Sym`
+    const exact = activeImports?.exactByAlias.get(rawParts[0])
+    if (exact != null) {
+        const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
+        return await resolveQualifiedSymbolExpr(expanded)
+    }
+
+    // Pre-R2019b: wildcard imports outrank nested and local functions
+    if (!inheritNestedImports) {
+        const preR19bWildcard = await resolveWildcardImports()
+        if (preR19bWildcard != null) {
+            return preR19bWildcard
+        }
+    }
+
+    // Step 3 & 4: Nested functions, then local / same-file primary functions
+    if (!rawExpr.includes('.')) {
+        for (const sc of searchScopes) {
+            const nested = sc.functionScopes.get(rawExpr)
+            if (nested?.functionScopeInfo != null) {
+                const nestedCtx = ownedScopes.find(s => s.scope === nested.functionScopeInfo)
+                return await resolveOutputTypeOfFn(
+                    nested.functionScopeInfo,
+                    canonicalUri,
+                    codeInfo,
+                    sourceIndex,
+                    nestedCtx?.importTable.getScopeImports()
+                )
+            }
+        }
+        const localFn = codeInfo.globalScopeInfo.functionScopes.get(rawExpr)
+        if (localFn?.functionScopeInfo != null && !localFn.isMethod) {
+            if (localFn.isPublic) {
+                // Inside a packaged file (`+pkg/foo.m`), bare `foo(...)` does not call the same-file
+                // primary directly; fail closed rather than falling through to unrelated top-level `foo.m`.
+                // Inside a top-level file, bare `foo(arg)` may still dispatch to an object method on `arg`.
+                if (codeInfo.package.length > 0 || !isNonObjectCallArgs) {
+                    return { kind: 'not_found' }
+                }
+            }
+            const localCtx = ownedScopes.find(s => s.scope === localFn.functionScopeInfo)
+            return await resolveOutputTypeOfFn(
+                localFn.functionScopeInfo,
+                canonicalUri,
+                codeInfo,
+                sourceIndex,
+                localCtx?.importTable.getScopeImports()
+            )
+        }
+    }
+
+    // Step 5 (MATLAB R2019b+): Wildcard `import pkg.*` outranks `private/` and bare workspace symbols.
+    if (inheritNestedImports) {
+        const r19bWildcard = await resolveWildcardImports()
+        if (r19bWildcard != null) {
+            return r19bWildcard
         }
     }
 

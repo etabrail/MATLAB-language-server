@@ -57,7 +57,19 @@ export class CacheTupleFacts {
 
     record (expr: FieldExpr, locals: Map<string, FieldExpr>, builtin: (name: string) => boolean): void {
         if (expr.kind === 'cell_literal' && expr.dimensions != null) {
-            if (expr.elements.some(e => e.kind === 'indexed_access' && e.indexKind === 'brace')) return
+            const mayExpandList = (e: FieldExpr): boolean => {
+                if (e.kind === 'dotted_access' || e.kind === 'dynamic_field') {
+                    return true
+                }
+                if (e.kind === 'indexed_access') {
+                    if (e.indexKind === 'brace') return true
+                    return e.trailingSegments.some(seg =>
+                        seg.kind === 'static' || seg.kind === 'dynamic' || seg.indexKind === 'brace'
+                    )
+                }
+                return false
+            }
+            if (expr.elements.some(mayExpandList)) return
             const { rows, columns } = expr.dimensions
             const parts = expr.elements.map((_, i) => encode(this.atoms.get(expr.elements[(i % rows) * columns + Math.floor(i / rows)])))
             this.tuples.set(expr, parts)
@@ -83,7 +95,10 @@ export class CacheTupleFacts {
             if (expr.numericText != null) {
                 if (expr.numericText === 'Inf') return scalar(Infinity)
                 const token = expr.numericText.replace(/[dD]/, 'e')
-                return scalar(Number(token.replace(/[ij]$/i, '')), /[ij]$/i.test(token))
+                const isImagToken = /[ij]$/i.test(token)
+                const value = Number(token.replace(/[ij]$/i, ''))
+                // In MATLAB, 0i simplifies to real double 0 (isreal(0i) === true).
+                return scalar(value, isImagToken && value !== 0)
             }
             if (expr.stringValue != null) {
                 const char = expr.quoteStyle === 'single'

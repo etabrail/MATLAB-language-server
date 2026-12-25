@@ -625,6 +625,18 @@ export default class WorkspaceIndexer {
         this.classFolderErrorsByKey.clear()
         this.currentState = 'idle'
         this.currentError = undefined
+        const activeToken = this.activeBarrierToken
+        if (activeToken != null && !activeToken.cancelled) {
+            activeToken.cancelled = true
+            activeToken.reason = 'MATLAB disconnected.'
+            activeToken.cancelledState = this.getState()
+            for (const listener of Array.from(activeToken.onCancel)) {
+                listener(activeToken.reason)
+            }
+            activeToken.onCancel.clear()
+        }
+        this.activeBarrierToken = null
+        this.activeIndexPromise = null
     }
 
     /**
@@ -940,9 +952,7 @@ export default class WorkspaceIndexer {
         }
         this.mutationEpoch++
         this.reconcileSingleEntry(event.canonicalKey)
-        if (this.currentState === 'complete' || this.currentState === 'partial') {
-            this.recomputeSettledStatus()
-        }
+        this.reconcileEligibleOpenEntries()
     }
 
     /**
@@ -1013,6 +1023,7 @@ export default class WorkspaceIndexer {
                 this.needsReindex = true
             }
 
+            this.reconcileEligibleOpenEntries()
             if (this.currentState === 'complete' || this.currentState === 'partial') {
                 this.recomputeSettledStatus()
             }
@@ -1083,9 +1094,13 @@ export default class WorkspaceIndexer {
     private handleWorkspaceFoldersChanged (event: WorkspaceFoldersChangeEvent): Promise<void> {
         this.mutationEpoch++
         const mutation = (async () => {
-            this.epoch++
+            const folderEpoch = ++this.epoch
 
             const currentFolders = await ClientConnection.getConnection().workspace.getWorkspaceFolders()
+            if (this.epoch !== folderEpoch) {
+                this.needsReindex = true
+                return
+            }
             const remainingUris = (currentFolders ?? []).map(f => f.uri)
             this.cachedWorkspaceFolderUris = remainingUris
 
@@ -1248,9 +1263,7 @@ export default class WorkspaceIndexer {
         for (let idx = 0; idx < params.changes.length; idx++) {
             const change = params.changes[idx]
             if (change.type === FileChangeType.Deleted) {
-                if (this.currentState === 'complete' || this.currentState === 'partial') {
-                    this.recomputeSettledStatus()
-                }
+                this.reconcileEligibleOpenEntries()
                 continue
             }
 
@@ -1282,6 +1295,10 @@ export default class WorkspaceIndexer {
                 isPathWithinFolder(canonicalUri, folderUri)
             )
             if (!isInWorkspace || ignoreMatcher.isFileIgnored(canonicalUri)) {
+                const preToken = preInvalidatedTokens.get(canonicalKey)
+                if (preToken != null) {
+                    this.fileInfoIndex.deleteFileIfTokenMatches(canonicalUri, preToken)
+                }
                 continue
             }
 
@@ -1295,9 +1312,7 @@ export default class WorkspaceIndexer {
             if (diskToken == null) {
                 // Document is open; open buffer remains authoritative — mirror its live status
                 this.reconcileSingleEntry(canonicalKey)
-                if (this.currentState === 'complete' || this.currentState === 'partial') {
-                    this.recomputeSettledStatus()
-                }
+                this.reconcileEligibleOpenEntries()
                 continue
             }
 
@@ -1309,7 +1324,6 @@ export default class WorkspaceIndexer {
                 if (res.status === 'ok') {
                     this.failedFilesByKey.delete(canonicalKey)
                     this.skippedFilesByKey.delete(canonicalKey)
-                    this.reconcileEligibleOpenEntries()
                 } else if (res.status === 'skippedSizeLimit') {
                     this.failedFilesByKey.delete(canonicalKey)
                     this.skippedFilesByKey.set(canonicalKey, canonicalUri)
@@ -1325,6 +1339,7 @@ export default class WorkspaceIndexer {
                     this.failedFilesByKey.set(canonicalKey, canonicalUri)
                     this.needsReindex = true
                 }
+                this.reconcileEligibleOpenEntries()
                 this.recomputeSettledStatus()
             } else {
                 this.needsReindex = true
@@ -1587,7 +1602,7 @@ export default class WorkspaceIndexer {
             } else if (entry.status === 'skippedSizeLimit') {
                 this.failedFilesByKey.delete(canonicalKey)
                 this.skippedFilesByKey.set(canonicalKey, entry.uri)
-            } else if (entry.status === 'error') {
+            } else {
                 this.skippedFilesByKey.delete(canonicalKey)
                 this.failedFilesByKey.set(canonicalKey, entry.uri)
             }

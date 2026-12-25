@@ -295,9 +295,14 @@ function normalizeRawSectionName (rawName: unknown): string {
 }
 
 function convertSectionInfo (rawSectionInfo: RawSectionInfo): SectionInfo {
+    const range = convertRange(rawSectionInfo.range)
+    const normalized = normalizeRawSectionName(rawSectionInfo.name)
+    const name = (rawSectionInfo.isExplicit && normalized.length === 0)
+        ? `Section (line ${range.start.line + 1})`
+        : normalized
     return {
-        name: normalizeRawSectionName(rawSectionInfo.name),
-        range: convertRange(rawSectionInfo.range),
+        name,
+        range,
         isExplicit: rawSectionInfo.isExplicit
     }
 }
@@ -379,6 +384,7 @@ class FileInfoIndex {
         const entry = this.getOrCreateEntry(uri, 'open')
         entry.lifecycleState = 'open'
         entry.openVersion = version
+        entry.indexedOpenVersion = undefined
         entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
         this.contentRevision++
@@ -509,9 +515,18 @@ class FileInfoIndex {
 
         if (nextClassKey != null) {
             const existingAggregate = this.classAggregatesByClassdefKey.get(nextClassKey)
-            const candidateContributions = new Map<string, ClassFileContribution>(
-                existingAggregate?.contributions ?? []
-            )
+            const candidateContributions = new Map<string, ClassFileContribution>()
+            if (existingAggregate != null) {
+                for (const [memberKey, contribution] of existingAggregate.contributions.entries()) {
+                    if (memberKey === canonicalKey) {
+                        continue
+                    }
+                    const memberEntry = this.entriesByKey.get(memberKey)
+                    if (memberEntry != null && memberEntry.generation === contribution.generation) {
+                        candidateContributions.set(memberKey, contribution)
+                    }
+                }
+            }
             candidateContributions.set(canonicalKey, {
                 canonicalKey,
                 uri: canonicalUri,
@@ -579,9 +594,9 @@ class FileInfoIndex {
             })
             for (const [memberKey, parsed] of nextCodeInfos.entries()) {
                 const memberEntry = this.entriesByKey.get(memberKey)
-                if (memberEntry != null) {
-                    const contribution = candidateContributions.get(memberKey)
-                    if (contribution != null && memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
+                const contribution = candidateContributions.get(memberKey)
+                if (memberEntry != null && contribution != null && memberEntry.generation === contribution.generation) {
+                    if (memberEntry.rawByteSha256 == null) {
                         memberEntry.rawByteSha256 = contribution.rawByteSha256
                     }
                     memberEntry.codeInfo = parsed
@@ -1091,18 +1106,31 @@ class FileInfoIndex {
             return
         }
 
-        const { nextClassInfo, nextCodeInfos } = this.buildClassAggregate(candidateContributions)
+        const filteredContributions = new Map<string, ClassFileContribution>()
+        for (const [memberKey, contribution] of candidateContributions.entries()) {
+            const memberEntry = this.entriesByKey.get(memberKey)
+            if (memberEntry != null && memberEntry.generation === contribution.generation) {
+                filteredContributions.set(memberKey, contribution)
+            }
+        }
+        if (filteredContributions.size === 0) {
+            this.classAggregatesByClassdefKey.delete(classKey)
+            this.contentRevision++
+            return
+        }
+
+        const { nextClassInfo, nextCodeInfos } = this.buildClassAggregate(filteredContributions)
 
         this.classAggregatesByClassdefKey.set(classKey, {
             classInfo: nextClassInfo,
-            contributions: candidateContributions,
+            contributions: filteredContributions,
             invalidated: false
         })
         for (const [memberKey, parsed] of nextCodeInfos.entries()) {
             const memberEntry = this.entriesByKey.get(memberKey)
-            if (memberEntry != null) {
-                const contribution = candidateContributions.get(memberKey)
-                if (contribution != null && memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
+            const contribution = filteredContributions.get(memberKey)
+            if (memberEntry != null && contribution != null && memberEntry.generation === contribution.generation) {
+                if (memberEntry.rawByteSha256 == null) {
                     memberEntry.rawByteSha256 = contribution.rawByteSha256
                 }
                 memberEntry.codeInfo = parsed
@@ -1171,14 +1199,22 @@ export class MatlabGlobalScopeInfo {
     }
 
     private parseFunctions (rawFunctionScopes: FunctionDefinition[], associatedClassInfo?: MatlabClassInfo): void {
+        const uriBaseName = this.codeInfo.uri.split('/').pop() ?? ''
+        const fileStem = uriBaseName.replace(/\.m$/i, '')
+
         rawFunctionScopes.forEach((rawFunctionInfo, index) => {
             let parsedFunc: MatlabFunctionInfo
 
             // If this is the first function in a non-classdef file in a class folder,
-            // add its info to the associated class so that the class info will hold
-            // info about all the class's methods, even those outside the classdef file
+            // attach it to the associated class only when its filename matches the method name
+            // (MATLAB dispatches @Class files by filename) and keep a file-local MatlabFunctionInfo
+            // whenever the class already owns a concrete implementation from another file.
             if (index === 0 && associatedClassInfo != null && this.classScope == null) {
-                parsedFunc = associatedClassInfo.addMethodInfo(rawFunctionInfo, this)
+                const fnName = rawFunctionInfo.declarationNameId.name
+                const stemMatches = fileStem.length === 0 || fileStem === fnName
+                parsedFunc = stemMatches
+                    ? associatedClassInfo.addMethodInfo(rawFunctionInfo, this)
+                    : new MatlabFunctionInfo(rawFunctionInfo, this, true)
             } else {
                 parsedFunc = new MatlabFunctionInfo(rawFunctionInfo, this)
             }
@@ -1338,6 +1374,11 @@ export class MatlabClassInfo {
         let methodInfo: MatlabFunctionInfo | undefined = this.functionScopes.get(methodName)
 
         if (methodInfo != null) {
+            if (methodInfo.functionScopeInfo != null && !rawFunctionInfo.isPrototype) {
+                // Preserve the existing class method body while returning a file-local function info
+                // so the duplicate file's globalScopeInfo keeps its own AST ranges and URI ownership.
+                return new MatlabFunctionInfo(rawFunctionInfo, parentScope, true)
+            }
             methodInfo.addAdditionalInfo(rawFunctionInfo, parentScope)
         } else {
             methodInfo = new MatlabFunctionInfo(rawFunctionInfo, parentScope, true)

@@ -1588,11 +1588,22 @@ export default class MatlabNavigationSession {
             }
             targetEntityId = id
         } else if (attemptOutcome.kind !== 'noPositionTarget' && attemptOutcome.targetDeclarations.length > 0) {
-            const ids = addDeclarationEntities(builder, attemptOutcome.targetDeclarations, tracker, { primaryOnly: true })
-            if (ids == null) {
-                throw new UnverifiedResultError(`Reference target lacks committed source evidence for: ${builder.getMissingSourceUris().join(', ')}.`)
+            const wsConfig = attemptOutcome.kind === 'unsupported'
+                ? await ConfigurationManager.getConfiguration()
+                : undefined
+            const shouldMaterializeTarget = attemptOutcome.kind !== 'unsupported' ||
+                attemptOutcome.targetDeclarations.every(loc => {
+                    const declKey = canonicalFileKey(loc.uri)
+                    const entry = tracker.getEntryByCanonicalKey(declKey)
+                    return entry != null && wsConfig != null && workspaceIndexer.isUriEligibleForWorkspace(loc.uri, wsConfig)
+                })
+            if (shouldMaterializeTarget) {
+                const ids = addDeclarationEntities(builder, attemptOutcome.targetDeclarations, tracker, { primaryOnly: true })
+                if (ids == null) {
+                    throw new UnverifiedResultError(`Reference target lacks committed source evidence for: ${builder.getMissingSourceUris().join(', ')}.`)
+                }
+                targetEntityId = ids[0]
             }
-            targetEntityId = ids[0]
         }
 
         if (attemptOutcome.kind === 'noPositionTarget') {

@@ -57,10 +57,19 @@ function result = checkSymbolCollisions (candidates, contextDirs)
                     currentDir = pwd();
                 end
 
-                rawWhich = which(cand, '-all');
+                [rawWhich, existCode] = matlabls.handlers.refactoring.probeSingleSymbolCollision(cand);
                 entries = normalizeWhichOutput(rawWhich);
+                if strcmp(cand, 'matlabls__probeCand__') || strcmp(cand, 'matlabls__whichRaw__') || strcmp(cand, 'matlabls__existCode__')
+                    entries = entries(~strcmp(entries, 'variable'));
+                    existCode = double(exist(cand, 'file'));
+                    if existCode == 0
+                        existCode = double(exist(cand, 'builtin'));
+                    end
+                    if existCode == 0
+                        existCode = double(exist(cand, 'class'));
+                    end
+                end
                 isBuiltin = (exist(cand, 'builtin') == 5);
-                existCode = double(exist(cand));
 
                 hasSimulink = false;
                 if hasBdIsLoaded && ~contains(cand, '.')

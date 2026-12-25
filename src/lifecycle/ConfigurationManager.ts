@@ -109,8 +109,10 @@ function cloneSettings (settings: Settings): Settings {
 }
 
 export class ConfigurationManager {
+    private readonly baseSettings: Settings
     private readonly settings: Settings
     private hasFetchedInitialConfiguration = false
+    private configUpdateQueue: Promise<void> = Promise.resolve()
 
     // Holds additional command line arguments that are not part of the configuration
     private readonly additionalArguments: CliArguments
@@ -123,7 +125,7 @@ export class ConfigurationManager {
     constructor () {
         const cliArgs = getCliArgs()
 
-        this.settings = {
+        this.baseSettings = {
             installPath: cliArgs[Argument.MatlabInstallationPath] ?? DEFAULT_SETTINGS.installPath,
             matlabConnectionTiming: cliArgs[Argument.MatlabConnectionTiming] as ConnectionTiming ?? DEFAULT_SETTINGS.matlabConnectionTiming,
             indexWorkspace: cliArgs[Argument.ShouldIndexWorkspace] ?? DEFAULT_SETTINGS.indexWorkspace,
@@ -136,6 +138,7 @@ export class ConfigurationManager {
             prewarmGraphics: DEFAULT_SETTINGS.prewarmGraphics,
             defaultEditor: DEFAULT_SETTINGS.defaultEditor
         }
+        this.settings = cloneSettings(this.baseSettings)
 
         this.additionalArguments = {
             [Argument.MatlabLaunchCommandArguments]: cliArgs[Argument.MatlabLaunchCommandArguments] ?? '',
@@ -189,10 +192,22 @@ export class ConfigurationManager {
      */
     async getConfiguration (): Promise<Settings> {
         if (this.hasConfigurationCapability && !this.hasFetchedInitialConfiguration) {
-            await this.fetchConfiguration()
+            await this.enqueueConfigUpdate(async () => {
+                if (!this.hasFetchedInitialConfiguration) {
+                    await this.fetchConfiguration()
+                }
+            })
+        } else {
+            await this.configUpdateQueue
         }
 
         return this.settings
+    }
+
+    private enqueueConfigUpdate (operation: () => Promise<void>): Promise<void> {
+        const next = this.configUpdateQueue.then(operation, operation)
+        this.configUpdateQueue = next.catch(() => undefined)
+        return next
     }
 
     /**
@@ -209,11 +224,27 @@ export class ConfigurationManager {
 
     private applyRawConfiguration (rawConfig: Partial<Settings> | null | undefined): void {
         const config = rawConfig ?? {}
-        Object.assign(this.settings, config)
-        // Explicitly reset collection/optional fields so removed entries are not retained by Object.assign
-        this.settings.ignoredPaths = normalizeIgnoredPaths(config.ignoredPaths)
-        this.settings.ignoredPathsBaseUri = normalizeOptionalString(config.ignoredPathsBaseUri)
-        this.settings.workspaceIndexTimeoutMs = normalizeWorkspaceIndexTimeoutMs(config.workspaceIndexTimeoutMs)
+        const rebuilt = cloneSettings(this.baseSettings)
+        for (const [key, value] of Object.entries(config)) {
+            if (value !== undefined) {
+                rebuilt[key] = value
+            }
+        }
+        // Normalize typed/collection fields so removed or malformed entries never corrupt consumers
+        if (typeof rebuilt.installPath !== 'string') {
+            rebuilt.installPath = this.baseSettings.installPath
+        }
+        rebuilt.ignoredPaths = normalizeIgnoredPaths(config.ignoredPaths)
+        rebuilt.ignoredPathsBaseUri = normalizeOptionalString(config.ignoredPathsBaseUri)
+        rebuilt.workspaceIndexTimeoutMs = normalizeWorkspaceIndexTimeoutMs(config.workspaceIndexTimeoutMs)
+
+        // Mutate `this.settings` in place while pruning keys that were removed from `config`
+        for (const existingKey of Object.keys(this.settings)) {
+            if (!(existingKey in rebuilt)) {
+                Reflect.deleteProperty(this.settings, existingKey)
+            }
+        }
+        Object.assign(this.settings, rebuilt)
     }
 
     /**
@@ -231,22 +262,24 @@ export class ConfigurationManager {
      * @param params The configuration changed params
      */
     private async handleConfigurationChanged (params: DidChangeConfigurationParams): Promise<void> {
-        // If the initial configuration has not yet been fetched, skip the
-        // comparison — the "old" values are just the CLI-seeded defaults and
-        // there are no meaningful callbacks to fire.
-        const shouldCompare = !this.hasConfigurationCapability || this.hasFetchedInitialConfiguration
+        await this.enqueueConfigUpdate(async () => {
+            // If the initial configuration has not yet been fetched, skip the
+            // comparison — the "old" values are just the CLI-seeded defaults and
+            // there are no meaningful callbacks to fire.
+            const shouldCompare = !this.hasConfigurationCapability || this.hasFetchedInitialConfiguration
 
-        const oldConfig = cloneSettings(this.settings)
+            const oldConfig = cloneSettings(this.settings)
 
-        if (this.hasConfigurationCapability) {
-            await this.fetchConfiguration()
-        } else if (params.settings?.MATLAB != null) {
-            this.applyRawConfiguration(params.settings.MATLAB as Partial<Settings>)
-        }
+            if (this.hasConfigurationCapability) {
+                await this.fetchConfiguration()
+            } else if (params.settings?.MATLAB != null) {
+                this.applyRawConfiguration(params.settings.MATLAB as Partial<Settings>)
+            }
 
-        if (shouldCompare) {
-            this.compareSettingChanges(oldConfig, this.settings)
-        }
+            if (shouldCompare) {
+                this.compareSettingChanges(oldConfig, this.settings)
+            }
+        })
     }
 
     private compareSettingChanges (oldConfiguration: Settings, newConfiguration: Settings): void {

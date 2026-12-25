@@ -1226,7 +1226,7 @@ export async function describeStructShapeFromGraph (
                     break
                 }
                 case 'write': {
-                    if (child.rhs.has(st.nodeId) && !child.prev.has(st.nodeId)) {
+                    if (child.rhs.has(st.nodeId)) {
                         enqueueConsumedState(
                             childId,
                             [...child.path, ...st.currentPath],
@@ -2179,11 +2179,25 @@ export async function describeStructShapeFromGraph (
         let hitCycle = false
 
         try {
-            // If at depth cap, detect whether any child fields exist under prefixPath without expanding them
+            // If at depth cap, detect whether any child fields or incomplete dynamic origins exist under prefixPath
             if (depth >= analysisDepth) {
                 const keyInfo = graph.collectKnownTopLevelKeys(new Set([nodeId]), prefixPath, undefined, frame)
                 if (keyInfo.keys.size > 0) {
                     resTree.truncatedByDepth = true
+                }
+                if (!keyInfo.isComplete) {
+                    resTree.truncatedByDepth = true
+                    if (node.kind !== 'unknown' || node.originClass !== 'independent_external_api') {
+                        backwardHasEscapeTaint = true
+                    }
+                    resTree.unresolved.add({
+                        uri: 'uri' in node ? node.uri : targetIR.uri,
+                        range: 'range' in node ? node.range : selected.range,
+                        expression: 'label' in node ? node.label : node.kind,
+                        category: 'producer',
+                        kind: node.kind === 'unknown' ? unknownOriginUnresolvedKind(node.originClass) : 'unknown_origin_access',
+                        reason: `Field structure at depth ${depth} has dynamic or unresolved origins that could not be fully expanded within maxDepth.`
+                    })
                 }
             } else {
                 switch (node.kind) {
@@ -2556,7 +2570,8 @@ export async function describeStructShapeFromGraph (
                                     }
                                     argTrees.push(sub.tree)
                                 }
-                                resTree = joinProducedTrees(argTrees, false, materializationBudget)
+                                const hasAbsentCaller = graph.primitiveArguments.has(node.id) || graph.omittedParamCallers.has(node.id)
+                                resTree = joinProducedTrees(argTrees, hasAbsentCaller, materializationBudget)
                             } else {
                                 resTree.origins.add(node.label)
                                 const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`

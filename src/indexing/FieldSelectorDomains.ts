@@ -19,8 +19,16 @@ export class FieldSelectorDomains {
     private readonly records = new WeakMap<FieldExpr, Map<string, FieldExpr>>()
     private readonly writes = new WeakMap<BoundScopeFieldIR, Set<string>>()
     private readonly cache = new WeakMap<FieldExpr, Names | null>()
+    private readonly escapedHandles = new Set<BoundScopeFieldIR>()
+    private hasDynamicCall = false
 
     constructor (private readonly calls: FieldCallAnalysis) {}
+
+    private recordEdge (scope: BoundScopeFieldIR, target: BoundScopeFieldIR, call: Call): void {
+        const edges = this.inputs.get(target) ?? []
+        edges.push({ scope, call })
+        this.inputs.set(target, edges)
+    }
 
     observe (
         scope: BoundScopeFieldIR, expr: FieldExpr, locals: ReadonlyMap<string, FieldExpr>,
@@ -28,10 +36,60 @@ export class FieldSelectorDomains {
     ): void {
         if (expr.kind === 'call') {
             const target = this.calls.getBound(scope, expr.calleeName)
-            if (typeof target !== 'object') return
-            const edges = this.inputs.get(target) ?? []
-            edges.push({ scope, call: expr })
-            this.inputs.set(target, edges)
+            if (typeof target === 'object') {
+                this.recordEdge(scope, target, expr)
+            } else if (expr.calleeName === 'feval' && !this.calls.isBuiltinShadowedInWorkspace(scope, 'feval')) {
+                const first = expr.args[0]
+                const targetName = first?.kind === 'literal' ? (first.stringValue ?? first.handleName) : undefined
+                if (targetName != null) {
+                    const fn = this.calls.getBound(scope, targetName)
+                    if (typeof fn === 'object') {
+                        this.recordEdge(scope, fn, { ...expr, calleeName: targetName, args: expr.args.slice(1) })
+                    }
+                } else {
+                    this.hasDynamicCall = true
+                }
+            } else if (expr.capturedCall != null && !this.calls.isBuiltinShadowedInWorkspace(scope, 'evalc')) {
+                const fn = this.calls.getBound(scope, expr.capturedCall.calleeName)
+                if (typeof fn === 'object') {
+                    this.recordEdge(scope, fn, expr.capturedCall)
+                }
+            }
+        } else if (expr.kind === 'indexed_access') {
+            const handle = this.calls.handle(scope, expr)
+            if (handle != null) {
+                this.recordEdge(scope, handle, {
+                    kind: 'call',
+                    calleeName: handle.qualifiedName,
+                    calleeComponents: [],
+                    args: expr.indexExprs,
+                    isCommandSyntax: false,
+                    range: expr.range,
+                    rawText: expr.rawText
+                })
+            } else if (
+                scope.isClassMethod && !scope.isStaticMethod && expr.indexKind === 'paren' &&
+                expr.trailingSegments.length === 0 && expr.base.kind === 'dotted_access' &&
+                expr.base.rootName === scope.inputParams[0] && expr.base.path.length === 1
+            ) {
+                const method = this.calls.privateStaticCall(scope, expr.base.path[0])
+                if (method != null) {
+                    this.recordEdge(scope, method, {
+                        kind: 'call',
+                        calleeName: method.qualifiedName,
+                        calleeComponents: [],
+                        args: expr.indexExprs,
+                        isCommandSyntax: false,
+                        range: expr.range,
+                        rawText: expr.rawText
+                    })
+                }
+            }
+        } else if (expr.kind === 'literal' && expr.handleName != null) {
+            const fn = this.calls.getBound(scope, expr.handleName)
+            if (typeof fn === 'object') {
+                this.escapedHandles.add(fn)
+            }
         } else if (expr.kind === 'var' || expr.kind === 'dotted_access') {
             const key = expr.kind === 'var' ? expr.name : expr.rootName
             const binding = locals.get(key)
@@ -93,6 +151,7 @@ export class FieldSelectorDomains {
     }
 
     onlyCall (scope: BoundScopeFieldIR, call: Call): boolean {
+        if (this.hasDynamicCall || this.escapedHandles.has(scope)) return false
         const inputs = this.inputs.get(scope)
         return inputs?.length === 1 && inputs[0].call === call
     }
@@ -162,7 +221,7 @@ export class FieldSelectorDomains {
         if (binding != null) return follow(binding, member)
         const slot = scope.inputParams.indexOf(key)
         const edges = this.inputs.get(scope)
-        if (slot < 0 || edges == null || scope.isScriptGlobal ||
+        if (slot < 0 || edges == null || this.hasDynamicCall || this.escapedHandles.has(scope) || scope.isScriptGlobal ||
             (scope.isPrimaryFunction && (member === '' || member === '*')) || (scope.isClassMethod && member === '') || key === 'varargin') return
         if (!this.writes.has(scope)) {
             const changed = new Set<string>()

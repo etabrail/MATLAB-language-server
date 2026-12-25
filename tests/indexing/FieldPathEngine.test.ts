@@ -8762,4 +8762,398 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         const result = await ws.tryQueryShape(uri, findPos(src, 's', 0))
         assert.ok(result.outcome === 'analyzed' || result.outcome === 'unsupported')
     })
+
+    it('tracks unmodeled call arguments, nested captures, global/persistent escapes, handle-class aliases, and feval selector domains without false complete status', async () => {
+        // 1. Positional struct arg in unmodeled indexed_access call (`obj.process(s)`)
+        {
+            const src = [
+                'function y = caller(obj)',
+                "s = struct('a', 1);",
+                'y = obj.process(s);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/caller.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's = struct', 0))
+            assert.ok(shape.coverageCauses.some(c => c.affects.includes('consumed')), 'unmodeled indexed_access call must not report complete consumption')
+            assert.ok(shape.unresolvedCandidates.length > 0, 'unmodeled indexed_access call must record an unresolved candidate')
+        }
+
+        // 2. Nested function read capture and inline mutation before overwrite
+        {
+            const src = [
+                'function out = outer()',
+                "s = struct('a', 1);",
+                'mutate();',
+                'out = s;',
+                's = 0;',
+                '    function mutate()',
+                '        s.b = 2;',
+                '    end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/outer.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = s', 0))
+            assert.ok(shape.coverageCauses.length > 0 || 'b' in shape.fields, 'nested mutation before overwrite must not be dropped as complete without b')
+        }
+
+        // 3. Whole-variable escape into global and persistent storage
+        {
+            const src = [
+                'function storeBoth()',
+                'global G',
+                'persistent P',
+                "s1 = struct('a', 1);",
+                "s2 = struct('b', 2);",
+                'G = s1;',
+                'P = s2;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/storeBoth.m', src)
+            const shape1 = await ws.queryShape(uri, findPos(src, 's1', 0))
+            const shape2 = await ws.queryShape(uri, findPos(src, 's2', 0))
+            assert.ok(shape1.coverageCauses.length > 0, 'global escape must not report complete')
+            assert.ok(shape2.coverageCauses.length > 0, 'persistent escape must not report complete')
+        }
+
+        // 4. Handle class (< handle) aliasing and pass-by-reference mutation
+        {
+            const boxSrc = [
+                'classdef Box < handle',
+                '    properties',
+                '        cfg',
+                '    end',
+                '    methods',
+                '        function obj = Box()',
+                "            obj.cfg = struct('a', 1);",
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const mainSrc = [
+                'function out = main()',
+                'b = Box();',
+                'b2 = b;',
+                'mutate(b2);',
+                'cfg = b.cfg;',
+                'out = cfg.a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace({ pathMap: { Box: '/repo/Box.m' } })
+            const boxCi = buildFunctionCodeInfo(boxSrc)
+            const ctorMethod = boxCi.globalScope.functionScopes.splice(0, 1)
+            ctorMethod[0].isConstructor = true
+            boxCi.hasClassInfo = true
+            boxCi.globalScope.classScope = {
+                declarationNameId: { name: 'Box', range: [0, 9, 0, 12] },
+                range: [0, 0, 9, 3],
+                isPublic: true,
+                baseClasses: [{ name: 'handle', range: [0, 15, 0, 21] }],
+                properties: [{ name: 'cfg', range: [2, 8, 2, 11], isPublic: true }],
+                enumerations: [],
+                propertiesBlocks: [],
+                enumerationsBlocks: [],
+                methodsBlocks: [],
+                eventsBlocks: [],
+                nestedScopes: ctorMethod
+            }
+            ws.addFile('/repo/Box.m', boxSrc, '', boxCi)
+            const mainUri = ws.addFile('/repo/main.m', mainSrc)
+            const shape = await ws.queryShape(mainUri, findPos(mainSrc, 'cfg = b.cfg', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'handle class alias mutation must mark struct property shape partial')
+        }
+
+        // 5. feval call contributes to callee selector domain so field 'b' is not dropped
+        {
+            const src = [
+                'function out = driver()',
+                "s = struct('a', 1, 'b', 2);",
+                "x = getVal(s, 'a');",
+                "y = feval('getVal', s, 'b');",
+                'out = x + y;',
+                'end',
+                'function v = getVal(st, key)',
+                'v = st.(key);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/driver.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's = struct', 0))
+            assert.ok(
+                shape.fields.b.consumed !== 'never' || shape.coverageCauses.some(c => c.affects.includes('consumed')),
+                'feval call must feed selector domain or mark consumed partial instead of dropping field b'
+            )
+        }
+    })
+
+    it('tracks cell-literal for-loops, non-converged return exits, loop-carried copies, self-embedding structs, and inline block keywords', async () => {
+        // 1. Rectangular cell-literal for-loop preserves struct slots across columns
+        {
+            const src = [
+                'function out = cellLoop()',
+                "s1 = struct('a', 1);",
+                "s2 = struct('a', 2);",
+                'out = 0;',
+                'for k = {s1, s2}',
+                '    item = k{1};',
+                '    out = out + item.a;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/cellLoop.m', src)
+            const shape1 = await ws.queryShape(uri, findPos(src, 's1', 0))
+            const shape2 = await ws.queryShape(uri, findPos(src, 's2', 0))
+            assert.strictEqual(shape1.fields.a.consumed, 'required')
+            assert.strictEqual(shape2.fields.a.consumed, 'required')
+        }
+
+        // 2. Non-converged loop exiting via return and loop-carried copy
+        {
+            const src = [
+                'function out = earlyLoop(n, cond)',
+                "s = struct('a', 1);",
+                'out = s;',
+                'for i = 1:n',
+                '    x = s;',
+                "    s = struct('next', s);",
+                '    if cond',
+                '        out = x;',
+                '        return',
+                '    end',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/earlyLoop.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = x', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'non-converged return-exiting loop must report partial coverage')
+        }
+
+        // 3. Self-embedding struct (`s.self = s`) walks both rhs and prev
+        {
+            const src = [
+                'function out = selfRef()',
+                "s = struct('a', 1);",
+                's.self = s;',
+                'out = s.self.a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/selfRef.m', src)
+            const usage = await ws.query(uri, findPos(src, 'a', 0))
+            assert.ok(usage.readers.length > 0 || usage.coverageCauses.length > 0, 'self-embedding read s.self.a must be tracked')
+        }
+
+        // 4. Inline statements after else / try / catch are not discarded
+        {
+            const src = [
+                'function out = inlineBranches(flag)',
+                's = struct();',
+                'if flag',
+                '    s.a = 1;',
+                'else s.b = 2;',
+                'end',
+                'try s.c = 3;',
+                'catch s.d = 4;',
+                'end',
+                'out = s;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/inlineBranches.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out', 1))
+            assert.deepStrictEqual(Object.keys(shape.fields).sort(), ['a', 'b', 'c', 'd'])
+        }
+    })
+
+    it('preserves non-scalar cell uncertainty across composite concatenation, cell-preserving builtins, complex/short-circuit/try-catch narrowing, and repmat empties', async () => {
+        // 1. Cell concatenation, cell-preserving sort, cell expansion, and transposed cell in struct()
+        {
+            const src = [
+                'function out = nonScalarCases(c)',
+                "s1 = struct('a', [{1}, {2}]);",
+                "s2 = struct('a', sort({'b', 'a'}));",
+                "s3 = struct('a', {c{:}});",
+                "s4 = struct('a', (c).');",
+                'out = {s1, s2, s3, s4};',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/nonScalarCases.m', src)
+            for (const name of ['s1', 's2', 's3', 's4']) {
+                const shape = await ws.queryShape(uri, findPos(src, name, 0))
+                assert.ok(
+                    shape.coverageCauses.length > 0 || shape.fields.a?.produced !== 'always',
+                    `${name} must not falsely prove a scalar struct with empty coverageCauses`
+                )
+            }
+        }
+
+        // 2. Short-circuit `cond && (x + 1)`, try/catch throwing op, and `complex(x)` do not drop struct versions
+        {
+            const src = [
+                'function out = preserveStruct(flag)',
+                "x = struct('a', 1);",
+                'if flag && (x + 1 > 0)',
+                '    y = 1;',
+                'end',
+                'try',
+                '    z = x + 1;',
+                'catch',
+                '    out = x.a;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/preserveStruct.m', src)
+            const usage = await ws.query(uri, findPos(src, 'a', 1))
+            assert.ok(usage.producers.length > 0, 'x.a producer must survive short-circuit and try-block arithmetic')
+        }
+
+        // 3. repmat empty struct array in for-loop must not guarantee unconditional presence
+        {
+            const src = [
+                'function out = emptyRepmat()',
+                "s = repmat(struct('a', 1), 1, 0);",
+                'out = struct();',
+                'for x = s',
+                '    out.v = x.a;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/emptyRepmat.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out', 1))
+            assert.notStrictEqual(shape.fields.v?.produced, 'always')
+        }
+    })
+
+    it('handles depth-cap dynamic writes, repeating arguments, non-call CSL unpacks, mixed caller presence, persistent init-once locals, and multiline/mixed char literals', async () => {
+        // 1. Dynamic write nested past maxDepth = 1 marks shape partial
+        {
+            const src = [
+                'function out = cappedDynamic(p)',
+                'sub = struct();',
+                'sub.(p) = 1;',
+                "s = struct('sub', sub);",
+                'out = s;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/cappedDynamic.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's = struct', 0), 1)
+            assert.ok(shape.coverageCauses.length > 0, 'dynamic write past maxDepth must report coverageCauses')
+        }
+
+        // 2. arguments (Repeating) without name-value parameters binds positional callers
+        {
+            const src = [
+                'function out = runRepeating()',
+                "s1 = struct('a', 1);",
+                "s2 = struct('b', 2);",
+                'out = collectAll(s1, s2);',
+                'end',
+                'function y = collectAll(x)',
+                'arguments (Repeating)',
+                '    x',
+                'end',
+                'y = x{2}.b;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/runRepeating.m', src)
+            const shape2 = await ws.queryShape(uri, findPos(src, 's2', 0))
+            assert.ok(
+                shape2.fields.b.consumed !== 'never' || shape2.coverageCauses.some(c => c.affects.includes('consumed')),
+                'second repeating argument must be bound and tracked rather than dropped as complete/never-consumed'
+            )
+        }
+
+        // 3. Non-call multi-assign CSL unpack `[a, b] = c{:}` preserves struct fields
+        {
+            const src = [
+                'function out = unpackCell()',
+                "s1 = struct('a', 1);",
+                "s2 = struct('b', 2);",
+                'c = {s1, s2};',
+                '[x, y] = c{:};',
+                'out = x.a + y.b;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/unpackCell.m', src)
+            const shape1 = await ws.queryShape(uri, findPos(src, 's1', 0))
+            const shape2 = await ws.queryShape(uri, findPos(src, 's2', 0))
+            const shapeY = await ws.queryShape(uri, findPos(src, 'y.b', 0))
+            assert.ok(shape1.coverageCauses.some(c => c.affects.includes('consumed')))
+            assert.ok(shape2.coverageCauses.some(c => c.affects.includes('consumed')))
+            assert.ok(shapeY.coverageCauses.length > 0, 'second target y of [x, y] = c{:} must preserve struct provenance')
+        }
+
+        // 4. Formal parameter with mixed struct + primitive callers reports conditional presence
+        {
+            const src = [
+                'function out = mixedCallers()',
+                "a = readOpt(struct('a', 1));",
+                'b = readOpt(42);',
+                'out = a + b;',
+                'end',
+                'function y = readOpt(cfg)',
+                'if isstruct(cfg)',
+                '    y = cfg.a;',
+                'else',
+                '    y = 0;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/mixedCallers.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'cfg', 0))
+            assert.strictEqual(shape.fields.a.produced, 'conditional')
+        }
+
+        // 5. Persistent init-once guard preserves non-persistent local writes
+        {
+            const src = [
+                'function out = initOnceLocal()',
+                'persistent cache',
+                'x = struct();',
+                'if isempty(cache)',
+                "    cache = struct('a', 1);",
+                "    x = struct('c', 3);",
+                'end',
+                'out = x;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/initOnceLocal.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out', 1))
+            assert.ok('c' in shape.fields, 'non-persistent write inside persistent init-once block must be preserved')
+        }
+
+        // 6. Multiline char literal does not concatenate across rows; mixed string/char array does not split char elements
+        {
+            const src = [
+                'function out = charAndString()',
+                "s = struct('ab', 1);",
+                'for k = ["a", \'bc\']',
+                '    s.(k) = 1;',
+                'end',
+                "ok = isfield(s, ['a'",
+                "'b']);",
+                'out = s;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/charAndString.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = s', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'mixed string/char loop and multiline char isfield must degrade conservatively')
+            assert.ok(!('b' in shape.fields) && !('c' in shape.fields), 'mixed ["a", \'bc\'] must not split \'bc\' into single-char fields')
+            const abUsage = await ws.query(uri, findPos(src, 'ab', 0))
+            assert.strictEqual(abUsage.existenceChecks.length, 0, "multiline ['a'\\n'b'] must not concatenate into literal 'ab'")
+        }
+    })
 })

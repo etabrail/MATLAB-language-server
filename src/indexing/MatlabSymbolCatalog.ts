@@ -315,20 +315,18 @@ export function matchesNamedSelector (
             if (matchesQualifiedSelector(rec.structuredQualifiedSegments, selector)) {
                 return true
             }
-            // Bare opaque dotted names (e.g. `get.Prop`) inside `private/` classes have no
-            // qualifiedSegments, so allow unanchored single-component matching against leaf name only.
-            if (
-                rec.structuredQualifiedSegments == null &&
-                rec.isPrivateFolder &&
-                !isAnchoredMode(selector.matchMode) &&
-                (selector.localSegments == null || selector.localSegments.length === 0) &&
-                rec.namePathSegments.length > 0
-            ) {
-                const leafSeg = rec.namePathSegments[rec.namePathSegments.length - 1]
-                const patternSeg: SymbolPathSegment = selector.overloadIndex != null
+            // Symbols without structured qualified segments (script sections with `.` in their
+            // titles, `private/` symbols including `get.Prop` and nested helpers) fall back to
+            // matching `[headSegment, ...localSegments]` against `rec.namePathSegments`.
+            if (rec.structuredQualifiedSegments == null && rec.namePathSegments.length > 0) {
+                const headSeg: SymbolPathSegment = selector.overloadIndex != null
                     ? { name: selector.qualifiedPath, overloadIndex: selector.overloadIndex }
                     : { name: selector.qualifiedPath }
-                return segmentMatches(patternSeg, leafSeg, isSubstringMode(selector.matchMode))
+                const patternSegments: SymbolPathSegment[] = [
+                    headSeg,
+                    ...(selector.localSegments ?? [])
+                ]
+                return matchesNamePathSelector(rec.namePathSegments, patternSegments, selector.matchMode)
             }
             return false
         }

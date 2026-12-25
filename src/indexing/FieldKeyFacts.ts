@@ -4,7 +4,7 @@ import { FieldSelectorDomains } from './FieldSelectorDomains'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { CacheTupleFacts } from './CacheTuple'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
-import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar, isValidMatlabFieldName } from './FieldPathExtractor'
+import { BoundScopeFieldIR, collectVarMentionsInStmts, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar, isValidMatlabFieldName } from './FieldPathExtractor'
 
 type Names = readonly string[]
 
@@ -33,6 +33,8 @@ export class FieldKeyFacts {
     private readonly rest = new Map<string, Map<number, Set<string> | null>>()
     private readonly members = new Map<string, Map<number, Map<string, Set<string>>>>()
     private readonly rootKeys = new Map<string, Map<string, Names>>()
+    private readonly escapedHandles = new Set<string>()
+    private hasDynamicFeval = false
 
     constructor (private readonly calls: FieldCallAnalysis, files: ReadonlyMap<string, FileFieldPathIR>) {
         this.domains = new FieldSelectorDomains(calls)
@@ -70,7 +72,7 @@ export class FieldKeyFacts {
     }
 
     canBindSlots (sc: BoundScopeFieldIR): boolean {
-        return sc.hasVarargin && this.rest.get(sc.scopeKey)?.has(0) !== true
+        return sc.hasVarargin && !this.hasDynamicFeval && !this.escapedHandles.has(sc.scopeKey) && this.rest.get(sc.scopeKey)?.has(0) !== true
     }
 
     fields (sc: BoundScopeFieldIR, name: string): Names | undefined {
@@ -116,7 +118,7 @@ export class FieldKeyFacts {
     /** Bound an unlinked selector by its workspace call sites. Do not
      * substitute this union into the body of a particular invocation. */
     argumentNames (sc: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
-        if (expr.kind !== 'var' || sc.hasCallerWorkspaceMutation) return
+        if (expr.kind !== 'var' || sc.hasCallerWorkspaceMutation || this.hasDynamicFeval || this.escapedHandles.has(sc.scopeKey)) return
         const names = this.argumentsByKey.get(sc.scopeKey)?.get(expr.name)
         if (names == null) return
         const changed = new Set<string>()
@@ -128,7 +130,8 @@ export class FieldKeyFacts {
      * supplies a literal member and the callee leaves the input intact. */
     selector (sc: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
         const known = this.selections.get(expr)
-        if (known != null || expr.kind !== 'dotted_access' || expr.path.length !== 1 || sc.hasCallerWorkspaceMutation) return known
+        if (known != null || expr.kind !== 'dotted_access' || expr.path.length !== 1 || sc.hasCallerWorkspaceMutation ||
+            this.hasDynamicFeval || this.escapedHandles.has(sc.scopeKey)) return known
         const index = sc.inputParams.indexOf(expr.rootName)
         if (index < 0 || !isTrackableLocalVar(sc, expr.rootName)) return
         const names = this.members.get(sc.scopeKey)?.get(index)?.get(expr.path[0])
@@ -276,7 +279,12 @@ export class FieldKeyFacts {
             !this.calls.isBuiltinShadowedInWorkspace(sc, name)
         // On a normal exit, setdiff(fieldnames(s), allowed) must be empty.
         // Do not treat arbitrary fieldnames calls as validation.
-        const checkAllowed = (stmt: FieldStmt, next: FieldStmt | undefined, locals: Map<string, FieldExpr>): void => {
+        const checkAllowed = (
+            stmt: FieldStmt,
+            next: FieldStmt | undefined,
+            remainingStmts: readonly FieldStmt[],
+            locals: Map<string, FieldExpr>
+        ): void => {
             if (stmt.kind !== 'assign' || stmt.lhs.kind !== 'var' || stmt.rhs.kind !== 'call' ||
                 stmt.rhs.calleeName !== 'setdiff' || stmt.rhs.args.length !== 2 ||
                 !['setdiff', 'fieldnames'].every(builtin)) return
@@ -324,6 +332,11 @@ export class FieldKeyFacts {
                 condExpr.operand.args[0].kind !== 'var' || condExpr.operand.args[0].name !== stmt.lhs.name) return
             const first = body[0]
             if (first?.kind === 'expr' && this.calls.isDirectAlwaysThrowExpr(sc, first.expr)) {
+                if (operand.kind === 'var') {
+                    const laterMentions = new Set<string>()
+                    collectVarMentionsInStmts(remainingStmts, laterMentions)
+                    if (laterMentions.has(operand.name)) return
+                }
                 this.checkedFields.set(fields, keys)
                 return
             }
@@ -362,6 +375,13 @@ export class FieldKeyFacts {
                 if (expr.kind === 'literal' && expr.scalarType === 'string' && expr.stringValue != null &&
                     isValidMatlabFieldName(expr.stringValue)) {
                     names = [expr.stringValue]
+                } else if (expr.kind === 'literal' && expr.handleName != null) {
+                    if (collect) {
+                        const target = this.calls.getBound(sc, expr.handleName)
+                        if (typeof target === 'object') {
+                            this.escapedHandles.add(target.scopeKey)
+                        }
+                    }
                 } else if (expr.kind === 'var') {
                     names = this.get(locals.get(expr.name))
                     const choices = this.selections.get(locals.get(expr.name) ?? expr)
@@ -372,6 +392,27 @@ export class FieldKeyFacts {
                         this.recordCheck(sc, target, expr, locals)
                         this.recordArguments(target, expr.args)
                         this.recordMembers(target, expr.args, locals)
+                    } else if (collect && expr.calleeName === 'feval' && !this.calls.isBuiltinShadowedInWorkspace(sc, 'feval')) {
+                        const first = expr.args[0]
+                        const targetName = first?.kind === 'literal' ? (first.stringValue ?? first.handleName) : undefined
+                        if (targetName != null) {
+                            const fn = this.calls.getBound(sc, targetName)
+                            if (typeof fn === 'object') {
+                                const syntheticCall = { ...expr, calleeName: targetName, args: expr.args.slice(1) }
+                                this.recordCheck(sc, fn, syntheticCall, locals)
+                                this.recordArguments(fn, syntheticCall.args)
+                                this.recordMembers(fn, syntheticCall.args, locals)
+                            }
+                        } else {
+                            this.hasDynamicFeval = true
+                        }
+                    } else if (collect && expr.capturedCall != null && !this.calls.isBuiltinShadowedInWorkspace(sc, 'evalc')) {
+                        const fn = this.calls.getBound(sc, expr.capturedCall.calleeName)
+                        if (typeof fn === 'object') {
+                            this.recordCheck(sc, fn, expr.capturedCall, locals)
+                            this.recordArguments(fn, expr.capturedCall.args)
+                            this.recordMembers(fn, expr.capturedCall.args, locals)
+                        }
                     }
                     if (target === 'external' && (expr.calleeName === 'char' || expr.calleeName === 'string') &&
                         expr.args.length === 1 && !this.calls.isBuiltinShadowedInWorkspace(sc, expr.calleeName)) {
@@ -379,26 +420,52 @@ export class FieldKeyFacts {
                     }
                     if ((typeof target === 'object' && target.hasCallerWorkspaceMutation) ||
                         ['eval', 'evalc', 'evalin', 'assignin', 'run', 'load', 'clear'].includes(expr.calleeName)) clear()
-                } else if (columns != null && expr.kind === 'indexed_access' && expr.indexKind === 'brace' &&
-                    expr.base.kind === 'var' && expr.base.name === counter && expr.trailingSegments.length === 0 &&
-                    expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' && expr.indexExprs[0].numericValue === 1) {
-                    this.selections.set(expr, columns)
-                } else if (slots != null && this.canBindSlots(sc) && expr.kind === 'indexed_access' && expr.indexKind === 'brace' &&
-                    expr.base.kind === 'var' && expr.base.name === 'varargin' && expr.trailingSegments.length === 0 &&
-                    expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal') {
-                    const keys = slots.get(expr.indexExprs[0].numericValue ?? 0)
-                    if (keys != null) names = [...keys]
-                } else if (counter != null && expr.kind === 'indexed_access' && expr.indexKind === 'brace' &&
-                    expr.base.kind === 'var' && expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 &&
-                    expr.indexExprs[0].kind === 'var' && expr.indexExprs[0].name === counter) {
-                    const choices = literalNames(locals.get(expr.base.name))
-                    if (choices != null) this.selections.set(expr, choices)
+                } else if (expr.kind === 'indexed_access') {
+                    if (collect) {
+                        const handle = this.calls.handle(sc, expr)
+                        const privateStatic = handle == null && sc.isClassMethod && !sc.isStaticMethod &&
+                            expr.indexKind === 'paren' && expr.trailingSegments.length === 0 &&
+                            expr.base.kind === 'dotted_access' && expr.base.rootName === sc.inputParams[0] &&
+                            expr.base.path.length === 1
+                            ? this.calls.privateStaticCall(sc, expr.base.path[0])
+                            : undefined
+                        const indirect = handle ?? privateStatic
+                        if (indirect != null) {
+                            const syntheticCall: Extract<FieldExpr, { kind: 'call' }> = {
+                                kind: 'call',
+                                calleeName: indirect.qualifiedName,
+                                calleeComponents: [],
+                                args: expr.indexExprs,
+                                isCommandSyntax: false,
+                                range: expr.range,
+                                rawText: expr.rawText
+                            }
+                            this.recordCheck(sc, indirect, syntheticCall, locals)
+                            this.recordArguments(indirect, expr.indexExprs)
+                            this.recordMembers(indirect, expr.indexExprs, locals)
+                        }
+                    }
+                    if (columns != null && expr.indexKind === 'brace' &&
+                        expr.base.kind === 'var' && expr.base.name === counter && expr.trailingSegments.length === 0 &&
+                        expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal' && expr.indexExprs[0].numericValue === 1) {
+                        this.selections.set(expr, columns)
+                    } else if (slots != null && this.canBindSlots(sc) && expr.indexKind === 'brace' &&
+                        expr.base.kind === 'var' && expr.base.name === 'varargin' && expr.trailingSegments.length === 0 &&
+                        expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal') {
+                        const keys = slots.get(expr.indexExprs[0].numericValue ?? 0)
+                        if (keys != null) names = [...keys]
+                    } else if (counter != null && expr.indexKind === 'brace' &&
+                        expr.base.kind === 'var' && expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 &&
+                        expr.indexExprs[0].kind === 'var' && expr.indexExprs[0].name === counter) {
+                        const choices = literalNames(locals.get(expr.base.name))
+                        if (choices != null) this.selections.set(expr, choices)
+                    }
                 }
                 if (names != null) this.names.set(expr, names)
                 return false
             }
             for (const [index, stmt] of stmts.entries()) {
-                if (!collect) checkAllowed(stmt, stmts[index + 1], locals)
+                if (!collect) checkAllowed(stmt, stmts[index + 1], stmts.slice(index + 1), locals)
                 const modified = new Set<string>()
                 collectWrittenVarsInStmts([stmt], modified)
                 const invalidate = (): void => {

@@ -82,10 +82,9 @@ function entry = parseSingleFile (filePath, analysisLimit)
 
         [code, rawByteSha256] = readNormalizedUtf8File(filePath);
 
-        % Fast-path note: diskBytes <= analysisLimit guarantees numel(code) <= analysisLimit.
-        % Whenever diskBytes > analysisLimit, enforce exact UTF-16 code unit limit after
-        % BOM stripping and CRLF/CR -> LF normalization, BEFORE calling computeCodeData.p.
-        if analysisLimit > 0 && diskBytes > analysisLimit && numel(code) > analysisLimit
+        % Enforce exact UTF-16 code unit limit after BOM stripping and CRLF/CR -> LF
+        % normalization, BEFORE calling computeCodeData.p (avoiding diskBytes TOCTOU).
+        if analysisLimit > 0 && numel(code) > analysisLimit
             entry = struct( ...
                 'filePath', filePath, ...
                 'status', 'skippedSizeLimit', ...

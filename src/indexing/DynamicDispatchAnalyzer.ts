@@ -1090,6 +1090,15 @@ export function evaluatePurePathExpression (
         if (defOffset >= useSiteOffset) {
             return null
         }
+        // An unassigned `load` call in the scope prior to `useSiteOffset` can overwrite local path variables at runtime.
+        for (const loadRef of scope.functionOrUnboundReferences.get('load')?.references ?? []) {
+            if (loadRef.components.length !== 1) continue
+            const loadOffset = sourceIndex.positionToOffset(loadRef.components[0].range.start)
+            if (loadOffset >= useSiteOffset) continue
+            if (!isCallAssignedToLhs(text, loadOffset)) {
+                return null
+            }
+        }
         if (isPositionInsideAnyConditional(def.range.start, conditionalBlocks)) {
             return null
         }
@@ -1532,12 +1541,21 @@ export interface CdDispatchCall {
     readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
 }
 
+export interface WorkspaceLoadSaveCall {
+    readonly kind: 'load' | 'save'
+    readonly range: Range
+    readonly expression: string
+    readonly scopeKey: string
+    readonly scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo
+}
+
 export interface FileDynamicDispatchAnalysis {
     readonly evalCalls: readonly EvalDispatchCall[]
     readonly runCalls: readonly RunDispatchCall[]
     readonly pathMutations: readonly PathMutationCall[]
     readonly stringDispatchCalls: readonly StringDispatchCall[]
     readonly cdCalls: readonly CdDispatchCall[]
+    readonly workspaceLoadSaveCalls: readonly WorkspaceLoadSaveCall[]
     readonly hasGlobalScriptClearOrLoad: boolean
     readonly scopesWithCd: ReadonlySet<string>
     readonly hasFunctionTestPrimitive: boolean
@@ -1545,6 +1563,14 @@ export interface FileDynamicDispatchAnalysis {
     readonly hasLocalFunctionsPrimitive: boolean
     readonly hasPrimaryFunctionTestsPrimitive: boolean
     readonly hasUnresolvedFunctionTestDispatch: boolean
+}
+
+function isCallAssignedToLhs (text: string, callStartOffset: number): boolean {
+    let i = callStartOffset - 1
+    while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) {
+        i -= 1
+    }
+    return i >= 0 && text[i] === '=' && (i === 0 || (text[i - 1] !== '=' && text[i - 1] !== '~' && text[i - 1] !== '<' && text[i - 1] !== '>'))
 }
 
 function isCallLocallyShadowed (
@@ -1660,6 +1686,7 @@ export function analyzeFileDynamicDispatch (
             pathMutations: [],
             stringDispatchCalls: [],
             cdCalls: [],
+            workspaceLoadSaveCalls: [],
             hasGlobalScriptClearOrLoad: false,
             scopesWithCd: new Set(),
             hasFunctionTestPrimitive: false,
@@ -1676,6 +1703,7 @@ export function analyzeFileDynamicDispatch (
     const pathMutations: PathMutationCall[] = []
     const stringDispatchCalls: StringDispatchCall[] = []
     const cdCalls: CdDispatchCall[] = []
+    const workspaceLoadSaveCalls: WorkspaceLoadSaveCall[] = []
     let hasGlobalScriptClearOrLoad = false
     const scopesWithCd = new Set<string>()
     let hasFunctionTestsPrimitive = false
@@ -1850,8 +1878,41 @@ export function analyzeFileDynamicDispatch (
                     continue
                 }
 
-                if (ctx.scope instanceof MatlabGlobalScopeInfo && (fnName === 'clear' || fnName === 'load')) {
-                    hasGlobalScriptClearOrLoad = true
+                if (fnName === 'clear' || fnName === 'load' || fnName === 'save') {
+                    if (ctx.scope instanceof MatlabGlobalScopeInfo && (fnName === 'clear' || fnName === 'load')) {
+                        hasGlobalScriptClearOrLoad = true
+                    }
+                    if (fnName === 'load' && !isCallAssignedToLhs(text, refStartOffset)) {
+                        const args = readCallArguments(text, refStartOffset, refEndOffset)
+                        const argSpans: readonly TextSpan[] = args.kind === 'functional'
+                            ? args.spans
+                            : (args.kind === 'command' ? args.tokens : [])
+                        const endOffset = args.kind === 'functional'
+                            ? args.closeOffset
+                            : (argSpans.length > 0 ? argSpans[argSpans.length - 1].endOffset : refEndOffset)
+                        workspaceLoadSaveCalls.push({
+                            kind: 'load',
+                            range: sourceIndex.rangeFromOffsets(refStartOffset, endOffset),
+                            expression: text.slice(refStartOffset, endOffset),
+                            scopeKey: ctx.scopeKey,
+                            scope: ctx.scope
+                        })
+                    } else if (fnName === 'save') {
+                        const args = readCallArguments(text, refStartOffset, refEndOffset)
+                        const argSpans: readonly TextSpan[] = args.kind === 'functional'
+                            ? args.spans
+                            : (args.kind === 'command' ? args.tokens : [])
+                        const endOffset = args.kind === 'functional'
+                            ? args.closeOffset
+                            : (argSpans.length > 0 ? argSpans[argSpans.length - 1].endOffset : refEndOffset)
+                        workspaceLoadSaveCalls.push({
+                            kind: 'save',
+                            range: sourceIndex.rangeFromOffsets(refStartOffset, endOffset),
+                            expression: text.slice(refStartOffset, endOffset),
+                            scopeKey: ctx.scopeKey,
+                            scope: ctx.scope
+                        })
+                    }
                     continue
                 }
 
@@ -2512,6 +2573,7 @@ export function analyzeFileDynamicDispatch (
         pathMutations,
         stringDispatchCalls,
         cdCalls,
+        workspaceLoadSaveCalls,
         hasGlobalScriptClearOrLoad,
         scopesWithCd,
         hasFunctionTestPrimitive: hasFunctionTestsPrimitive || hasLocalFunctionsPrimitive,

@@ -1,16 +1,35 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import * as path from 'path'
+import * as fs from 'fs'
 import { Location } from 'vscode-languageserver'
 import { evaluatePurePathExpression } from '../indexing/DynamicDispatchAnalyzer'
 import { MatlabCodeInfo, MatlabFunctionScopeInfo } from '../indexing/FileInfoIndex'
-import { collectOwnedScopes, SourceIndex } from '../indexing/MatlabSourceRecovery'
+import { collectOwnedScopes, parsePersistentDeclarations, SourceIndex } from '../indexing/MatlabSourceRecovery'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 
+function hasDescendantNestedUseOrMutation (scope: MatlabFunctionScopeInfo, varName: string): boolean {
+    for (const child of scope.functionScopes.values()) {
+        const childScope = child.functionScopeInfo
+        if (childScope == null) continue
+        if (childScope.inputArgs.has(varName) || childScope.outputArgs.has(varName) || childScope.globals.has(varName)) {
+            continue
+        }
+        const info = childScope.variables.get(varName)
+        if ((info?.definitions.length ?? 0) > 0 || (info?.references.length ?? 0) > 0) {
+            return true
+        }
+        if (hasDescendantNestedUseOrMutation(childScope, varName)) {
+            return true
+        }
+    }
+    return false
+}
+
 /**
- * Identify literal file names used by dir(fullfile(root, names(i))).
- * Both bindings must be local and single-assignment. Only change the stem of
- * a literal in the array whose resolved absolute file is the move source.
+ * Identify literal file names used exclusively by a single `dir(fullfile(root, names(i)))`.
+ * Both bindings must be local, single-assignment, and unshared so renaming a file cannot
+ * mutate a filename array used against other directories or returned/logged elsewhere.
  */
 export function relativeFileListSites (
     code: MatlabCodeInfo, source: SourceIndex, oldName: string, targetKey: string
@@ -18,12 +37,32 @@ export function relativeFileListSites (
     const filename = oldName + '.m'
     const file = tryGetNormalizedFsPath(code.uri)
     if (file == null || !source.text.includes(filename)) return []
+    const privateDir = path.join(path.dirname(file), 'private')
+    const hasPrivateShadow = (name: string): boolean => {
+        try {
+            return fs.existsSync(path.join(privateDir, `${name}.m`))
+        } catch {
+            return false
+        }
+    }
     const sites: Location[] = []
     for (const ctx of collectOwnedScopes(code, source)) {
         const scope = ctx.scope
         if (!(scope instanceof MatlabFunctionScopeInfo)) continue
-        if (['dir', 'fullfile', 'mfilename', 'fileparts'].some(name =>
-            scope.functionScopes.has(name) || code.globalScopeInfo.functionScopes.has(name) || scope.variables.has(name))) continue
+        const persistentVars = parsePersistentDeclarations(source, scope)
+        const scopeImports = ctx.importTable.getScopeImports()
+        const isShadowed = (name: string): boolean => (
+            scope.functionScopes.has(name) ||
+            ctx.parentFunctionScopes.some(p => p.functionScopes.has(name)) ||
+            code.globalScopeInfo.functionScopes.has(name) ||
+            scope.variables.has(name) ||
+            scope.globals.has(name) ||
+            persistentVars.has(name) ||
+            scopeImports.exactByAlias.has(name) ||
+            scopeImports.wildcardPrefixes.length > 0 ||
+            hasPrivateShadow(name)
+        )
+        if (['dir', 'fullfile', 'mfilename', 'fileparts'].some(isShadowed)) continue
         if (canonicalFileKey(path.join(path.dirname(file), filename)) === targetKey) {
             for (const call of scope.functionOrUnboundReferences.get('fullfile')?.references ?? []) {
                 if (call.components.length !== 1) continue
@@ -40,8 +79,29 @@ export function relativeFileListSites (
             const use = /^dir\(\s*fullfile\(\s*([A-Za-z]\w*)\s*,\s*([A-Za-z]\w*)\(\s*[A-Za-z]\w*\s*\)\s*\)\s*\)/.exec(source.text.slice(start))
             if (use == null) continue
             const [, root, names] = use
-            const definitions = scope.variables.get(names)?.definitions
-            if (definitions?.length !== 1 || scope.inputArgs.has(names) || scope.globals.has(names)) continue
+            const varInfo = scope.variables.get(names)
+            const definitions = varInfo?.definitions
+            if (
+                definitions?.length !== 1 ||
+                scope.inputArgs.has(names) ||
+                scope.outputArgs.has(names) ||
+                scope.globals.has(names) ||
+                persistentVars.has(names) ||
+                hasDescendantNestedUseOrMutation(scope, names)
+            ) {
+                continue
+            }
+            // Only rewrite the array literal when `names` has no other read outside this verified
+            // `dir(fullfile(root, names(i)))` call (e.g. another directory, logging, or assertions).
+            const fullfileIdx = use[0].indexOf('fullfile(')
+            const namesRelIdx = use[0].indexOf(names, fullfileIdx + 'fullfile('.length + root.length)
+            const useNamesOffset = start + namesRelIdx
+            const otherRead = (varInfo?.references ?? []).some(ref => {
+                const refOffset = source.positionToOffset(ref.range.start)
+                return refOffset !== useNamesOffset
+            })
+            if (otherRead) continue
+
             const lhs = definitions[0]
             const base = source.positionToOffset(lhs.range.end)
             if (base >= start || lhs.components.length !== 1) continue

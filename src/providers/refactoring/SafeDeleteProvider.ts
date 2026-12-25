@@ -27,7 +27,9 @@ import { KeyedRecordedReferenceOccurrence } from '../../indexing/ReferenceOccurr
 import {
     findOpenDocumentByUri,
     findPropertyAccessors,
+    getBlockCommentMarkerOnLine,
     getScopeUri,
+    skipBlockCommentFromLineStart,
     SourceIndex
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
@@ -175,6 +177,24 @@ function computeSafePropertyDeclarationRange (
     let sawTerminator = false
 
     while (line < enclosingBlock.end.line && line < totalLines) {
+        const lineStartOffset = sourceIndex.lineStartOffset(line)
+        if (col === 0) {
+            const blockMarker = getBlockCommentMarkerOnLine(sourceIndex.text, lineStartOffset)
+            if (blockMarker?.kind === 'open') {
+                const afterBlockOffset = skipBlockCommentFromLineStart(sourceIndex.text, lineStartOffset)
+                if (afterBlockOffset >= sourceIndex.text.length && !sourceIndex.text.slice(lineStartOffset).includes('%}')) {
+                    return null
+                }
+                const afterPos = sourceIndex.offsetToPosition(afterBlockOffset)
+                const nextLine = afterPos.line > line ? afterPos.line : line + 1
+                if (nextLine >= enclosingBlock.end.line) {
+                    return null
+                }
+                line = nextLine
+                col = 0
+                continue
+            }
+        }
         const lineText = sourceIndex.lineText(line)
         let continued = false
         let i = col

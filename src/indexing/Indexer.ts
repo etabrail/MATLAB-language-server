@@ -342,6 +342,7 @@ export default class Indexer {
                 const existing = reuseUnchangedClosedFiles ? this.fileInfoIndex.getEntry(file.uri) : undefined
                 if (
                     existing != null &&
+                    existing.uri === file.uri &&
                     existing.lifecycleState === 'closed' &&
                     existing.status === 'ok' &&
                     existing.codeInfo != null &&
@@ -705,6 +706,7 @@ export default class Indexer {
         if (
             existing != null &&
             current === existing &&
+            current.uri === toCanonicalFileUri(uri) &&
             current.generation === expectedGeneration &&
             current.lifecycleState === 'closed' &&
             current.status === 'ok' &&

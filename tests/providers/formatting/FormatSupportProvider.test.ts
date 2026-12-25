@@ -84,6 +84,26 @@ describe('FormatSupportProvider', () => {
             assert.deepEqual(textEdit.range, Range.create(0, 0, 2, 3), 'TextEdit should replace the entire document')
             assert.equal(textEdit.newText, formattedCode, 'TextEdit should contain the formatted code')
         })
+
+        it('should discard stale formatting edits if the document changes while formatting is in flight', async () => {
+            let resolveFormatted!: (value: string) => void
+            const pendingFormat = new Promise<string>(resolve => {
+                resolveFormatted = resolve
+            })
+            sinon.stub(formatSupportProvider as any, 'getFormattedText').returns(pendingFormat)
+
+            const requestPromise = formatSupportProvider.handleDocumentFormatRequest(mockParams, documentManager)
+            await new Promise(resolve => setImmediate(resolve))
+
+            // Simulate the document advancing to a newer version while MATLAB is formatting
+            const updatedDoc = TextDocument.create('file:///test.m', 'matlab', 2, 'function y = test(x)\ny = x + 2;\nend');
+            (documentManager.get as sinon.SinonStub).returns(updatedDoc)
+
+            resolveFormatted('function y = test(x)\n    y = x + 1;\nend')
+            const res = await requestPromise
+
+            assert.deepStrictEqual(res, [])
+        })
     })
 
     describe('#handleDocumentRangeFormatRequest', () => {

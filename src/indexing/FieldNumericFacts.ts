@@ -33,22 +33,6 @@ export class FieldNumericFacts {
         return this.known.has(value)
     }
 
-    /** After the conversion, either the original input was already complex
-     * or the branch produced a complex array. Both paths exclude structs. */
-    complexOutput (sc: BoundScopeFieldIR, stmt: FieldStmt): string | undefined {
-        if (stmt.kind !== 'branch' || stmt.branchKind !== 'if' || stmt.branches.length !== 1 || stmt.hasElseOrOtherwise) return
-        const { condExpr, body } = stmt.branches[0]
-        if (condExpr?.kind !== 'call' || condExpr.calleeName !== 'isreal' || condExpr.args[0]?.kind !== 'var' ||
-            condExpr.args.length !== 1 || body.length !== 1) return
-        const name = condExpr.args[0].name
-        const conversion = body[0]
-        if (conversion.kind === 'assign' && conversion.lhs.kind === 'var' && conversion.lhs.name === name &&
-            conversion.rhs.kind === 'call' && conversion.rhs.calleeName === 'complex' && conversion.rhs.args.length === 1 &&
-            conversion.rhs.args[0].kind === 'var' && conversion.rhs.args[0].name === name &&
-            isTrackableLocalVar(sc, name) && ['isreal', 'complex'].every(f => this.calls.getBound(sc, f) === 'external' &&
-                !this.calls.isBuiltinShadowedInWorkspace(sc, f))) return name
-    }
-
     /** Only the first disjunct must be false to reach the normal exit of
      * a throwing guard. Accept only built-in numeric class predicates. */
     guardedInput (sc: BoundScopeFieldIR, guard?: FieldExpr): string | undefined {
@@ -166,6 +150,8 @@ export class FieldNumericFacts {
                     if (base != null && /^[\w.]+\s*\.?\^\s*\d+$/.test(expr.rawText)) {
                         facts.add(base)
                         proven = true
+                    } else if (expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
+                        proven = expr.subExprs.length === 0 || expr.subExprs.every(e => this.known.has(e))
                     } else {
                         proven = proven && expr.subExprs.length > 0 && expr.subExprs.every(e => this.known.has(e))
                     }
@@ -204,8 +190,6 @@ export class FieldNumericFacts {
                     if (!stmt.hasElseOrOtherwise) live.push(facts)
                     if (live.length === 0) return
                     facts = intersect(live)
-                    const numeric = this.complexOutput(sc, stmt)
-                    if (numeric != null) facts.add(numeric)
                 } else if (stmt.kind === 'assign' || stmt.kind === 'multi_assign') {
                     const outputs = evaluate(stmt.rhs)
                     const targets = stmt.kind === 'assign' ? [stmt.lhs] : stmt.targets

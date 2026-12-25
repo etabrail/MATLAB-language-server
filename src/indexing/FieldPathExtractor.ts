@@ -39,7 +39,7 @@ import {
     tokenizeArgumentsAttributes,
     trySkipMatlabBlockComment
 } from './DynamicDispatchAnalyzer'
-import { hasNestedMutationOfVar } from './StaticReceiverTypeResolver'
+import { hasNestedMutationOfVar, hasNestedReferenceOfVar, isNestedScopeShadowingVar } from './StaticReceiverTypeResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 import {
     analyzeExprLogicalOutcome,
@@ -461,6 +461,7 @@ export interface ScopeFieldIR {
     readonly shadowedBuiltins: ReadonlySet<string>
     readonly hasWildcardImport: boolean
     readonly nestedMutatedVars: ReadonlySet<string>
+    readonly nestedSharedVars: ReadonlySet<string>
     readonly keyParamIndices: readonly number[]
     readonly keyTargetSpecByKeyParam: ReadonlyMap<number, KeyTargetSpec>
     readonly keyListParamIndices: readonly number[]
@@ -524,7 +525,7 @@ const PROVEN_NON_CELL_BUILTINS = new Set([
     'isnumeric', 'isfinite', 'isnan', 'isreal', 'islogical', 'ismissing', 'ismember',
     'isequal', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt', 'rand',
     'randn', 'floor', 'ceil', 'round', 'mod', 'rem', 'sprintf', 'strcmp', 'strcmpi',
-    'sin', 'cos', 'atan2', 'hypot', 'sort'
+    'sin', 'cos', 'atan2', 'hypot'
 ])
 
 const IDENT_START_RE = /[A-Za-z]/
@@ -1041,7 +1042,7 @@ export function parseStringArrayOrCellstrLiterals (expr: FieldExpr): KeyLiteralI
             return keys
         }
         const allSingle = expr.subExprs.every(el => el.kind === 'literal' && el.scalarType === 'string' && el.stringValue != null && el.quoteStyle === 'single')
-        if (allSingle && !expr.rawText.includes(';')) {
+        if (allSingle && expr.matrixShape?.rows === 1) {
             // MATLAB ['a', 'b'] concatenates into the single char vector 'ab' (unlike ["a", "b"])
             let combined = ''
             for (const el of expr.subExprs) {
@@ -1270,10 +1271,30 @@ function parseCellLiteralExpr (span: TextSpan, ctx: ParseContext, depth: number)
             elements.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
         }
     }
+    const isSinglePositiveIntLiteral = (exprs: readonly FieldExpr[]): boolean =>
+        exprs.length === 1 &&
+        exprs[0].kind === 'literal' &&
+        exprs[0].numericValue != null &&
+        Number.isInteger(exprs[0].numericValue) &&
+        exprs[0].numericValue >= 1
+    const hasCslElement = elements.some(el => {
+        if (el.kind !== 'indexed_access') return false
+        if (el.indexKind === 'brace' && !isSinglePositiveIntLiteral(el.indexExprs)) return true
+        if (el.indexKind === 'paren' && el.trailingSegments.length > 0 && !isSinglePositiveIntLiteral(el.indexExprs)) return true
+        return el.trailingSegments.some((seg, idx) =>
+            seg.kind === 'index' && (
+                (seg.indexKind === 'brace' && !isSinglePositiveIntLiteral(seg.indexExprs)) ||
+                (seg.indexKind === 'paren' && idx < el.trailingSegments.length - 1 && !isSinglePositiveIntLiteral(seg.indexExprs))
+            )
+        )
+    })
+    if (hasCslElement) {
+        dimensions = undefined
+    }
     return {
         kind: 'cell_literal',
         elements,
-        isSingleton: !hasEmpty && elements.length === 1,
+        isSingleton: !hasEmpty && !hasCslElement && elements.length === 1,
         isEmpty: elements.length === 0,
         dimensions,
         range
@@ -2143,24 +2164,37 @@ function parseExpression (
             if (rows != null) {
                 let rectangular = true
                 let knownScalars = true
-                let width: number | null = null
+                const parsedRows: Array<Array<{ readonly expr: FieldExpr, readonly raw: string }>> = []
+                let hasDoubleQuoted = false
                 for (const row of rows) {
                     const { spans, hasEmpty } = splitTopLevelSpans(ctx.text, row.startOffset, row.endOffset, ',')
                     const items = expandDelimitedWhitespaceItems(ctx.text, spans)
                     if (hasEmpty || items.length === 0) {
                         rectangular = false
                     }
-                    let rowWidth = 0
+                    const parsedRow: Array<{ readonly expr: FieldExpr, readonly raw: string }> = []
                     for (const item of items) {
+                        const rawItem = ctx.text.slice(item.startOffset, item.endOffset)
                         const parsed = parseExpression(item.startOffset, item.endOffset, ctx, depth + 1)
-                        if (parsed.kind === 'literal' && NUMBER_LITERAL_RE.test(ctx.text.slice(item.startOffset, item.endOffset))) {
+                        if (parsed.kind === 'literal' && parsed.scalarType === 'string' && parsed.quoteStyle === 'double') {
+                            hasDoubleQuoted = true
+                        }
+                        parsedRow.push({ expr: parsed, raw: rawItem })
+                        subExprs.push(parsed)
+                    }
+                    parsedRows.push(parsedRow)
+                }
+                let width: number | null = null
+                for (const parsedRow of parsedRows) {
+                    let rowWidth = 0
+                    for (const { expr: parsed, raw: rawItem } of parsedRow) {
+                        if (parsed.kind === 'literal' && NUMBER_LITERAL_RE.test(rawItem)) {
                             rowWidth += 1
                         } else if (parsed.kind === 'literal' && parsed.scalarType === 'string' && parsed.stringValue != null) {
-                            rowWidth += parsed.quoteStyle === 'single' ? parsed.stringValue.length : 1
+                            rowWidth += (!hasDoubleQuoted && parsed.quoteStyle === 'single') ? parsed.stringValue.length : 1
                         } else {
                             knownScalars = false
                         }
-                        subExprs.push(parsed)
                     }
                     if (width == null) {
                         width = rowWidth
@@ -2178,10 +2212,17 @@ function parseExpression (
                     subExprs.push(parseExpression(item.startOffset, item.endOffset, ctx, depth + 1))
                 }
             }
+            const matrixIsNonCell = subExprs.length === 0 || subExprs.every(e => isProvenNonCellValueExpr(
+                e,
+                name => !ctx.shadowedBuiltins.has(name) &&
+                    !ctx.localVarNames.has(name) &&
+                    !ctx.lambdaParams.has(name) &&
+                    !ctx.hasWildcardImport
+            ))
             return {
                 kind: 'composite',
                 subExprs,
-                isProvenNonCellScalar: true,
+                isProvenNonCellScalar: matrixIsNonCell,
                 matrixShape,
                 range,
                 rawText
@@ -2374,6 +2415,7 @@ function parseExpression (
     const subExprs: FieldExpr[] = []
     let i = trimmed.startOffset
     let sawNonScalarOp = false
+    let sawProvenNonCellOp = false
     const arithmetic: string[] = []
     let arithmeticOnly = true
     while (i < trimmed.endOffset) {
@@ -2446,7 +2488,31 @@ function parseExpression (
         if (op != null) {
             arithmetic.push(op)
             if (ch === '-' || ch === '+') arithmetic.push(ch === '-' ? 'uminus' : 'uplus')
+            sawProvenNonCellOp = true
             i += ch === '.' ? 2 : 1
+            continue
+        }
+        if (ch === '\\' || (ch === '.' && ctx.text[i + 1] === '\\')) {
+            sawProvenNonCellOp = true
+            arithmeticOnly = false
+            i += ch === '.' ? 2 : 1
+            continue
+        }
+        if (
+            (ch === '=' && ctx.text[i + 1] === '=') ||
+            (ch === '~' && ctx.text[i + 1] === '=') ||
+            (ch === '<' && ctx.text[i + 1] === '=') ||
+            (ch === '>' && ctx.text[i + 1] === '=')
+        ) {
+            sawProvenNonCellOp = true
+            arithmeticOnly = false
+            i += 2
+            continue
+        }
+        if (ch === '<' || ch === '>' || ch === '~' || ch === ':' || ch === '&' || ch === '|') {
+            sawProvenNonCellOp = true
+            arithmeticOnly = false
+            i += 1
             continue
         }
         if (IDENT_START_RE.test(ch)) {
@@ -2474,7 +2540,7 @@ function parseExpression (
     return {
         kind: 'composite',
         subExprs,
-        isProvenNonCellScalar: !sawNonScalarOp,
+        isProvenNonCellScalar: !sawNonScalarOp && sawProvenNonCellOp,
         arithmetic: arithmeticOnly && arithmetic.length > 0 && !sawNonScalarOp ? arithmetic : undefined,
         range,
         rawText
@@ -3019,6 +3085,62 @@ function parseSingleStatement (
     return { kind: 'expr', expr, range }
 }
 
+function expandInlineBlockKeywords (
+    rawStmts: readonly RawStatement[],
+    text: string,
+    ctx: ParseContext
+): RawStatement[] {
+    const out: RawStatement[] = []
+    const pushWithSplit = (raw: RawStatement, depth = 0): void => {
+        if (depth > MAX_STMT_DEPTH) {
+            out.push(raw)
+            return
+        }
+        const lead = readIdentifierAt(text, raw.startOffset)
+        if (lead != null && (lead.name === 'else' || lead.name === 'otherwise' || lead.name === 'try')) {
+            const tail = trimCodeSpan(text, lead.endOffset, raw.endOffset)
+            if (tail != null) {
+                out.push({ startOffset: raw.startOffset, endOffset: lead.endOffset })
+                pushWithSplit({ startOffset: tail.startOffset, endOffset: tail.endOffset }, depth + 1)
+                return
+            }
+        }
+        if (lead != null && lead.name === 'catch') {
+            const tail = trimCodeSpan(text, lead.endOffset, raw.endOffset)
+            if (tail != null) {
+                const cId = readIdentifierAt(text, tail.startOffset)
+                if (cId != null && cId.endOffset === tail.endOffset) {
+                    out.push(raw)
+                    return
+                }
+                const afterId = cId != null ? trimCodeSpan(text, cId.endOffset, tail.endOffset) : null
+                const afterCh = afterId != null ? text[afterId.startOffset] : ''
+                if (cId == null || (afterId != null && !IDENT_START_RE.test(afterCh))) {
+                    out.push({ startOffset: raw.startOffset, endOffset: lead.endOffset })
+                    pushWithSplit({ startOffset: tail.startOffset, endOffset: tail.endOffset }, depth + 1)
+                    return
+                }
+                ctx.syntaxIssues.push({
+                    uri: ctx.uri,
+                    range: ctx.sourceIndex.rangeFromOffsets(raw.startOffset, raw.endOffset),
+                    expression: text.slice(raw.startOffset, raw.endOffset).slice(0, 80),
+                    reason: 'Inline statement after catch variable is ambiguous or unsupported.'
+                })
+                out.push({ startOffset: raw.startOffset, endOffset: cId.endOffset })
+                if (afterId != null) {
+                    pushWithSplit({ startOffset: afterId.startOffset, endOffset: afterId.endOffset }, depth + 1)
+                }
+                return
+            }
+        }
+        out.push(raw)
+    }
+    for (const raw of rawStmts) {
+        pushWithSplit(raw)
+    }
+    return out
+}
+
 function parseStatementBlock (
     rawStmts: readonly RawStatement[],
     startIdx: number,
@@ -3528,7 +3650,9 @@ function classifyPersistentVars (
     persistentVars: ReadonlySet<string>,
     stmts: readonly FieldStmt[],
     inputParamNames: ReadonlySet<string>,
-    binding: PersistentGuardBinding
+    binding: PersistentGuardBinding,
+    nestedMutatedVars: ReadonlySet<string>,
+    shadowedBuiltins: ReadonlySet<string>
 ): Map<string, PersistentVarClassification> {
     const result = new Map<string, PersistentVarClassification>()
     if (persistentVars.size === 0) {
@@ -3541,6 +3665,51 @@ function classifyPersistentVars (
     const guardArgDependent = new Set<string>()
     const writesOutsideGuard = new Set<string>()
     const guardBlockCount = new Map<string, number>()
+
+    for (const pv of persistentVars) {
+        if (nestedMutatedVars.has(pv)) {
+            writesOutsideGuard.add(pv)
+        }
+    }
+
+    const markAllMutated = (): void => {
+        for (const pv of persistentVars) {
+            writesOutsideGuard.add(pv)
+        }
+    }
+
+    const checkDynamicPersistentMutations = (block: readonly FieldStmt[]): void => {
+        for (const s of block) {
+            if (s.kind === 'bare_load') {
+                markAllMutated()
+                continue
+            }
+            if (s.kind === 'clear') {
+                if (s.targets === 'all') {
+                    markAllMutated()
+                } else {
+                    for (const t of s.targets) {
+                        if (persistentVars.has(t)) writesOutsideGuard.add(t)
+                    }
+                }
+                continue
+            }
+            if (someFieldStmtChild(s, {
+                onExpr: e =>
+                    e.kind === 'call' &&
+                    !shadowedBuiltins.has(e.calleeName.toLowerCase()) &&
+                    ['eval', 'evalc', 'evalin', 'assignin', 'run'].includes(e.calleeName.toLowerCase()),
+                onBlock: inner => {
+                    checkDynamicPersistentMutations(inner)
+                    return false
+                },
+                includeStructMergeFallback: false
+            })) {
+                markAllMutated()
+            }
+        }
+    }
+    checkDynamicPersistentMutations(stmts)
 
     for (const stmt of stmts) {
         if (
@@ -3623,7 +3792,14 @@ export function classifyBoundPersistentVars (
     if (scope.hasVarargin) {
         inputParamNames.add('varargin')
     }
-    return classifyPersistentVars(scope.persistentVars, scope.statements, inputParamNames, binding)
+    return classifyPersistentVars(
+        scope.persistentVars,
+        scope.statements,
+        inputParamNames,
+        binding,
+        scope.nestedMutatedVars,
+        scope.shadowedBuiltins
+    )
 }
 
 type RawKeyTarget = { readonly root: string, readonly prefix: readonly string[] } | 'ambiguous'
@@ -5131,6 +5307,7 @@ export function extractFileFieldPathIR (
         shadowedBuiltins: Set<string>
         hasWildcardImport: boolean
         nestedMutatedVars: Set<string>
+        nestedSharedVars: Set<string>
         nonStructDeclRanges: Range[]
         hasSerialLoop: boolean
         hasRepeatingArgs: boolean
@@ -5222,10 +5399,28 @@ export function extractFileFieldPathIR (
         const hasWildcardImport = scopeImports.wildcardPrefixes.length > 0
 
         const nestedMutatedVars = new Set<string>()
+        const nestedSharedVars = new Set<string>()
         if (entry.scope instanceof MatlabFunctionScopeInfo) {
             for (const v of localVarNames) {
                 if (hasNestedMutationOfVar(entry.scope, v)) {
                     nestedMutatedVars.add(v)
+                    nestedSharedVars.add(v)
+                } else if (hasNestedReferenceOfVar(entry.scope, v)) {
+                    nestedSharedVars.add(v)
+                }
+            }
+            if (entry.parentFunctionScopes.length > 0) {
+                const parentVars = new Set<string>()
+                for (const pScope of entry.parentFunctionScopes) {
+                    for (const pv of pScope.variables.keys()) {
+                        parentVars.add(pv)
+                    }
+                }
+                for (const v of localVarNames) {
+                    if (parentVars.has(v) && !isNestedScopeShadowingVar(entry.scope, v)) {
+                        nestedSharedVars.add(v)
+                        nestedMutatedVars.add(v)
+                    }
                 }
             }
         }
@@ -5271,7 +5466,8 @@ export function extractFileFieldPathIR (
         const argsBlockIR = entry.scope instanceof MatlabFunctionScopeInfo
             ? extractArgumentsBlockFieldIR(sourceIndex, entry.scope, entry.inputParams, parseCtx)
             : { hasRepeatingArgs: false, firstRepeatingParamIndex: null, nameValueParams: [], positionalParamDefaults: [] }
-        const blockRes = parseStatementBlock(rawStmts, 0, new Set(), parseCtx, persistentVars)
+        const expandedRawStmts = expandInlineBlockKeywords(rawStmts, normalizedSourceText, parseCtx)
+        const blockRes = parseStatementBlock(expandedRawStmts, 0, new Set(), parseCtx, persistentVars)
         const writtenStmtVars = new Set<string>()
         collectWrittenVarsInStmts(blockRes.stmts, writtenStmtVars)
         for (const w of writtenStmtVars) {
@@ -5306,6 +5502,7 @@ export function extractFileFieldPathIR (
             shadowedBuiltins,
             hasWildcardImport,
             nestedMutatedVars,
+            nestedSharedVars,
             nonStructDeclRanges,
             hasSerialLoop: parseCtx.hasSerialLoop,
             hasRepeatingArgs: argsBlockIR.hasRepeatingArgs,
@@ -5368,6 +5565,7 @@ export function extractFileFieldPathIR (
             shadowedBuiltins: p.shadowedBuiltins,
             hasWildcardImport: p.hasWildcardImport,
             nestedMutatedVars: p.nestedMutatedVars,
+            nestedSharedVars: p.nestedSharedVars,
             hasSerialLoop: p.hasSerialLoop,
             ...parameterAnalysis,
             nonStructDeclRanges: p.nonStructDeclRanges,

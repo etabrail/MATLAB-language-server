@@ -277,6 +277,7 @@ export type ValueVersionNode =
         readonly from: VersionSet
         readonly cellInput?: boolean
         readonly structPaths?: ReadonlySet<string>
+        readonly nonScalarReplica?: boolean
         readonly uri: string
         readonly range: Range
     }
@@ -295,6 +296,7 @@ export type ValueVersionNode =
         readonly path: readonly string[]
         readonly occurrence: FieldPathOccurrence
         readonly siteId?: string
+        readonly nonScalarReplica?: boolean
         readonly rhs: VersionSet
     }
     | {
@@ -550,9 +552,14 @@ export const HARMLESS_PURE_EXTERNAL_BUILTINS = new Set([
     'issparse', 'iscell', 'nnz', 'sin', 'cos', 'atan2', 'hypot', 'conv', 'upfirdn', 'rcosdesign', 'xor', 'cast', 'linspace',
     'isequal', 'isequaln', 'intmax', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt',
     'rand', 'randn', 'randperm', 'prod', 'floor', 'ceil', 'round', 'fix', 'mod', 'rem', 'sprintf', 'fprintf',
-    'strcmp', 'strcmpi', 'sort', 'unique', 'lower', 'upper', 'strtrim', 'strlength',
-    'fileread', 'fullfile', 'fileparts', 'error', 'rethrow', 'warning', 'assert',
+    'strcmp', 'strcmpi', 'strlength',
+    'fileread', 'fileparts', 'error', 'rethrow', 'warning', 'assert',
     'nargin', 'nargout', 'exist', 'class', 'isa', 'disp', 'tic', 'toc'
+])
+
+/** Pure builtins that preserve cell arrays when given cell-array inputs. */
+export const CELL_PRESERVING_EXTERNAL_BUILTINS: ReadonlySet<string> = new Set([
+    'sort', 'unique', 'lower', 'upper', 'strtrim', 'fullfile'
 ])
 
 const PRODUCER_PRESENCE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
@@ -765,6 +772,7 @@ export class VersionGraph {
     readonly paramIncomingArgs = new Map<VersionId, Set<VersionId>>()
     readonly eagerParamIncomingArgs = new Map<VersionId, Set<VersionId>>()
     readonly primitiveArguments = new Set<VersionId>()
+    readonly omittedParamCallers = new Set<VersionId>()
     readonly paramDefaultBranches = new Map<VersionId, { readonly scopeKey: string, readonly paramIndex: number, readonly defaultVs: VersionSet }>()
     readonly payloadParameters = new Set<VersionId>()
     readonly dictionaryMembers = new Map<string, Set<VersionId>>()
@@ -796,6 +804,7 @@ export class VersionGraph {
         this.paramIncomingArgs.clear()
         this.eagerParamIncomingArgs.clear()
         this.primitiveArguments.clear()
+        this.omittedParamCallers.clear()
         this.paramDefaultBranches.clear()
         this.payloadParameters.clear()
         this.dictionaryMembers.clear()
@@ -2034,7 +2043,8 @@ export class VersionGraph {
                             const incoming = this.paramIncomingArgs.get(node.id)
                             if (incoming != null && incoming.size > 0) {
                                 const sub = yield this.getPathPresenceInner(incoming, path, inProgress, activeNodeCounts, witnessOnly, null)
-                                nodeVal = sub.val
+                                const hasAbsentCaller = this.primitiveArguments.has(node.id) || this.omittedParamCallers.has(node.id)
+                                nodeVal = hasAbsentCaller && sub.val === 'always' ? 'conditional' : sub.val
                                 nodeCycle = sub.hitCycle
                             } else {
                                 nodeVal = 'unknown'
@@ -2934,8 +2944,20 @@ export class VersionGraph {
                         if (node.cellSlot != null) {
                             const slot = this.cellElement(inp.set, node.cellSlot)
                             if (slot != null) {
-                                res = slot
-                                break
+                                const origTaints = this.nodeTaints.get(id)
+                                if (origTaints != null && origTaints.length > 0 && slot.size > 0) {
+                                    res = new Set([this.addNode({
+                                        kind: 'copy',
+                                        id: this.allocId('slot_i'),
+                                        from: slot,
+                                        uri: node.uri,
+                                        range: node.range
+                                    })])
+                                    break
+                                }
+                                visiting.delete(id)
+                                memo.set(id, slot)
+                                return slot
                             }
                         }
                         let cell: CellLayout | undefined

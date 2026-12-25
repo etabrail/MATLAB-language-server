@@ -1142,15 +1142,15 @@ export async function findFieldPathUsagesFromGraph (
                     }
                     case 'write': {
                         // If this node is the RHS of `parent.k = node`, track under `[...child.path, ...path]`
-                        if (child.rhs.has(nodeId) && !child.prev.has(nodeId)) {
+                        if (child.rhs.has(nodeId)) {
                             yield walkForwardVersionPreserving(childId, [...child.path, ...path], canCrossSymbolicOutput, fwdStack)
-                        } else if (child.prev.has(nodeId)) {
+                        }
+                        if (child.prev.has(nodeId)) {
                             // STOP at EVERY overlapping write (ancestor, exact, OR descendant)!
-                            if (pathsOverlap(child.path, path)) {
-                                break
+                            if (!pathsOverlap(child.path, path)) {
+                                // Strictly disjoint write: version of `path` is preserved!
+                                yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                             }
-                            // Strictly disjoint write: version of `path` is preserved!
-                            yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
                         }
                         break
                     }

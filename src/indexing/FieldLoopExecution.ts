@@ -25,7 +25,7 @@ export interface ForLoopIterationFacts {
 export type ForLoopHeaderOutcome<TValue> =
     | { readonly kind: 'always_throws' }
     | { readonly kind: 'known_empty', readonly canThrow: boolean, readonly emptyNumeric?: boolean }
-    | { readonly kind: 'exact', readonly count: number, readonly canThrow: boolean, readonly scalarValue?: TValue }
+    | { readonly kind: 'exact', readonly count: number, readonly canThrow: boolean, readonly scalarValue?: TValue, readonly columnValues?: readonly TValue[], readonly unmodeledInput?: TValue }
     | { readonly kind: 'maybe_scalar', readonly canThrow: boolean, readonly scalarValue: TValue }
     | { readonly kind: 'unknown', readonly canThrow: boolean, readonly unmodeledInput?: TValue }
 
@@ -127,8 +127,8 @@ export interface LoopExecutionOps<TEnv, TValue> {
         captureThrowPoints: boolean
     ) => FieldBlockExecutionResult<TEnv>
     readonly hasEnvChanged: (prev: TEnv, next: TEnv) => { readonly changed: boolean, readonly hitDepthCap: boolean }
-    readonly onUnrollBudgetExceeded: (preLoopEnv: TEnv, exitEnv: TEnv) => void
-    readonly onNonConverged: (preLoopEnv: TEnv, exitEnv: TEnv) => void
+    readonly onUnrollBudgetExceeded: (preLoopEnv: TEnv, exitEnvs: readonly TEnv[]) => void
+    readonly onNonConverged: (preLoopEnv: TEnv, exitEnvs: readonly TEnv[]) => void
     readonly withUnspecializedLoopVars: <R>(fn: () => R) => R
 }
 
@@ -197,6 +197,7 @@ interface ExactForLoopParams<TEnv, TValue> {
     readonly captureThrowPoints: boolean
     readonly exactCount: number
     readonly scalarValue?: TValue
+    readonly columnValues?: readonly TValue[]
     readonly unroll: LoopUnrollConfig
     readonly ops: LoopExecutionOps<TEnv, TValue>
     readonly throwEnvs: TEnv[]
@@ -217,7 +218,7 @@ type ExactForLoopOutcome<TEnv> =
 
 /** Executes an exact nonempty serial loop, returning one explicit state transition on budget exhaustion. */
 function executeExactForLoop<TEnv, TValue> (params: ExactForLoopParams<TEnv, TValue>): ExactForLoopOutcome<TEnv> {
-    const { statement, loopVar, entryEnv, incomingConditional, captureThrowPoints, exactCount, scalarValue, unroll, ops, throwEnvs } = params
+    const { statement, loopVar, entryEnv, incomingConditional, captureThrowPoints, exactCount, scalarValue, columnValues, unroll, ops, throwEnvs } = params
     if (!unroll.canConsumeUnrollStep()) {
         return {
             kind: 'fallback',
@@ -261,8 +262,9 @@ function executeExactForLoop<TEnv, TValue> (params: ExactForLoopParams<TEnv, TVa
         unroll.consumeUnrollStep()
         const keyItem = keySubstitution?.keys[kIdx]
         const bodyStart = ops.cloneEnv(iterEnv)
-        if (scalarValue !== undefined) {
-            ops.bindLoopVar(bodyStart, loopVar, scalarValue)
+        const iterValue = columnValues?.[kIdx] ?? scalarValue
+        if (iterValue !== undefined) {
+            ops.bindLoopVar(bodyStart, loopVar, iterValue)
         } else {
             ops.clearLoopVar(bodyStart, loopVar)
         }
@@ -456,12 +458,16 @@ function executeIterativeLoop<TEnv, TValue> (
         ops.joinEnvs
     )
 
+    const affectedEnvs: TEnv[] = [...spec.returnEnvs, ...spec.throwEnvs]
     if (outcome.canFallThrough) {
+        affectedEnvs.push(outcome.env)
+    }
+    if (affectedEnvs.length > 0) {
         if (spec.forceSinglePass) {
-            ops.onUnrollBudgetExceeded(spec.preLoopEnv, outcome.env)
+            ops.onUnrollBudgetExceeded(spec.preLoopEnv, affectedEnvs)
         }
         if (!loopConverged) {
-            ops.onNonConverged(spec.preLoopEnv, outcome.env)
+            ops.onNonConverged(spec.preLoopEnv, affectedEnvs)
         }
     }
 
@@ -482,6 +488,7 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
     const afterHeaderEnv = ops.cloneEnv(entryEnv)
     let exactCount: number | null = null
     let scalarValue: TValue | undefined
+    let columnValues: readonly TValue[] | undefined
     let unmodeledInput: TValue | undefined
 
     if (isSerialFor) {
@@ -557,6 +564,8 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
         if (headerResult.kind === 'exact') {
             exactCount = headerResult.count
             scalarValue = headerResult.scalarValue
+            columnValues = headerResult.columnValues
+            unmodeledInput = headerResult.unmodeledInput
         } else {
             unmodeledInput = headerResult.unmodeledInput
         }
@@ -651,6 +660,7 @@ export function executeFieldLoop<TEnv, TValue> (params: ExecuteFieldLoopParams<T
             captureThrowPoints,
             exactCount,
             scalarValue,
+            columnValues,
             unroll,
             ops,
             throwEnvs

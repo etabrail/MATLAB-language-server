@@ -1015,5 +1015,33 @@ describe('FileInfoIndex', () => {
             assert.strictEqual(fileInfoIndex.hasCodeInfo(foobarUri), false)
             assert.strictEqual(fileInfoIndex.getEntry(foobarUri)?.status, 'skippedSizeLimit')
         })
+
+        it('preserves existing @Class method implementations against mismatched helper filenames and gives empty explicit sections a fallback name', () => {
+            const classFolder = 'C:\\repo\\@GuardClass'
+            const classdefUri = 'file:///C:/repo/@GuardClass/GuardClass.m'
+            const realMethodUri = 'file:///C:/repo/@GuardClass/doWork.m'
+            const mismatchedFileUri = 'file:///C:/repo/@GuardClass/otherFile.m'
+
+            fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('GuardClass', 'doWork', classFolder))
+            fileInfoIndex.parseAndStoreCodeInfo(realMethodUri, createAtClassMethodRaw('doWork', classFolder))
+            fileInfoIndex.parseAndStoreCodeInfo(mismatchedFileUri, createAtClassMethodRaw('doWork', classFolder))
+
+            const classInfo = fileInfoIndex.getClassInfo(classdefUri)
+            assert.ok(classInfo != null)
+            const method = classInfo.functionScopes.get('doWork')
+            assert.ok(method?.functionScopeInfo != null)
+            assert.strictEqual(
+                canonicalFileKey(method.functionScopeInfo.parentScope.codeInfo.uri),
+                canonicalFileKey(realMethodUri)
+            )
+
+            // Empty explicit %% section header gets a non-empty line-based fallback name
+            const sectionRaw = createSimpleFunctionRaw('withEmptySection')
+            sectionRaw.sections = [{ name: '   ', range: [2, 0, 4, 0], isExplicit: true }]
+            const sectionUri = 'file:///C:/repo/withEmptySection.m'
+            const parsed = fileInfoIndex.parseAndStoreCodeInfo(sectionUri, sectionRaw)
+            assert.strictEqual(parsed.sections.length, 1)
+            assert.strictEqual(parsed.sections[0].name, 'Section (line 3)')
+        })
     })
 })

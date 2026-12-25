@@ -33,7 +33,7 @@ export function getRangeUntilLineEnd (doc: TextDocument, line: number, char: num
  * @returns The text on the line
  */
 export function getTextOnLine (doc: TextDocument, line: number): string {
-    const textLines = doc.getText().split('\n')
+    const textLines = doc.getText().split(/\r\n|\r|\n/)
 
     if (line < 0 || line >= textLines.length) {
         throw new Error('Cannot get text for nonexistent line')

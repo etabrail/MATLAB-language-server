@@ -295,6 +295,10 @@ export default class SymbolQueryAnalysisSession {
         }
 
         await this.raceCancel(documentIndexer.ensureAllOpenDocumentsIndexed(this.documents.all()))
+        const openVersionsBeforeBarrier = new Map<string, number>()
+        for (const doc of this.documents.all()) {
+            openVersionsBeforeBarrier.set(canonicalFileKey(doc.uri), doc.version)
+        }
 
         let wsState: WorkspaceIndexState
         try {
@@ -306,6 +310,18 @@ export default class SymbolQueryAnalysisSession {
             this.throwIfCancelled()
             const limitation = err instanceof WorkspaceIndexTimeoutError ? 'indexing_timeout' : 'indexing_failed'
             return this.query({ eligibleKeys: new Set(), failedFiles: [], skippedFiles: [] }, new Set([limitation]))
+        }
+
+        // If any open document was opened, closed, or edited while ensureWorkspaceIndexed was in flight,
+        // retry so the next attempt flushes the updated open buffer instead of misclassifying it as failed.
+        const currentDocsAfterBarrier = this.documents.all()
+        if (currentDocsAfterBarrier.length !== openVersionsBeforeBarrier.size) {
+            return 'retry'
+        }
+        for (const doc of currentDocsAfterBarrier) {
+            if (openVersionsBeforeBarrier.get(canonicalFileKey(doc.uri)) !== doc.version) {
+                return 'retry'
+            }
         }
 
         if (wsState.state === 'idle') {

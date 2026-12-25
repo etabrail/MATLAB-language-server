@@ -3234,7 +3234,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                 }
             }), false)
 
-            h.registerFile(rootClsPath, rootClsSrc, createCodeInfo({
+            const rootClsUri = h.registerFile(rootClsPath, rootClsSrc, createCodeInfo({
                 hasClassInfo: true,
                 globalScope: {
                     variableDefinitions: [],
@@ -3444,17 +3444,18 @@ describe('DefinitionProvider (Wave 7)', () => {
                 }
             }))
 
-            return { h, pkgClsUri, pkgFnUri, nestedStepsUri, sameScopeClashUri, argDefaultsUri }
+            return { h, pkgClsUri, rootClsUri, pkgFnUri, nestedStepsUri, sameScopeClashUri, argDefaultsUri }
         }
 
-        // 1. Unknown release (`null`): R3 #2 Steps 4 (?Foo), 6 (obj.bar), 7 (Foo.stat) AND R3 #5 (same-scope clashFn)
-        //    ALL fail closed as `unsupported` because R2019a vs R2019b+ diverge!
+        // 1. Unknown release (`null`): R3 #2 Steps 6 (obj.bar), 7 (Foo.stat) AND R3 #5 (same-scope clashFn)
+        //    fail closed as `unsupported` because R2019a vs R2019b+ diverge; `?Foo` ignores imports and resolves root `Foo`.
         const unknownEnv = buildHarnessForEnv(null)
         const unknownMetaRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(3, 14) },
             unknownEnv.h.documentManager
         )
-        assert.strictEqual(unknownMetaRes.status, 'unsupported')
+        assert.strictEqual(unknownMetaRes.status, 'resolved')
+        assert.strictEqual(canonicalFileKey(unknownMetaRes.locations[0].uri), canonicalFileKey(unknownEnv.rootClsUri))
 
         const unknownVarRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(5, 13) },
@@ -3474,7 +3475,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         )
         assert.strictEqual(unknownClashRes.status, 'unsupported')
 
-        // 2. Known R2026b: Steps 4/6/7 resolve to `+pkg/Foo.m`; same-scope clashFn reports `ambiguous`!
+        // 2. Known R2026b: Steps 6/7 resolve to `+pkg/Foo.m`; `?Foo` ignores imports and resolves root `Foo.m`; same-scope clashFn reports `ambiguous`!
         sinon.restore()
         const r2026bEnv = buildHarnessForEnv({
             namelengthmax: 63,
@@ -3488,7 +3489,7 @@ describe('DefinitionProvider (Wave 7)', () => {
             r2026bEnv.h.documentManager
         )
         assert.strictEqual(r26MetaRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(r26MetaRes.locations[0].uri), canonicalFileKey(r2026bEnv.pkgClsUri))
+        assert.strictEqual(canonicalFileKey(r26MetaRes.locations[0].uri), canonicalFileKey(r2026bEnv.rootClsUri))
 
         const r26VarRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
             { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(5, 13) },

@@ -6,7 +6,7 @@ import {
     MatlabCodeInfo,
     MatlabFunctionScopeInfo
 } from './FileInfoIndex'
-import { parseEventDeclarations, SourceIndex } from './MatlabSourceRecovery'
+import { getScopeUri, parseEventDeclarations, SourceIndex } from './MatlabSourceRecovery'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../utils/FileNameUtils'
 
@@ -75,8 +75,11 @@ export function parseMatlabPathContext (uriOrFsPath: string): MatlabPathContext 
     let classFolder: string | null = null
     const packagePartsRev: string[] = []
 
+    const isPrivateDirSegment = (segment: string): boolean =>
+        process.platform === 'win32' ? segment.toLowerCase() === 'private' : segment === 'private'
+
     let idx = dirParts.length - 1
-    if (idx >= 0 && dirParts[idx] === 'private') {
+    if (idx >= 0 && isPrivateDirSegment(dirParts[idx])) {
         isPrivate = true
         idx -= 1
     }
@@ -91,7 +94,7 @@ export function parseMatlabPathContext (uriOrFsPath: string): MatlabPathContext 
         idx -= 1
     }
 
-    if (idx >= 0 && dirParts[idx] === 'private') {
+    if (idx >= 0 && isPrivateDirSegment(dirParts[idx])) {
         isPrivate = true
     }
 
@@ -237,17 +240,24 @@ export function buildPhysicalFileSymbolTree (
         })
     }
 
+    const ownFileKey = canonicalFileKey(codeInfo.uri)
     codeInfo.globalScopeInfo.functionScopes.forEach(functionInfo => {
-        if (functionInfo.functionScopeInfo != null) {
+        if (
+            functionInfo.functionScopeInfo != null &&
+            canonicalFileKey(getScopeUri(functionInfo.functionScopeInfo)) === ownFileKey
+        ) {
             roots.push(createFunctionSymbolNode(functionInfo.functionScopeInfo))
         }
     })
 
     codeInfo.sections.forEach(sectionInfo => {
         if (sectionInfo.isExplicit) {
+            const sectionName = sectionInfo.name.length > 0
+                ? sectionInfo.name
+                : `Section (line ${sectionInfo.range.start.line + 1})`
             roots.push({
                 symbol: DocumentSymbol.create(
-                    sectionInfo.name,
+                    sectionName,
                     undefined,
                     SymbolKind.Module,
                     sectionInfo.range,

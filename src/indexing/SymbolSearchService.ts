@@ -625,7 +625,7 @@ function findRefsOrDefs (
     } else if (scopedId instanceof ScopedMethodPrototypeDeclarationId) {
         return findMethodPrototypeDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
     } else { // ScopedPropertyDeclarationId
-        return findPropertyDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
+        return findPropertyDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
     }
 }
 
@@ -705,7 +705,8 @@ function findClassRefsOrDefs (
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
 function findPropertyDeclarationRefsOrDefs (
-    scopedId: ScopedPropertyDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedPropertyDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex?: SourceIndex | null, resolveSourceIndex?: SourceIndexResolver
 ): Location[] | RefsAndDefsResult {
     const needRefs = resultType !== ResultType.Definitions
     const needDefs = resultType !== ResultType.References
@@ -713,7 +714,9 @@ function findPropertyDeclarationRefsOrDefs (
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
-    sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, scopedId.scope.classInfo, scopedId.id.name)
+    sweepAndAccumulatePropertyRefsOrDefs(
+        fileScopedRefs, fileScopedDefs, scopedId.scope.classInfo, scopedId.id.name, sourceIndex, resolveSourceIndex
+    )
 
     return dottedPropertyIdentifierNarrowCombineAndFormat(
         fileScopedRefs, fileScopedDefs, Location.create(codeInfo.uri, scopedId.id.range), scopedId, resultType
@@ -934,8 +937,9 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
             return FunctionlikeType.Function
         } else {
             // If it is possible for the identifier to be a
-            // function-syntax method call
-            if (id.firstArgIdName != null && id.firstArgIdName.length > 0 && !firstArgIdDeclarationFound) {
+            // function-syntax method call (only single-component identifiers `foo(obj)` can be
+            // function-syntax method calls in MATLAB, never dotted `pkg.fn(obj)`).
+            if (id.components.length === 1 && id.firstArgIdName != null && id.firstArgIdName.length > 0 && !firstArgIdDeclarationFound) {
                 if (isDirectPresumedClassInstance(id.firstArgIdName, currentScope)) {
                     // If we are in a method's top-level scope
                     // and the first argument of the identifier/call
@@ -945,18 +949,15 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
                     firstArgIdDeclarationFound = true
                     presumedClassInstanceFound = true
                 } else {
-                    if (functionScopeHasShadowingDeclaration(currentScope, id.firstArgIdName, true)) {
+                    const scopeSource = resolveSourceIndex != null ? resolveSourceIndex(getScopeUri(currentScope)) : sourceIndex
+                    const isPersistentShadow = scopeSource != null &&
+                        parsePersistentDeclarations(scopeSource, currentScope).has(id.firstArgIdName)
+                    if (isPersistentShadow || functionScopeHasShadowingDeclaration(currentScope, id.firstArgIdName, true)) {
                         // If the first arg id is in a shadowing declaration
-                        // (function parameter or global declaration) that
+                        // (function parameter, global, or persistent declaration) that
                         // does not make it a presumed class instance, it
                         // is no longer possible for it to be designated a
-                        // presumed class instance - e.g., if a method
-                        // establishes obj as a presumed class instance, a
-                        // nested function declaring obj as a parameter will
-                        // shadow the presumed class instance, so if we find
-                        // the nested function's parameter declaration while
-                        // traversing up we will need to ignore the method's
-                        // parameter declaration when we encounter it later
+                        // presumed class instance.
                         firstArgIdDeclarationFound = true
                     }
                 }
@@ -1196,7 +1197,8 @@ function findVarSourcedRefsOrDefsHelper (
                             Location.create(
                                 getScopeUri(associatedClassInfo.classdefInfo),
                                 referencedProperty.range
-                            ), potentialClassMemberName, associatedClassInfo, needRefs, needDefsVariableOrProperty
+                            ), potentialClassMemberName, associatedClassInfo, needRefs, needDefsVariableOrProperty,
+                            sourceIndex, resolveSourceIndex
                         )
                     }
 
@@ -1258,12 +1260,13 @@ function findVarSourcedRefsOrDefsHelper (
  * @returns Information about the property's declaration and references and/or definitions
  */
 function getVarSourcedPropertyRefsOrDefs (
-    propertyDeclaration: Location, propertyName: string, classInfo: MatlabClassInfo, needRefs: boolean, needDefs: boolean
+    propertyDeclaration: Location, propertyName: string, classInfo: MatlabClassInfo, needRefs: boolean, needDefs: boolean,
+    sourceIndex?: SourceIndex | null, resolveSourceIndex?: SourceIndexResolver
 ): VarSourcedPropertyRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const fileScopedDefs: FileScopedIdentifier[] | undefined = needDefs ? [] : undefined
 
-    sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, classInfo, propertyName)
+    sweepAndAccumulatePropertyRefsOrDefs(fileScopedRefs, fileScopedDefs, classInfo, propertyName, sourceIndex, resolveSourceIndex)
 
     return {
         type: VarSourcedReferenceType.Property,
@@ -1545,7 +1548,7 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
  */
 function sweepAndAccumulatePropertyRefsOrDefs (
     refs: FileScopedIdentifier[] | undefined, defs: FileScopedIdentifier[] | undefined, classInfo: MatlabClassInfo,
-    propertyName: string
+    propertyName: string, sourceIndex?: SourceIndex | null, resolveSourceIndex?: SourceIndexResolver
 ): void {
     for (const method of classInfo.functionScopes.values()) {
         const methodFunctionScopeInfo: MatlabFunctionScopeInfo | undefined = method.functionScopeInfo
@@ -1555,7 +1558,7 @@ function sweepAndAccumulatePropertyRefsOrDefs (
 
             if (presumedClassInstanceName != null && presumedClassInstanceName.length > 0) {
                 sweepAndAccumulatePropertyRefsOrDefsFunctionScope(
-                    refs, defs, methodFunctionScopeInfo, propertyName, presumedClassInstanceName
+                    refs, defs, methodFunctionScopeInfo, propertyName, presumedClassInstanceName, sourceIndex, resolveSourceIndex
                 )
             }
         }
@@ -1580,13 +1583,20 @@ function sweepAndAccumulatePropertyRefsOrDefs (
  */
 function sweepAndAccumulatePropertyRefsOrDefsFunctionScope (
     refs: FileScopedIdentifier[] | undefined, defs: FileScopedIdentifier[] | undefined, scope: MatlabFunctionScopeInfo,
-    propertyName: string, presumedClassInstanceName: string
+    propertyName: string, presumedClassInstanceName: string,
+    sourceIndex?: SourceIndex | null, resolveSourceIndex?: SourceIndexResolver
 ): void {
-    if (!scope.functionInfo.isMethod && functionScopeHasShadowingDeclaration(scope, presumedClassInstanceName, true)) {
+    const scopeUri = getScopeUri(scope)
+    const scopeSource = resolveSourceIndex != null ? resolveSourceIndex(scopeUri) : sourceIndex
+    if (
+        !scope.functionInfo.isMethod &&
+        (
+            functionScopeHasShadowingDeclaration(scope, presumedClassInstanceName, true) ||
+            (scopeSource != null && parsePersistentDeclarations(scopeSource, scope).has(presumedClassInstanceName))
+        )
+    ) {
         return
     }
-
-    const scopeUri = getScopeUri(scope)
 
     refs?.push(
         ...getFileScopedReferencesForFirstComponentName(
@@ -1607,7 +1617,8 @@ function sweepAndAccumulatePropertyRefsOrDefsFunctionScope (
     for (const nestedFunction of scope.functionScopes.values()) {
         if (nestedFunction.functionScopeInfo != null) {
             sweepAndAccumulatePropertyRefsOrDefsFunctionScope(
-                refs, defs, nestedFunction.functionScopeInfo, propertyName, presumedClassInstanceName
+                refs, defs, nestedFunction.functionScopeInfo, propertyName, presumedClassInstanceName,
+                sourceIndex, resolveSourceIndex
             )
         }
     }
@@ -1827,11 +1838,14 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     }
 
     // Update presumed class instance name
+    const scopeUri = getScopeUri(scope)
     if (tp.type === FunctionlikeType.Unbound || tp.type === FunctionlikeType.Method) {
         if (tp.presumedClassInstanceName == null || tp.presumedClassInstanceName.length === 0) {
             tp.presumedClassInstanceName = getDirectPresumedClassInstanceName(scope) ?? undefined
         } else {
-            if (functionScopeHasShadowingDeclaration(scope, tp.presumedClassInstanceName, true)) {
+            const isPersistentShadow = sourceIndex != null &&
+                parsePersistentDeclarations(sourceIndex, scope).has(tp.presumedClassInstanceName)
+            if (isPersistentShadow || functionScopeHasShadowingDeclaration(scope, tp.presumedClassInstanceName, true)) {
                 if (tp.type === FunctionlikeType.Method) {
                     return
                 }
@@ -1848,6 +1862,7 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
         case FunctionlikeType.Unbound:
             functionSyntaxCallFilterPredicate = (id) => (
                 !tp.shadowingMethodFound ||
+                id.components.length !== 1 ||
                 id.firstArgIdName == null ||
                 id.firstArgIdName.length === 0 ||
                 (id.firstArgIdName !== tp.presumedClassInstanceName)
@@ -1855,14 +1870,13 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
             break
         case FunctionlikeType.Method:
             functionSyntaxCallFilterPredicate = (id) => (
+                id.components.length === 1 &&
                 id.firstArgIdName != null &&
                 id.firstArgIdName.length > 0 &&
                 (id.firstArgIdName === tp.presumedClassInstanceName)
             )
             break
     }
-
-    const scopeUri = getScopeUri(scope)
 
     // Function-syntax calls
     if (!(tp.type === FunctionlikeType.Method && tp.skipFunctionSyntaxReferences)) {
@@ -2028,7 +2042,7 @@ function dottedFunctionlikeIdentifierNarrowCombineAndFormat (
     if (scopedId instanceof ScopedFunctionDeclarationId || scopedId instanceof ScopedMethodPrototypeDeclarationId) {
         adjustedScopedIdComponents = [scopedId.id]
         adjustedSelectedComponentIndex = 0
-    } else if (areForMethod && scopedId.id.components.length > 1) {
+    } else if (areForMethod && scopedId instanceof ScopedVariableReference && scopedId.id.components.length > 1) {
         adjustedScopedIdComponents = scopedId.id.components.slice(1)
         adjustedSelectedComponentIndex = scopedId.selectedComponentIndex - 1
     } else {
@@ -2190,12 +2204,16 @@ async function findDefinitionsFromOutsideFile (
     unqualifiedDefinitionsTarget: string, definitionUri: string, indexer: Indexer, fileInfoIndex: FileInfoIndex,
     trackedView?: TrackedFileInfoView
 ): Promise<Location[] | null> {
-    if (!fileInfoIndex.hasCodeInfo(definitionUri)) {
-        // Index target file, if necessary
-        if (typeof indexer.indexFileFromDisk === 'function') {
-            await indexer.indexFileFromDisk(definitionUri)
-        } else {
-            await indexer.indexFile(definitionUri)
+    const existingEntry = fileInfoIndex.getEntry(definitionUri)
+    if (existingEntry == null || existingEntry.lifecycleState !== 'open') {
+        if (typeof indexer.ensureClosedFileIndexedFromDisk === 'function') {
+            await indexer.ensureClosedFileIndexedFromDisk(definitionUri)
+        } else if (!fileInfoIndex.hasCodeInfo(definitionUri)) {
+            if (typeof indexer.indexFileFromDisk === 'function') {
+                await indexer.indexFileFromDisk(definitionUri)
+            } else {
+                await indexer.indexFile(definitionUri)
+            }
         }
     }
 

@@ -3762,14 +3762,24 @@ export function findAnonymousLambdaParamAtPosition (
         return null
     }
 
-    // Walk backward across continued lines to find the start of the logical statement
+    // Walk backward across continued lines (including intervening comment/blank lines) to find
+    // the start of the logical statement
     let scanLine = position.line
     while (scanLine > 0) {
-        const prevLine = sourceIndex.lineText(scanLine - 1)
+        let probeLine = scanLine - 1
+        while (probeLine > 0) {
+            const trimmed = sourceIndex.lineText(probeLine).trim()
+            if (trimmed.length === 0 || trimmed.startsWith('%')) {
+                probeLine -= 1
+                continue
+            }
+            break
+        }
+        const prevLine = sourceIndex.lineText(probeLine)
         if (!prevLine.includes('...')) {
             break
         }
-        scanLine -= 1
+        scanLine = probeLine
     }
     const scanStart = sourceIndex.lineStartOffset(scanLine)
 
@@ -3804,47 +3814,50 @@ export function findAnonymousLambdaParamAtPosition (
             continue
         }
 
-        if (ch === '@' && text[i + 1] === '(') {
-            const closeParen = skipBalancedDelimited(text, i + 1)
-            if (closeParen > i + 2) {
-                const params: Array<{ name: string, start: number, end: number }> = []
-                let p = i + 2
-                const pEnd = closeParen - 1
-                while (p < pEnd) {
-                    const ws = skipHorizontalWhitespaceAndContinuations(text, p)
-                    p = ws.offset
-                    if (p >= pEnd) {
-                        break
-                    }
-                    if (text[p] === ',') {
-                        p += 1
-                        continue
-                    }
-                    const ident = readIdentifierAt(text, p)
-                    if (ident != null && ident.endOffset <= pEnd) {
-                        params.push({ name: ident.name, start: p, end: ident.endOffset })
-                        p = ident.endOffset
-                    } else {
-                        p += 1
-                    }
-                }
-
-                // Check if cursor is directly on one of the parameter declarations in `@(p1, p2)`
-                for (const param of params) {
-                    if (idStart >= param.start && idEnd <= param.end) {
-                        return {
-                            paramName: param.name,
-                            paramRange: sourceIndex.rangeFromOffsets(param.start, param.end)
+        if (ch === '@') {
+            const afterAt = skipHorizontalWhitespaceAndContinuations(text, i + 1).offset
+            if (text[afterAt] === '(') {
+                const closeParen = skipBalancedDelimited(text, afterAt)
+                if (closeParen > afterAt + 1) {
+                    const params: Array<{ name: string, start: number, end: number }> = []
+                    let p = afterAt + 1
+                    const pEnd = closeParen - 1
+                    while (p < pEnd) {
+                        const ws = skipHorizontalWhitespaceAndContinuations(text, p)
+                        p = ws.offset
+                        if (p >= pEnd) {
+                            break
+                        }
+                        if (text[p] === ',') {
+                            p += 1
+                            continue
+                        }
+                        const ident = readIdentifierAt(text, p)
+                        if (ident != null && ident.endOffset <= pEnd) {
+                            params.push({ name: ident.name, start: p, end: ident.endOffset })
+                            p = ident.endOffset
+                        } else {
+                            p += 1
                         }
                     }
-                }
 
-                if (params.length > 0 && closeParen <= idStart) {
-                    activeLambdas.push({ params, enclosingDelimiterDepth: delimiterDepth })
-                }
+                    // Check if cursor is directly on one of the parameter declarations in `@(p1, p2)`
+                    for (const param of params) {
+                        if (idStart >= param.start && idEnd <= param.end) {
+                            return {
+                                paramName: param.name,
+                                paramRange: sourceIndex.rangeFromOffsets(param.start, param.end)
+                            }
+                        }
+                    }
 
-                i = closeParen
-                continue
+                    if (params.length > 0 && closeParen <= idStart) {
+                        activeLambdas.push({ params, enclosingDelimiterDepth: delimiterDepth })
+                    }
+
+                    i = closeParen
+                    continue
+                }
             }
         }
 
