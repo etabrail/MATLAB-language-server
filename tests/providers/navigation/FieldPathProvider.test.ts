@@ -379,6 +379,8 @@ describe('FieldPathProvider (Wave 9a)', () => {
         const [first, second] = result.unresolvedCandidates
         assert.deepStrictEqual(first.range, second.range)
         assert.deepStrictEqual(new Set([first.category, second.category]), new Set(['reader', 'existence_check']))
+        assert.strictEqual('reason' in first, false)
+        assert.strictEqual('reason' in second, false)
     })
 
     it('excludes a helper without committed evidence and preserves verified locations', async () => {

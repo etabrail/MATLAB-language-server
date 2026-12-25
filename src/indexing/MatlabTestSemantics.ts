@@ -70,7 +70,6 @@ export interface FunctionBasedTestFacts {
 
 export interface AncestorUnknownEdge {
     readonly uri?: string
-    readonly reason: string
 }
 
 export interface AncestorWalkResult {
@@ -353,23 +352,10 @@ export function collectTransitiveAncestors (
                 if (unknownReason == null) {
                     unknownReason = edge.reason ?? `Undetermined inheritance legality for "${edge.rawBaseName}".`
                 }
-                let scopedEdge: AncestorUnknownEdge
-                if (parentNode?.kind === 'workspace') {
-                    scopedEdge = {
-                        uri: parentNode.defUri,
-                        reason: `Class "${parentNode.qualifiedName}" has undetermined Sealed/AllowedSubclasses attributes.`
-                    }
-                } else if (curNode?.kind === 'workspace') {
-                    scopedEdge = {
-                        uri: curNode.defUri,
-                        reason: `Inheritance legality for "${curNode.qualifiedName}" could not be determined.`
-                    }
-                } else {
-                    scopedEdge = {
-                        reason: 'Inheritance legality for an external ancestor could not be determined.'
-                    }
-                }
-                const edgeKey = `${scopedEdge.uri ?? ''}|${scopedEdge.reason}`
+                const scopedEdge: AncestorUnknownEdge = parentNode?.kind === 'workspace'
+                    ? { uri: parentNode.defUri }
+                    : (curNode?.kind === 'workspace' ? { uri: curNode.defUri } : {})
+                const edgeKey = scopedEdge.uri ?? ''
                 if (!seenUnknownEdgeKeys.has(edgeKey)) {
                     seenUnknownEdgeKeys.add(edgeKey)
                     unknownEdges.push(scopedEdge)

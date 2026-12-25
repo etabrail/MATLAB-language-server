@@ -948,7 +948,6 @@ export interface PreparedMultiSeedFile {
     readonly source: NavigationSourceRecord
     readonly status: 'ok' | 'failed' | 'skippedSizeLimit'
     readonly entry?: Readonly<FileIndexEntry>
-    readonly errorReason?: string
 }
 
 interface MultiSourceBindingState {
@@ -1173,8 +1172,7 @@ export class MultiBoundSourceGuard {
                     fileKey: binding.fileKey,
                     source: binding.source,
                     status: 'skippedSizeLimit',
-                    entry,
-                    errorReason: entry.errorInfo ?? `Seed file exceeds MATLAB.maxFileSizeForAnalysis: ${binding.canonicalUri}`
+                    entry
                 })
                 continue
             }
@@ -1185,8 +1183,7 @@ export class MultiBoundSourceGuard {
                     fileKey: binding.fileKey,
                     source: binding.source,
                     status: 'failed',
-                    entry,
-                    errorReason: entry?.errorInfo ?? `Seed file "${binding.canonicalUri}" lacks committed parse evidence.`
+                    entry
                 })
                 continue
             }
@@ -1198,8 +1195,7 @@ export class MultiBoundSourceGuard {
                     fileKey: binding.fileKey,
                     source: binding.source,
                     status: 'failed',
-                    entry,
-                    errorReason: `Seed file "${binding.canonicalUri}" lacks valid committed source evidence.`
+                    entry
                 })
                 continue
             }
