@@ -581,7 +581,7 @@ export const ESCAPE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set(
 ])
 
 export const MAX_FIXED_POINT_ITERS = 8
-export const MAX_SHAPE_FIELDS = 1024
+export const MAX_ENUMERATED_FIELDS_PER_RECEIVER = 1024
 // Count distinct consumer contexts separately from reconstructed fields.
 // The multipath compiler traverses about 75,000 contexts for 285 paths.
 export const MAX_SHAPE_VISITS = 100_000
@@ -2115,7 +2115,7 @@ export class VersionGraph {
                 continue
             }
             const paths: string[][] = [[]]
-            let remaining = MAX_SHAPE_FIELDS
+            let remaining = MAX_ENUMERATED_FIELDS_PER_RECEIVER
             for (const prefix of paths) {
                 if (remaining === 0) break
                 if (prefix.length >= MAX_TRAVERSAL_PREFIX_DEPTH) continue

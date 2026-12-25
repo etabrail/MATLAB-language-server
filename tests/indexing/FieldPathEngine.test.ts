@@ -8604,4 +8604,81 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         assert.strictEqual(usageRes.outcome, 'unsupported')
         assert.ok(usageRes.reason.includes('graph node budget'))
     })
+
+    it('reuses one cached workspace graph across alternating depths and site modes with fresh shape projections', async () => {
+        const leafArgs = Array.from({ length: 31 }, (_, i) => `'f${i}', ${i}`).join(', ')
+        const groupArgs = [
+            ...Array.from({ length: 32 }, (_, i) => `'g${i}', t`),
+            "'z', 1"
+        ].join(', ')
+        const src = [
+            'function y = consumer()',
+            `t = struct(${leafArgs});`,
+            `s = struct(${groupArgs});`,
+            'y = encode(s);',
+            'end',
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/consumer.m', src)
+        const pos = Position.create(2, 0)
+        const cachedSolve = await ws.buildCache()
+
+        const queryCached = async (maxDepth: number, siteMode: 'sampled' | 'counts'): Promise<StructShapeAnalysis> => {
+            const res = await describeStructShape({
+                targetUri: uri,
+                position: pos,
+                maxDepth,
+                siteMode,
+                eligibleKeys: ws.eligibleKeys,
+                failedFiles: [],
+                skippedFiles: [],
+                workspaceDiscoveryIncomplete: false,
+                missingReleaseEnv: false,
+                cachedSolve,
+                deps: ws.deps
+            })
+            assert.ok(res.outcome === 'analyzed')
+            return res
+        }
+
+        const sequence: ReadonlyArray<readonly [number, 'sampled' | 'counts']> = [
+            [1, 'counts'],
+            [2, 'sampled'],
+            [1, 'sampled'],
+            [2, 'counts'],
+            [1, 'counts']
+        ]
+        for (const [maxDepth, siteMode] of sequence) {
+            const cached = await queryCached(maxDepth, siteMode)
+            const uncached = await ws.queryShape(uri, pos, maxDepth, siteMode)
+            assert.deepStrictEqual(cached, uncached)
+            if (maxDepth === 1) {
+                assert.strictEqual(Object.keys(cached.fields).length, 33)
+                assert.ok('z' in cached.fields)
+                assert.strictEqual(cached.truncatedByDepth, true)
+                assert.deepStrictEqual(cached.coverageCauses, [
+                    { kind: 'unresolved_candidates', affects: ['consumed'] }
+                ])
+            } else {
+                assert.strictEqual(Object.keys(cached.fields).length, 32)
+                assert.ok(!('z' in cached.fields))
+                assert.strictEqual(cached.truncatedByDepth, false)
+                assert.deepStrictEqual(cached.coverageCauses, [
+                    { kind: 'unresolved_candidates', affects: ['consumed'] },
+                    { kind: 'field_limit', affects: ['produced', 'consumed'] }
+                ])
+            }
+        }
+    })
 })

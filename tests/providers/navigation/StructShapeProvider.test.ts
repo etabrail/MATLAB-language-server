@@ -634,4 +634,251 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.ok(res2.fields.a != null)
         assert.ok(res2.fields.peerField != null, 'Expected retry to include newly eligible peer file')
     })
+
+    const buildProjectionFixture = (includeZ: boolean): string => {
+        const leafArgs = Array.from({ length: 31 }, (_, i) => `'f${i}', ${i}`).join(', ')
+        const groupArgs = [
+            ...Array.from({ length: 32 }, (_, i) => `'g${i}', t`),
+            ...(includeZ ? ["'z', 1"] : [])
+        ].join(', ')
+        return [
+            'function y = consumer()',
+            `t = struct(${leafArgs});`,
+            `s = struct(${groupArgs});`,
+            'y = encode(s);',
+            'end',
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+    }
+
+    const countEncodedFields = (fields: Readonly<Record<string, { readonly children?: Readonly<Record<string, unknown>> }>>): number =>
+        Object.values(fields).reduce(
+            (sum, node) => sum + 1 + (node.children == null ? 0 : countEncodedFields(node.children as Readonly<Record<string, { readonly children?: Readonly<Record<string, unknown>> }>>)),
+            0
+        )
+
+    for (const includeZ of [true, false]) {
+        for (const maxDepth of [1, 2]) {
+            for (const siteMode of ['counts', 'sampled'] as const) {
+                it(`projects only returned nodes for ${includeZ ? 'with-z' : 'exact'} fixture at depth ${maxDepth} (${siteMode})`, async () => {
+                    const h = createFieldAnalysisProviderHarness()
+                    const uri = h.addFile('/repo/consumer.m', buildProjectionFixture(includeZ))
+                    const target = h.target(uri, 2, 0)
+                    const result = await h.provider.handleStructShapeWithStatusRequest(
+                        { target, maxDepth, siteMode },
+                        h.documentManager
+                    )
+                    assert.ok(result.outcome === 'analyzed')
+                    assert.strictEqual(result.maxDepth, maxDepth)
+                    assert.strictEqual(result.truncatedByDepth, maxDepth === 1)
+                    assert.strictEqual(result.unresolvedCandidateCount, includeZ ? 2 : 0)
+
+                    const expectedGroups = Array.from({ length: 32 }, (_, i) => `g${i}`).sort()
+                    if (includeZ && maxDepth === 1) {
+                        assert.strictEqual(countEncodedFields(result.fields), 33)
+                        assert.deepStrictEqual(Object.keys(result.fields), [...expectedGroups, 'z'])
+                        assert.deepStrictEqual(result.coverageCauses, [
+                            { kind: 'unresolved_candidates', affects: ['consumed'] }
+                        ])
+                        for (const group of expectedGroups) {
+                            const node = result.fields[group]
+                            assert.strictEqual(node.truncatedByDepth, true)
+                            assert.strictEqual(node.children, undefined)
+                            assert.strictEqual(node.produced, 'always')
+                            assert.strictEqual(node.consumed, 'optional')
+                            assert.strictEqual(node.hasExistenceCheck, true)
+                            assert.strictEqual(node.status, undefined)
+                        }
+                        const leafZ = result.fields.z
+                        assert.strictEqual(leafZ.truncatedByDepth, undefined)
+                        assert.strictEqual(leafZ.children, undefined)
+                        assert.strictEqual(leafZ.produced, 'always')
+                        assert.strictEqual(leafZ.consumed, 'optional')
+                        assert.strictEqual(leafZ.hasExistenceCheck, true)
+                        assert.strictEqual(leafZ.status, undefined)
+                        if (siteMode === 'counts') {
+                            assert.deepStrictEqual(leafZ.omittedBySource, [
+                                { sourceId: 0, producers: 1, readers: 1, existenceChecks: 1 }
+                            ])
+                        } else {
+                            assert.ok('siteContexts' in result)
+                            assert.strictEqual(leafZ.producers?.length, 1)
+                            assert.strictEqual(leafZ.readers?.length, 1)
+                            assert.strictEqual(leafZ.existenceChecks?.length, 1)
+                            assert.strictEqual(leafZ.omittedBySource, undefined)
+                        }
+                    } else if (includeZ && maxDepth === 2) {
+                        assert.strictEqual(countEncodedFields(result.fields), 1024)
+                        assert.deepStrictEqual(Object.keys(result.fields), expectedGroups)
+                        assert.strictEqual(result.fields.z, undefined)
+                        assert.deepStrictEqual(result.coverageCauses, [
+                            { kind: 'unresolved_candidates', affects: ['consumed'] },
+                            { kind: 'field_limit', affects: ['produced', 'consumed'] }
+                        ])
+                    } else if (!includeZ && maxDepth === 1) {
+                        assert.strictEqual(countEncodedFields(result.fields), 32)
+                        assert.deepStrictEqual(Object.keys(result.fields), expectedGroups)
+                        assert.deepStrictEqual(result.coverageCauses, [])
+                        for (const group of expectedGroups) {
+                            assert.strictEqual(result.fields[group].truncatedByDepth, true)
+                            assert.strictEqual(result.fields[group].children, undefined)
+                            assert.strictEqual(result.fields[group].status, undefined)
+                        }
+                    } else {
+                        assert.strictEqual(countEncodedFields(result.fields), 1024)
+                        assert.deepStrictEqual(Object.keys(result.fields), expectedGroups)
+                        assert.deepStrictEqual(result.coverageCauses, [])
+                        for (const group of expectedGroups) {
+                            assert.strictEqual(result.fields[group].truncatedByDepth, undefined)
+                            assert.strictEqual(Object.keys(result.fields[group].children ?? {}).length, 31)
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    it('preserves partial status from hidden producer and consumer descendants at depth 1', async () => {
+        const visitor = [
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ]
+
+        const producerPartialSrc = [
+            'function y = consumer(p)',
+            "s = struct('child', struct('u', p), 'z', 1);",
+            'v = s.child.u.gain;',
+            'y = encode(s);',
+            'end',
+            ...visitor
+        ].join('\n')
+
+        const consumerPartialSrc = [
+            'function y = consumer(k)',
+            "s = struct('child', struct('u', struct('gain', 1)), 'z', 1);",
+            'v = s.child.u.(k);',
+            'y = encode(s);',
+            'end',
+            ...visitor
+        ].join('\n')
+
+        for (const siteMode of ['counts', 'sampled'] as const) {
+            const hProd = createFieldAnalysisProviderHarness()
+            const prodUri = hProd.addFile('/repo/prodPartial.m', producerPartialSrc)
+            const prodRes = await hProd.provider.handleStructShapeWithStatusRequest(
+                { target: hProd.target(prodUri, 1, 0), maxDepth: 1, siteMode },
+                hProd.documentManager
+            )
+            assert.ok(prodRes.outcome === 'analyzed')
+            assert.strictEqual(prodRes.truncatedByDepth, true)
+            assert.deepStrictEqual(Object.keys(prodRes.fields), ['child', 'z'])
+            assert.strictEqual(prodRes.fields.child.status, 'partial')
+            assert.strictEqual(prodRes.fields.child.truncatedByDepth, true)
+            assert.strictEqual(prodRes.fields.child.children, undefined)
+            assert.strictEqual(prodRes.fields.z.status, undefined)
+            assert.strictEqual(prodRes.fields.z.truncatedByDepth, undefined)
+            assert.ok(prodRes.coverageCauses.some(cause => cause.kind === 'unresolved_candidates' && cause.affects.includes('produced')))
+            assert.strictEqual(prodRes.coverageCauses.some(cause => cause.kind === 'field_limit'), false)
+            sinon.restore()
+
+            const hCons = createFieldAnalysisProviderHarness()
+            const consUri = hCons.addFile('/repo/consPartial.m', consumerPartialSrc)
+            const consRes = await hCons.provider.handleStructShapeWithStatusRequest(
+                { target: hCons.target(consUri, 1, 0), maxDepth: 1, siteMode },
+                hCons.documentManager
+            )
+            assert.ok(consRes.outcome === 'analyzed')
+            assert.strictEqual(consRes.truncatedByDepth, true)
+            assert.deepStrictEqual(Object.keys(consRes.fields), ['child', 'z'])
+            assert.strictEqual(consRes.fields.child.status, 'partial')
+            assert.strictEqual(consRes.fields.child.truncatedByDepth, true)
+            assert.strictEqual(consRes.fields.child.children, undefined)
+            assert.strictEqual(consRes.fields.z.status, undefined)
+            assert.strictEqual(consRes.fields.z.truncatedByDepth, undefined)
+            assert.deepStrictEqual(consRes.coverageCauses, [
+                { kind: 'unresolved_candidates', affects: ['consumed'] }
+            ])
+            sinon.restore()
+        }
+    })
+
+    it('omits source entries for helper sites that appear only under hidden descendants', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const consumerSrc = [
+            'function y = consumer()',
+            "s = struct('child', makeLeaf(), 'z', 1);",
+            'y = encode(s);',
+            'end',
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ].join('\n')
+        const helperSrc = "function leaf = makeLeaf()\nleaf = struct('deep', 1);\nend"
+        const uri = h.addFile('/repo/consumer.m', consumerSrc)
+        const helper = h.addFile('/repo/makeLeaf.m', helperSrc, { openInEditor: false })
+        h.setOnResolvePath(name => name === 'makeLeaf' ? makeResolvedPathResult(helper) : { status: 'not_found' })
+        const target = h.target(uri, 1, 0)
+
+        for (const siteMode of ['counts', 'sampled'] as const) {
+            const shallow = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 1, siteMode }, h.documentManager)
+            assert.ok(shallow.outcome === 'analyzed')
+            assert.deepStrictEqual(shallow.sources, [target.source])
+            assert.strictEqual(shallow.fields.child.truncatedByDepth, true)
+            assert.strictEqual(shallow.fields.child.children, undefined)
+
+            const deep = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 2, siteMode }, h.documentManager)
+            assert.ok(deep.outcome === 'analyzed')
+            assert.deepStrictEqual(deep.sources, [
+                target.source,
+                { uri: helper, lifecycleState: 'closed', rawByteSha256: computeSourceDigest(helperSrc) }
+            ])
+            assert.ok(deep.fields.child.children?.deep != null)
+        }
+    })
+
+    it('handles prototype-named struct fields safely during depth projection', async () => {
+        const h = createFieldAnalysisProviderHarness()
+        const src = [
+            'function s = build()',
+            "s = struct('constructor', struct('toString', 1), 'z', 2);",
+            'end'
+        ].join('\n')
+        const uri = h.addFile('/repo/build.m', src)
+        const target = h.target(uri, 1, 0)
+
+        const shallow = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 1, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(shallow.outcome === 'analyzed')
+        assert.deepStrictEqual(Object.keys(shallow.fields), ['constructor', 'z'])
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(shallow.fields, 'constructor'), true)
+        assert.strictEqual(shallow.fields.constructor.truncatedByDepth, true)
+        assert.strictEqual(shallow.fields.constructor.children, undefined)
+
+        const deep = await h.provider.handleStructShapeWithStatusRequest({ target, maxDepth: 2, siteMode: 'sampled' }, h.documentManager)
+        assert.ok(deep.outcome === 'analyzed')
+        assert.deepStrictEqual(Object.keys(deep.fields.constructor.children ?? {}), ['toString'])
+    })
 })

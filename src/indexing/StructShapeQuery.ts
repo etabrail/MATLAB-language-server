@@ -3,7 +3,6 @@
 import { FieldCandidates, FieldPathUnresolvedCandidate } from './FieldCandidates'
 import { FieldCoverage } from './FieldCoverage'
 import {
-    FieldOccurrence,
     FieldOccurrences,
     FieldPathOccurrence,
     KeyedFieldOccurrence
@@ -12,11 +11,7 @@ import { isValidMatlabFieldName } from './FieldPathExtractor'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 import {
     UnsupportedFieldAnalysis,
-    StructFieldPresence,
     StructFieldConsumption,
-    ShapeCounts,
-    StructShapeSiteMode,
-    AnalyzedShapeNode,
     StructShapeAnalysis,
     Traversal,
     runTraversalAsync,
@@ -28,7 +23,6 @@ import {
     UnlinkedAccessRecord,
     STRUCT_INTROSPECTION_TAINT_KINDS,
     ESCAPE_TAINT_KINDS,
-    MAX_SHAPE_FIELDS,
     MAX_SHAPE_VISITS,
     MAX_PRODUCED_SHAPE_VISITS,
     MAX_MATERIALIZED_FIELD_NODES,
@@ -60,6 +54,7 @@ import {
     validateSelectedFieldCursor
 } from './FieldEvalState'
 import { canExcludeUnlinkedAccess } from './FieldPathUsageQuery'
+import { StructShapeProjection } from './StructShapeProjection'
 
 // ============================================================================
 // Wave 9b: Cross-File Struct Shape / Contract Discovery
@@ -625,76 +620,6 @@ function joinProducedTrees (
     }
     const fields = joinProducedFieldMaps(trees.map(t => t.fields), hasAbsentBranch, budget)
     return { fields, truncatedByDepth, analysisLimited: analysisLimited || budget.exhausted, unresolved, origins }
-}
-
-function compareShapeSites (a: FieldOccurrence, b: FieldOccurrence): number {
-    if (a.conditional !== b.conditional) return a.conditional ? 1 : -1
-    const byUri = a.uri.localeCompare(b.uri)
-    if (byUri !== 0) return byUri
-    const byLine = a.range.start.line - b.range.start.line
-    if (byLine !== 0) return byLine
-    const byCharacter = a.range.start.character - b.range.start.character
-    if (byCharacter !== 0) return byCharacter
-    return a.syntaxKind.localeCompare(b.syntaxKind)
-}
-
-const NO_SHAPE_SITES: readonly FieldOccurrence[] = []
-
-/** Each occurrence contributes either a site or one count for its source. */
-function partitionShapeSites (
-    siteMode: StructShapeSiteMode,
-    producers: readonly FieldOccurrence[],
-    readers: Iterable<FieldOccurrence>,
-    existenceChecks: Iterable<FieldOccurrence>
-): Pick<AnalyzedShapeNode, 'producers' | 'readers' | 'existenceChecks' | 'omittedBySource'> {
-    const omitted = new Map<string, ShapeCounts>()
-    const groups = { producers, readers, existenceChecks }
-    const sample = (role: keyof typeof groups, limit: number): readonly FieldOccurrence[] => {
-        const selected: FieldOccurrence[] = []
-        const countOmitted = (site: FieldOccurrence): void => {
-            const { uri } = site
-            let row = omitted.get(uri)
-            if (row == null) {
-                row = { uri, producers: 0, readers: 0, existenceChecks: 0 }
-                omitted.set(uri, row)
-            }
-            row[role]++
-        }
-        for (const site of groups[role]) {
-            if (siteMode === 'counts') {
-                countOmitted(site)
-                continue
-            }
-            let low = 0
-            let high = selected.length
-            while (low < high) {
-                const mid = (low + high) >>> 1
-                if (compareShapeSites(site, selected[mid]) < 0) {
-                    high = mid
-                } else {
-                    low = mid + 1
-                }
-            }
-            if (low >= limit) {
-                countOmitted(site)
-                continue
-            }
-            const displaced = selected.length === limit ? selected.pop() : undefined
-            selected.splice(low, 0, site)
-            if (displaced != null) {
-                countOmitted(displaced)
-            }
-        }
-        return siteMode === 'sampled' ? selected : NO_SHAPE_SITES
-    }
-    const sites = {
-        producers: sample('producers', 3),
-        readers: sample('readers', 3),
-        existenceChecks: sample('existenceChecks', 2)
-    }
-    if (omitted.size === 0) return sites
-    const omittedBySource = Array.from(omitted.values()).sort((a, b) => a.uri < b.uri ? -1 : a.uri > b.uri ? 1 : 0)
-    return { ...sites, omittedBySource }
 }
 
 export async function describeStructShapeFromGraph (
@@ -2834,84 +2759,9 @@ export async function describeStructShapeFromGraph (
     }
 
     // ========================================================================
-    // Step 5: Assemble Unified Nested StructShapeFieldNode Tree (Capped)
+    // Step 5: Project Analyzed Field Trees to Requested Depth and Node Limit
     // ========================================================================
-    let totalFieldCount = 0
-    let hitFieldCap = false
-
-    const mergeShapeNodes = (
-        pMap: ReadonlyMap<string, ProducedFieldAcc> | undefined,
-        cMap: ReadonlyMap<string, ConsumedFieldAcc> | undefined,
-        depth = 1
-    ): { readonly record: Record<string, AnalyzedShapeNode>, readonly anyPartial: boolean } => {
-        const keySet = new Set<string>()
-        if (pMap != null) {
-            for (const k of pMap.keys()) {
-                keySet.add(k)
-            }
-        }
-        if (cMap != null) {
-            for (const k of cMap.keys()) {
-                keySet.add(k)
-            }
-        }
-        const sortedKeys = Array.from(keySet).filter(isValidMatlabFieldName).sort()
-        const record: Record<string, AnalyzedShapeNode> = {}
-        let anyPartial = false
-
-        for (const k of sortedKeys) {
-            if (totalFieldCount >= MAX_SHAPE_FIELDS) {
-                hitFieldCap = true
-                anyPartial = true
-                break
-            }
-            totalFieldCount += 1
-
-            const pf = pMap?.get(k)
-            const cf = cMap?.get(k)
-            const childRes = mergeShapeNodes(pf?.children, cf?.children, depth + 1)
-            const hidden = depth === maxDepth && ((pf?.children.size ?? 0) > 0 || (cf?.children.size ?? 0) > 0)
-            if (hidden) responseTruncated = true
-
-            const produced: StructFieldPresence = pf?.presence ?? 'never'
-            const consumed: StructFieldConsumption = cf?.consumed ?? 'never'
-            const hasExistenceCheck = cf?.hasExistenceCheck === true
-            const nodeTruncated = hidden || pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
-
-            const rawProducers = produced === 'never' ? [] : (pf?.sites.map(entry => entry.occurrence) ?? [])
-            const rawReaders = consumed === 'never' ? [] : (cf?.readers.values() ?? [])
-            const rawChecks = !hasExistenceCheck ? [] : (cf?.existenceChecks.values() ?? [])
-
-            const nodeHasProducedPartial = pf != null && (pf.analysisLimited || pf.unresolved.size > 0)
-            const nodeHasConsumedPartial = cf?.hasUnresolved === true
-
-            const nodeStatus =
-                nodeHasProducedPartial || nodeHasConsumedPartial || childRes.anyPartial
-                    ? 'partial'
-                    : 'complete'
-            if (nodeStatus === 'partial') {
-                anyPartial = true
-            }
-
-            Object.defineProperty(record, k, {
-                value: {
-                    produced,
-                    consumed,
-                    hasExistenceCheck,
-                    status: nodeStatus,
-                    ...(nodeTruncated ? { truncatedByDepth: true } : {}),
-                    ...partitionShapeSites(siteMode, rawProducers, rawReaders, rawChecks),
-                    children: hidden ? {} : childRes.record
-                },
-                enumerable: true,
-                writable: true,
-                configurable: true
-            })
-        }
-        return { record, anyPartial }
-    }
-
-    const assembled = mergeShapeNodes(producedTree.fields, consumedTree)
+    const projected = StructShapeProjection.project(producedTree.fields, consumedTree, maxDepth, siteMode)
 
     const coverage = FieldCoverage.shape(
         { failedFiles, skippedFiles, workspaceDiscoveryIncomplete, missingReleaseEnv },
@@ -2919,7 +2769,7 @@ export async function describeStructShapeFromGraph (
         {
             producedLimit: materializationBudget.exhausted || producedTree.analysisLimited || subtreeLimit,
             consumedLimit: consumedVisitCount > MAX_SHAPE_VISITS,
-            fieldLimit: hitFieldCap,
+            fieldLimit: projected.fieldLimitReached,
             unspecializedHelper: unspecializedLocalHelperScopes.has(selected.scopeKey)
         }
     )
@@ -2927,7 +2777,7 @@ export async function describeStructShapeFromGraph (
         ...fieldAnalysis(built, selected, producedTree.origins, candidates, coverage),
         maxDepth,
         siteMode,
-        truncatedByDepth: responseTruncated || producedTree.truncatedByDepth || consumedTruncatedByDepth,
-        fields: assembled.record
+        truncatedByDepth: responseTruncated || projected.truncatedByDepth || producedTree.truncatedByDepth || consumedTruncatedByDepth,
+        fields: projected.fields
     }
 }

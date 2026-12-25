@@ -855,5 +855,6 @@ The gate requires every case in Serena's `test/solidlsp/matlab/paired_cases.txt`
 | 627-629 | Rebinding the loop variable inside a scalar-or-empty loop supplies the post-loop check without checking the source struct (`visit-after-rebind`). |
 | 630-632 | A scalar-or-empty loop with both a body read and a post-loop check marks the read conditional and the check unconditional (`visit-read-check`). |
 | 634-643 | Server-owned `matlab/resolveTestImpact`: `billing.TestCase` vs `billing.Record` parity, two-hop `from_git_diff`, `perftest`/`uitest`/missing metadata, `TestParameterDefinition`/accessors/constructors, `@FolderTest`/nested helpers/abstract `runnable=false`, `functiontests`/scripts/empty files, `Worker`/events/`private/`/path-free ignored redaction/broken siblings, `Sealed` at `maxDepth`/open buffer/retry/second-seed `ContentModified`/disabled indexing, two-suite `TestSuite.fromFile` commands, and v54 rejection. |
+| 644-651 | Struct-shape depth projection (`with-z-depth1`, `with-z-depth2`, `exact-depth1`, `exact-depth2` in `sampled` and `counts` modes): count only returned nodes against the 1,024-field limit when recursive visitors analyze deeper than `maxDepth`, retaining all 33 top-level fields with `truncatedByDepth` at depth 1 while preserving exact-fit and overflow behavior at depth 2. |
 
 Release or roll back the two builds together.
