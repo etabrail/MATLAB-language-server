@@ -54,6 +54,6 @@ export function isPortFree (port: number): Promise<boolean> {
             });
         });
 
-        server.listen(port);
+        server.listen(port, '127.0.0.1');
     });
 }

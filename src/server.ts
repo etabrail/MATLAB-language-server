@@ -59,7 +59,7 @@ import MVMServer from './mvm/MVMServer'
 
 import { stopLicensingServer } from './licensing/server'
 import { setInstallPath } from './licensing/config'
-import { handleInstallPathSettingChanged, handleSignInChanged, setupLicensingNotificationListenersAndUpdateClient } from './utils/LicensingUtils'
+import { handleInstallPathSettingChanged, handleSignInChanged, setLicensingLifecycleManager, setupLicensingNotificationListenersAndUpdateClient } from './utils/LicensingUtils'
 import PathSynchronizer from './lifecycle/PathSynchronizer'
 import { URI } from 'vscode-uri'
 import GraphicsPrewarmService from './lifecycle/GraphicsPrewarmService'
@@ -276,7 +276,9 @@ export async function startServer (): Promise<void> {
             cleanReadOnlyOpens.clear()
             pendingCleanCloseExpectedText.clear()
             // Handle when the MVM has connected
-            void mvm.feval('matlabls.utils.startupHelper', 0, [])
+            void mvm.feval('matlabls.utils.startupHelper', 0, []).catch(err => {
+                Logger.error(`startupHelper failed: ${String(err)}`)
+            })
 
             // Initiate workspace indexing
             void workspaceIndexer.indexWorkspace().catch(err => {
@@ -290,13 +292,17 @@ export async function startServer (): Promise<void> {
             documentManager.all().forEach(textDocument => {
                 if (!supportsPullDiagnostics) {
                     // Lint the open documents
-                    void lintingSupportProvider.lintDocument(textDocument)
+                    void lintingSupportProvider.lintDocument(textDocument).catch(err => {
+                        Logger.error(`Initial document linting failed: ${String(err)}`)
+                    })
                 }
 
                 // Index the open document
                 documentIndexer.indexDocument(textDocument)
 
-                void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol)
+                void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol).catch(err => {
+                    Logger.error(`Initial document symbol scan failed: ${String(err)}`)
+                })
             })
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
             cleanReadOnlyOpens.clear()
@@ -380,6 +386,9 @@ export async function startServer (): Promise<void> {
     /* eslint-disable @typescript-eslint/no-explicit-any */
     connection.onInitialized(async () => {
         ConfigurationManager.setup()
+
+        // Always bind the lifecycle manager so toggling signIn at runtime works safely.
+        setLicensingLifecycleManager(matlabLifecycleManager)
 
         // Add callbacks when settings change.
         ConfigurationManager.addSettingCallback('signIn', handleSignInChanged)
@@ -467,22 +476,25 @@ export async function startServer (): Promise<void> {
         // Shut down MATLAB and wait (bounded) for the child process tree to exit
         await matlabLifecycleManager.disconnectFromMatlabAndWait()
 
-        // If licensing workflows are enabled, shutdown the licensing server too.
+        // Always stop the licensing server if it was started (even if signIn was toggled off).
         try {
-            if ((await ConfigurationManager.getConfiguration()).signIn) {
-                stopLicensingServer()
-            }
+            stopLicensingServer()
         } catch {
-            // Client connection may already be closing during shutdown
+            // Ignore shutdown errors
         }
     })
 
-    // Ensure MATLAB child processes are also torn down if the client exits without completing shutdown
+    // Ensure MATLAB child processes and licensing server are torn down if the client exits without completing shutdown
     connection.onExit(() => {
         analysisProtocol.reset()
         cleanReadOnlyOpens.clear()
         pendingCleanCloseExpectedText.clear()
         matlabLifecycleManager.disconnectFromMatlab()
+        try {
+            stopLicensingServer()
+        } catch {
+            // Ignore exit errors
+        }
     })
 
     interface MatlabConnectionStatusParam {
@@ -514,9 +526,15 @@ export async function startServer (): Promise<void> {
                 return;
             }
             hasMatlabBeenRequested = true;
-            const matlabConnection = await matlabLifecycleManager.getMatlabConnection(true);
-            if (matlabConnection === null) {
-                LifecycleNotificationHelper.notifyMatlabRequirement()
+            try {
+                const matlabConnection = await matlabLifecycleManager.getMatlabConnection(true);
+                if (matlabConnection === null) {
+                    LifecycleNotificationHelper.notifyMatlabRequirement()
+                }
+            } catch (err) {
+                Logger.error(`MATLAB startup request failed: ${String(err)}`)
+            } finally {
+                hasMatlabBeenRequested = false
             }
         }
     )
@@ -524,19 +542,28 @@ export async function startServer (): Promise<void> {
     NotificationService.registerNotificationListener(
         Notification.TerminalCompletionRequest,
         async (data) => { // eslint-disable-line @typescript-eslint/no-misused-promises
-            NotificationService.sendNotification(Notification.TerminalCompletionResponse, {
-                requestId: data.requestId,
-                result: await completionSupportProvider.getCompletions(data.code, data.offset)
-            });
+            try {
+                NotificationService.sendNotification(Notification.TerminalCompletionResponse, {
+                    requestId: data.requestId,
+                    result: await completionSupportProvider.getCompletions(data.code, data.offset)
+                });
+            } catch (err) {
+                Logger.error(`Terminal completion request failed: ${String(err)}`)
+            }
         }
     )
 
     // Notification service to recieve VS Code executable path during in-session config changes and trigger updating MATLAB settings
     NotificationService.registerNotificationListener(
         Notification.EditorExecutablePath,
+        // eslint-disable-next-line @typescript-eslint/no-misused-promises
         async (data) => {
-            const configuration = await ConfigurationManager.getConfiguration()
-            await setDefaultEditorVsCode(configuration, mvm, data)
+            try {
+                const configuration = await ConfigurationManager.getConfiguration()
+                await setDefaultEditorVsCode(configuration, mvm, data)
+            } catch (err) {
+                Logger.error(`Failed to update default MATLAB editor: ${String(err)}`)
+            }
         }
     )
 
@@ -565,11 +592,15 @@ export async function startServer (): Promise<void> {
         })
         reportFileOpened(params.document)
         if (!supportsPullDiagnostics) {
-            void lintingSupportProvider.lintDocument(params.document)
+            void lintingSupportProvider.lintDocument(params.document).catch(err => {
+                Logger.error(`Document open linting failed: ${String(err)}`)
+            })
         }
         documentIndexer.handleDocumentOpened(params.document)
 
-        void navigationSupportProvider.handleDocumentSymbol(params.document.uri, documentManager, RequestType.DocumentSymbol)
+        void navigationSupportProvider.handleDocumentSymbol(params.document.uri, documentManager, RequestType.DocumentSymbol).catch(err => {
+            Logger.error(`Document open symbol scan failed: ${String(err)}`)
+        })
     })
 
     documentManager.onDidClose(params => {
@@ -599,11 +630,15 @@ export async function startServer (): Promise<void> {
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
-            void mvm.feval('matlabls.utils.saveHelper', 0, [filePath])
+            void mvm.feval('matlabls.utils.saveHelper', 0, [filePath]).catch(err => {
+                Logger.error(`saveHelper failed: ${String(err)}`)
+            })
         }
 
         if (!supportsPullDiagnostics) {
-            void lintingSupportProvider.lintDocument(params.document)
+            void lintingSupportProvider.lintDocument(params.document).catch(err => {
+                Logger.error(`Document save linting failed: ${String(err)}`)
+            })
         }
     })
 

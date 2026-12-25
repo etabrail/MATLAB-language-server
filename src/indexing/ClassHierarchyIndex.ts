@@ -858,6 +858,34 @@ export class ClassHierarchyIndex {
     }
 
     /**
+     * Collects all legal transitive workspace superclass nodes for `classKey`.
+     */
+    getTransitiveWorkspaceAncestors (classKey: string): WorkspaceClassNode[] {
+        const ancestors: WorkspaceClassNode[] = []
+        const visited = new Set<string>([classKey])
+        const queue: string[] = [classKey]
+        while (queue.length > 0) {
+            const curKey = queue.shift() as string
+            const edges = this.forwardEdgesByChild.get(curKey) ?? []
+            for (const edge of edges) {
+                if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
+                    continue
+                }
+                if (visited.has(edge.parentKey)) {
+                    continue
+                }
+                visited.add(edge.parentKey)
+                queue.push(edge.parentKey)
+                const parentNode = this.getNode(edge.parentKey)
+                if (parentNode?.kind === 'workspace') {
+                    ancestors.push(parentNode)
+                }
+            }
+        }
+        return ancestors
+    }
+
+    /**
      * Checks whether `classKey` transitively inherits from a class named `ancestorQualifiedName`
      * (across workspace classes and external MVM metadata intermediaries).
      */

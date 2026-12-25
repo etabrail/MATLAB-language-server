@@ -86,6 +86,70 @@ type ActiveSiblingTaskEntry =
  * tracked @Class sibling indexing, open-document status reconciliation, and
  * document close-to-disk transitions on one monotonic epoch.
  */
+export interface DirCasingEntries {
+    exact: Set<string>
+    byLower: Map<string, string>
+}
+
+export async function resolveExactOnDiskPath (
+    targetFsPath: string,
+    workspaceRootFsPaths: readonly string[],
+    dirEntryCasingCache: Map<string, DirCasingEntries>
+): Promise<string | null> {
+    if (process.platform !== 'win32' && process.platform !== 'darwin') {
+        return targetFsPath
+    }
+    const lowerTarget = targetFsPath.toLowerCase()
+    let baseDir = path.dirname(targetFsPath)
+    let relSegments: string[] = [path.basename(targetFsPath)]
+    for (const rootFs of workspaceRootFsPaths) {
+        const lowerRoot = rootFs.toLowerCase()
+        const rootPrefix = lowerRoot.endsWith(path.sep) ? lowerRoot : `${lowerRoot}${path.sep}`
+        if (lowerTarget === lowerRoot) {
+            return rootFs
+        }
+        if (lowerTarget.startsWith(rootPrefix)) {
+            const rootParts = rootFs.split(path.sep).filter(s => s.length > 0)
+            const targetParts = targetFsPath.split(path.sep).filter(s => s.length > 0)
+            if (targetParts.length >= rootParts.length) {
+                baseDir = rootFs
+                relSegments = targetParts.slice(rootParts.length)
+                break
+            }
+        }
+    }
+    let cur = baseDir
+    for (const seg of relSegments) {
+        const cacheKey = process.platform === 'win32' ? cur.toLowerCase() : cur
+        let entries = dirEntryCasingCache.get(cacheKey)
+        if (entries == null) {
+            let names: string[]
+            try {
+                names = await fs.readdir(cur)
+            } catch {
+                return null
+            }
+            const exact = new Set<string>()
+            const byLower = new Map<string, string>()
+            for (const name of names) {
+                exact.add(name)
+                const lower = name.toLowerCase()
+                if (!byLower.has(lower)) {
+                    byLower.set(lower, name)
+                }
+            }
+            entries = { exact, byLower }
+            dirEntryCasingCache.set(cacheKey, entries)
+        }
+        const exactName = entries.exact.has(seg) ? seg : entries.byLower.get(seg.toLowerCase())
+        if (exactName == null) {
+            return null
+        }
+        cur = path.join(cur, exactName)
+    }
+    return cur
+}
+
 export default class WorkspaceIndexer {
     private isWorkspaceIndexingSupported = false
     private epoch = 0
@@ -190,54 +254,7 @@ export default class WorkspaceIndexer {
             .map(folderUri => tryGetNormalizedFsPath(toCanonicalFileUri(folderUri)))
             .filter((p): p is string => p != null)
             .sort((a, b) => b.length - a.length)
-        const dirEntryCasingCache = new Map<string, Map<string, string>>()
-        const resolveExactOnDiskPath = async (targetFsPath: string): Promise<string | null> => {
-            if (process.platform !== 'win32' && process.platform !== 'darwin') {
-                return targetFsPath
-            }
-            const lowerTarget = targetFsPath.toLowerCase()
-            let baseDir = path.dirname(targetFsPath)
-            let relSegments: string[] = [path.basename(targetFsPath)]
-            for (const rootFs of workspaceRootFsPaths) {
-                const lowerRoot = rootFs.toLowerCase()
-                const rootPrefix = lowerRoot.endsWith(path.sep) ? lowerRoot : `${lowerRoot}${path.sep}`
-                if (lowerTarget === lowerRoot) {
-                    return rootFs
-                }
-                if (lowerTarget.startsWith(rootPrefix)) {
-                    baseDir = rootFs
-                    relSegments = targetFsPath.slice(rootPrefix.length).split(path.sep).filter(s => s.length > 0)
-                    break
-                }
-            }
-            let cur = baseDir
-            for (const seg of relSegments) {
-                const cacheKey = process.platform === 'win32' ? cur.toLowerCase() : cur
-                let entriesMap = dirEntryCasingCache.get(cacheKey)
-                if (entriesMap == null) {
-                    let names: string[]
-                    try {
-                        names = await fs.readdir(cur)
-                    } catch {
-                        return null
-                    }
-                    entriesMap = new Map<string, string>()
-                    for (const name of names) {
-                        const lower = name.toLowerCase()
-                        if (!entriesMap.has(lower)) {
-                            entriesMap.set(lower, name)
-                        }
-                    }
-                    dirEntryCasingCache.set(cacheKey, entriesMap)
-                }
-                const exactName = entriesMap.get(seg.toLowerCase())
-                if (exactName == null) {
-                    return null
-                }
-                cur = path.join(cur, exactName)
-            }
-            return cur
-        }
+        const dirEntryCasingCache = new Map<string, DirCasingEntries>()
         const changedFolderKeys = changedUris.map(rawUri => prepareCanonicalFolderKey(toCanonicalFileUri(rawUri)))
         const getChangedDescendants = this.fileInfoIndex.createFolderEntryLookup(changedFolderKeys, false)
 
@@ -283,7 +300,7 @@ export default class WorkspaceIndexer {
                     } else {
                         stat = lstat
                         if (!isWorkspaceRoot && (process.platform === 'win32' || process.platform === 'darwin')) {
-                            const exactFsPath = await resolveExactOnDiskPath(fsPath)
+                            const exactFsPath = await resolveExactOnDiskPath(fsPath, workspaceRootFsPaths, dirEntryCasingCache)
                             if (exactFsPath == null) {
                                 stat = null
                             } else if (exactFsPath !== fsPath) {
@@ -1234,10 +1251,18 @@ export default class WorkspaceIndexer {
             const canonicalKey = canonicalFileKey(canonicalUri)
 
             // Skip create/change events superseded by a later deletion in the same watched-file batch
-            // so deleted files are never re-added to eligibleFileKeys.
-            const supersededByLaterDelete = deletedEvents.some(
-                del => del.idx > idx && (del.key === canonicalKey || isPathWithinFolder(canonicalUri, del.uri))
-            )
+            // so deleted files are never re-added to eligibleFileKeys. Match exact URI casing (not
+            // folded Windows keys) so a case-only rename `[Created Foo.m, Deleted foo.m]` is preserved.
+            const supersededByLaterDelete = deletedEvents.some(del => {
+                if (del.idx <= idx) {
+                    return false
+                }
+                if (del.uri === canonicalUri) {
+                    return true
+                }
+                const delDirPrefix = del.uri.endsWith('/') ? del.uri : `${del.uri}/`
+                return canonicalUri.startsWith(delDirPrefix)
+            })
             if (supersededByLaterDelete) {
                 continue
             }

@@ -16,7 +16,7 @@ import {
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex from '../indexing/FileInfoIndex'
 import DocumentIndexer from '../indexing/DocumentIndexer'
-import WorkspaceIndexer from '../indexing/WorkspaceIndexer'
+import WorkspaceIndexer, { DirCasingEntries, resolveExactOnDiskPath } from '../indexing/WorkspaceIndexer'
 import Indexer, { computeRawByteSha256 } from '../indexing/Indexer'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -1104,6 +1104,10 @@ export default class MutationPlanManager {
             const failedUris: string[] = []
             const workspaceRoots = this.deps.workspaceIndexer.getWorkspaceFolderUris().map(u => toCanonicalFileUri(u))
             const workspaceRootKeys = new Set<string>(workspaceRoots.map(r => canonicalFileKey(r)))
+            const workspaceRootFsPaths = workspaceRoots
+                .map(r => tryGetNormalizedFsPath(r))
+                .filter((p): p is string => p != null)
+            const dirEntryCasingCache = new Map<string, DirCasingEntries>()
             const config = await ConfigurationManager.getConfiguration()
             const ignoreMatcher = new WorkspaceIgnoreMatcher({
                 ignoredPaths: config.ignoredPaths,
@@ -1114,10 +1118,10 @@ export default class MutationPlanManager {
             const getTerminalDescendants = this.deps.fileInfoIndex.createFolderEntryLookup(terminalFolderKeys, false)
 
             for (let changedIndex = 0; changedIndex < changedUris.length; changedIndex++) {
-                const uri = changedUris[changedIndex]
-                const key = canonicalFileKey(uri)
+                let uri = changedUris[changedIndex]
+                let key = canonicalFileKey(uri)
                 const canonicalFolderKey = terminalFolderKeys[changedIndex]
-                const fsPath = tryGetNormalizedFsPath(uri)
+                let fsPath = tryGetNormalizedFsPath(uri)
                 if (fsPath == null) {
                     failedUris.push(uri)
                     continue
@@ -1134,6 +1138,22 @@ export default class MutationPlanManager {
                         stat = await fs.stat(fsPath)
                     } else {
                         stat = lstat
+                        if (!isWorkspaceRoot && (process.platform === 'win32' || process.platform === 'darwin')) {
+                            const exactFsPath = await resolveExactOnDiskPath(fsPath, workspaceRootFsPaths, dirEntryCasingCache)
+                            if (exactFsPath == null) {
+                                stat = null
+                            } else if (exactFsPath !== fsPath) {
+                                if (process.platform === 'darwin') {
+                                    // On case-insensitive APFS with case-sensitive canonical keys, the old casing is absent.
+                                    stat = null
+                                } else {
+                                    // On Windows, verify against the exact on-disk casing.
+                                    fsPath = exactFsPath
+                                    uri = toCanonicalFileUri(exactFsPath)
+                                    key = canonicalFileKey(uri)
+                                }
+                            }
+                        }
                     }
                 } catch (err: unknown) {
                     if (isMissingFsError(err)) {

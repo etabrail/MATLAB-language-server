@@ -50,14 +50,14 @@ function formattedCode = doFormatLines (code, startLine, endLine, options)
         if diff ~= 0
             % Adjust whitespace indent of formatted lines [startLine:endLine]
             for i = 2:numel(formattedLines)
-                if options.insertSpaces
+                if options.insertSpaces && diff > 0
                     formattedLines{i} = append(getWhitespaceStringOfLength(diff, true, options.tabSize), formattedLines{i});
                 else
                     existingWhitespace = regexp(formattedLines{i}, '^\s*', 'match', 'once');
                     existingWhitespaceLength = getWhitespaceLength(existingWhitespace, options.tabSize);
-                    targetWhitespaceLength = existingWhitespaceLength + diff;
+                    targetWhitespaceLength = max(0, existingWhitespaceLength + diff);
 
-                    newWhitespace = getWhitespaceStringOfLength(targetWhitespaceLength, false, options.tabSize);
+                    newWhitespace = getWhitespaceStringOfLength(targetWhitespaceLength, options.insertSpaces, options.tabSize);
                     formattedLines{i} = append(newWhitespace, strip(formattedLines{i}, 'left'));
                 end
             end

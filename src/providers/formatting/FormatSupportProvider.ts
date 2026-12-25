@@ -52,11 +52,11 @@ class FormatSupportProvider {
             return [];
         }
 
-        // As this action may have triggered MATLAB to launch, we may
-        // need to wait until the MVM is ready before proceeding
-        await this.mvm.waitUntilReady()
-
         try {
+            // As this action may have triggered MATLAB to launch, we may
+            // need to wait until the MVM is ready before proceeding
+            await this.mvm.waitUntilReady()
+
             const maxLine = Math.max(0, doc.lineCount - 1)
             let startLine = 0
             let endLine = maxLine

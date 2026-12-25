@@ -322,8 +322,8 @@ function isLeadShadowedByVariableOrLocal (
             return false
         }
     }
-    const scopesToCheck = [sc, ...enclosingCtx.parentFunctionScopes]
-    const importChain = [enclosingCtx.importTable, ...enclosingCtx.parentImportTables]
+    const scopesToCheck = [sc, ...[...enclosingCtx.parentFunctionScopes].reverse()]
+    const importChain = [enclosingCtx.importTable, ...[...enclosingCtx.parentImportTables].reverse()]
     if (!inheritNestedImports) {
         for (const cur of scopesToCheck) {
             if (cur.variables.has(leadName) || cur.globals.has(leadName)) {

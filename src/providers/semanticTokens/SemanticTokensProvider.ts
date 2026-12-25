@@ -1,7 +1,7 @@
 import { SemanticTokens, SemanticTokensParams, TextDocuments, Range, Connection } from 'vscode-languageserver'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex, { MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from '../../indexing/FileInfoIndex'
+import FileInfoIndex, { MatlabClassdefInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from '../../indexing/FileInfoIndex'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 
 interface SemanticToken {
@@ -49,12 +49,22 @@ class SemanticTokensProvider {
         const data: number[] = []
         let prevLine = 0
         let prevStart = 0
+        let prevEnd = -1
 
         // Encode semantic tokens using relative line and character positions
         for (const token of tokens) {
+            if (token.range.start.line !== token.range.end.line) {
+                continue
+            }
             const line = token.range.start.line
             const start = token.range.start.character
             const length = token.range.end.character - token.range.start.character
+            if (line < 0 || start < 0 || length <= 0) {
+                continue
+            }
+            if (data.length > 0 && line === prevLine && start < prevEnd) {
+                continue
+            }
 
             const deltaLine = line - prevLine
             const deltaStart = deltaLine === 0 ? start - prevStart : start
@@ -62,6 +72,7 @@ class SemanticTokensProvider {
             data.push(deltaLine, deltaStart, length, token.typeIndex, 0)
             prevLine = line
             prevStart = start
+            prevEnd = start + length
         }
 
         return { data }
@@ -91,11 +102,14 @@ class SemanticTokensProvider {
             }
         }
 
-        // Class scope
+        // Class scope (only inline methods belonging to this classdef file, not external @Class/*.m methods)
         const classScope = (scope as MatlabGlobalScopeInfo).classScope;
         if (classScope != null) {
             for (const nestedFunc of classScope.functionScopes.values()) {
-                if (nestedFunc.functionScopeInfo != null) {
+                if (
+                    nestedFunc.functionScopeInfo != null &&
+                    nestedFunc.functionScopeInfo.parentScope instanceof MatlabClassdefInfo
+                ) {
                     this.collectSemanticTokens(nestedFunc.functionScopeInfo, tokens);
                 }
             }

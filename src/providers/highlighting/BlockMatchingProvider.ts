@@ -2,7 +2,7 @@
 
 import { DocumentHighlight, DocumentHighlightKind, Position, Range } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import FileInfoIndex, { ConditionalBlockInfo, MatlabClassInfo, MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, NamedRange } from '../../indexing/FileInfoIndex'
+import FileInfoIndex, { ConditionalBlockInfo, MatlabClassdefInfo, MatlabClassInfo, MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo, NamedRange } from '../../indexing/FileInfoIndex'
 import { getTextOnLine } from '../../utils/TextDocumentUtils'
 
 const BLOCK_START_PATTERN = /\b(function|methods|properties|enumeration|events|arguments|classdef)\b/
@@ -28,6 +28,10 @@ class BlockMatchingProvider {
     getBlockHighlights (document: TextDocument, position: Position): DocumentHighlight[] | null {
         const codeInfo = this.fileInfoIndex.getCodeInfo(document.uri)
         if (codeInfo == null) {
+            return null
+        }
+
+        if (position.line < 0 || position.line >= document.lineCount) {
             return null
         }
 
@@ -76,6 +80,13 @@ class BlockMatchingProvider {
         }
 
         if (this.isEndClaimedByConditionalBlock(codeInfo, matchedBlock)) {
+            return null
+        }
+
+        if (
+            matchedBlock.start.line < 0 || matchedBlock.start.line >= document.lineCount ||
+            matchedBlock.end.line < 0 || matchedBlock.end.line >= document.lineCount
+        ) {
             return null
         }
 
@@ -181,11 +192,15 @@ class BlockMatchingProvider {
 
         for (const functionInfo of scope.functionScopes.values()) {
             const functionScopeInfo = functionInfo.functionScopeInfo
-            if (functionScopeInfo != null) {
-                blocks.push(functionScopeInfo.range)
-                functionScopeInfo.argumentsBlocks.forEach(range => blocks.push(range))
-                this.collectFunctionScopes(functionScopeInfo, blocks)
+            if (functionScopeInfo == null) {
+                continue
             }
+            if (scope instanceof MatlabClassInfo && !(functionScopeInfo.parentScope instanceof MatlabClassdefInfo)) {
+                continue
+            }
+            blocks.push(functionScopeInfo.range)
+            functionScopeInfo.argumentsBlocks.forEach(range => blocks.push(range))
+            this.collectFunctionScopes(functionScopeInfo, blocks)
         }
     }
 

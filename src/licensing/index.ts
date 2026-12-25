@@ -114,7 +114,7 @@ export default class Licensing {
                     const expiry = new Date(this.data.expiry)
                     const expiryWindow = new Date(expiry.getTime() - 3600000); // subtract 1 hour
 
-                    if (expiryWindow.getTime() > (new Date()).getTime()) {
+                    if (!Number.isNaN(expiry.getTime()) && expiryWindow.getTime() > (new Date()).getTime()) {
                         const successfulUpdate = await this.updateAndPersistLicensing();
                         if (successfulUpdate) {
                             console.debug('Using cached Online Licensing to launch MATLAB.');
@@ -122,6 +122,9 @@ export default class Licensing {
                             void this.resetAndDeleteCachedConfig();
                             NotificationService.sendNotification(Notification.LicensingError, 'Failed to fetch entitlements. Resetting cached licensing information.')
                         }
+                    } else {
+                        Logger.log('Cached Online Licensing token has expired. Resetting cached licensing information.');
+                        void this.resetAndDeleteCachedConfig();
                     }
                 } else if (cachedLicensingData.type === ExistingLicenseType) {
                     this.data = cachedLicensingData
@@ -476,7 +479,8 @@ export default class Licensing {
                     version: matlabVersion
                 }
             }
-            await writeJSONDataToFile(Licensing.mwiConfigFilePath, dataToWrite)
+            await this.createCachedConfigDirectory()
+            await writeJSONDataToFile(Licensing.mwiConfigFilePath, dataToWrite, { mode: 0o600 })
         }
     }
 
@@ -503,6 +507,6 @@ export default class Licensing {
      * @private
      */
     private async createCachedConfigDirectory (): Promise<void> {
-        await createDirectoryIfNotExist(Licensing.mwiConfigFolderPath);
+        await createDirectoryIfNotExist(Licensing.mwiConfigFolderPath, { mode: 0o700 });
     }
 }

@@ -2226,7 +2226,8 @@ async function resolveExternalUsageToTarget (
         probe.expressionComponents[probe.selectedComponentIndex].range.start,
         deps.fileInfoIndex,
         deps.documentManager,
-        deps.requestType
+        deps.requestType,
+        deps.trackedView
     )
     const localLocations = localRes.references
     const localDeclarations = localRes.definitions
@@ -6556,13 +6557,24 @@ function collectLocalFileDynamicDispatch (
                 relevantScopeKeys.add(ctx.scopeKey)
             }
         }
-    } else if (target.localSubtype === 'nested_function' && enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
-        // Nested function can be invoked from its parent scope and any descendant of its parent
-        const container = enclosingCtx.scope.parentScope instanceof MatlabFunctionScopeInfo
-            ? enclosingCtx.scope.parentScope
-            : enclosingCtx.scope
-        for (const ctx of ownedScopes) {
-            if (ctx.scope === container || ctx.parentFunctionScopes.includes(container)) {
+    } else if (target.localSubtype === 'nested_function') {
+        // Nested function can be invoked from its declaring parent scope and any descendant of that parent
+        const declPos = target.localDeclarations[0]?.range.start ?? position
+        const declCtx = findEnclosingScopeContext(ownedScopes, declPos)
+        const declScope = declCtx.scope instanceof MatlabFunctionScopeInfo
+            ? declCtx.scope
+            : (enclosingCtx.scope instanceof MatlabFunctionScopeInfo ? enclosingCtx.scope : null)
+        if (declScope != null) {
+            const container = declScope.parentScope instanceof MatlabFunctionScopeInfo
+                ? declScope.parentScope
+                : declScope
+            for (const ctx of ownedScopes) {
+                if (ctx.scope === container || ctx.parentFunctionScopes.includes(container)) {
+                    relevantScopeKeys.add(ctx.scopeKey)
+                }
+            }
+        } else {
+            for (const ctx of ownedScopes) {
                 relevantScopeKeys.add(ctx.scopeKey)
             }
         }
@@ -6760,6 +6772,196 @@ interface LocalCallerWorkspaceCoverage {
     readonly discoveryError?: string
 }
 
+function collectLocalClassUnresolvedReceiverCandidates (
+    classFileKeys: ReadonlySet<string>,
+    memberName: string,
+    memberKind: 'method' | 'property',
+    recordedKeys: ReadonlySet<string>,
+    deps: CrossFileReferencesDependencies,
+    skipKeys?: ReadonlySet<string>
+): UnresolvedCandidateInfo[] {
+    const unresolved: UnresolvedCandidateInfo[] = []
+    const seen = new Set<string>()
+    const inheritNestedImports = deps.inheritNestedImports !== false
+
+    const pushCandidate = (
+        causeCode: UnresolvedCandidateInfo['causeCode'],
+        uri: string,
+        range: Range,
+        expression: string,
+        reason: string
+    ): void => {
+        const key = `${canonicalFileKey(uri)}|${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character}|${causeCode}`
+        if (seen.has(key)) {
+            return
+        }
+        seen.add(key)
+        unresolved.push({ causeCode, uri, range, expression, reason })
+    }
+
+    for (const fileKey of classFileKeys) {
+        if (skipKeys?.has(fileKey) === true) {
+            continue
+        }
+        const entry = deps.trackedView != null
+            ? deps.trackedView.getEntryByCanonicalKey(fileKey)
+            : deps.fileInfoIndex.getEntryByCanonicalKey(fileKey)
+        const codeInfo = entry?.status === 'ok' ? entry.codeInfo : undefined
+        if (entry == null || codeInfo == null) {
+            continue
+        }
+        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+
+        for (const ctx of ownedScopes) {
+            // 1. Variable dotted accesses (`other.secret`, `b.helper()` in Static methods, `obj(1).secret`, `obj.(k)`)
+            for (const varInfo of ctx.scope.variables.values()) {
+                for (const varRef of varInfo.references) {
+                    const recovered = sourceIndex != null
+                        ? recoverDottedChainAt(sourceIndex, varRef.components)
+                        : {
+                                components: varRef.components,
+                                recoveredCount: 0,
+                                isFunctionHandle: false,
+                                hasChainedAccessAfterCallOrIndex: false,
+                                hasDynamicMemberAccess: false,
+                                parseAmbiguous: false
+                            }
+                    const comps = recovered.components
+                    if (comps.length === 0) {
+                        continue
+                    }
+                    for (let k = 1; k < comps.length; k++) {
+                        if (comps[k].name !== memberName) {
+                            continue
+                        }
+                        if (recordedKeys.has(referenceLocationKey(Location.create(entry.uri, comps[k].range)))) {
+                            continue
+                        }
+                        pushCandidate(
+                            'dynamic_dispatch',
+                            entry.uri,
+                            comps[k].range,
+                            comps.slice(0, k + 1).map(c => c.name).join('.'),
+                            `Untyped or non-self receiver access to private class ${memberKind} "${memberName}" cannot be statically proven disjoint.`
+                        )
+                    }
+
+                    if (
+                        sourceIndex != null &&
+                        (recovered.hasDynamicMemberAccess || recovered.hasChainedAccessAfterCallOrIndex || recovered.parseAmbiguous)
+                    ) {
+                        const tailEndOffset = sourceIndex.positionToOffset(comps[comps.length - 1].range.end)
+                        const inspected = inspectChainedOrDynamicReceiverAccess(sourceIndex, tailEndOffset, memberName)
+                        if (inspected.kind !== 'no_match' || recovered.parseAmbiguous) {
+                            const exprStart = sourceIndex.positionToOffset(comps[0].range.start)
+                            const exprEnd = inspected.kind !== 'no_match' ? inspected.endOffset : tailEndOffset
+                            const exprRange = Range.create(
+                                sourceIndex.offsetToPosition(exprStart),
+                                sourceIndex.offsetToPosition(exprEnd)
+                            )
+                            const exprText = sourceIndex.text.slice(exprStart, exprEnd).trim()
+                            pushCandidate(
+                                'dynamic_dispatch',
+                                entry.uri,
+                                exprRange,
+                                exprText.length > 0 ? exprText : `${comps[0].name}.${memberName}`,
+                                `Indexed, chained, or dynamic receiver access inside class file could target private ${memberKind} "${memberName}".`
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Call-result chained/dynamic accesses (`getSelf().secret`, `Box().helper()`) & non-self function-syntax calls (`helper(other)`)
+            for (const refInfo of ctx.scope.functionOrUnboundReferences.values()) {
+                for (const ref of refInfo.references) {
+                    const recovered = sourceIndex != null
+                        ? recoverDottedChainAt(sourceIndex, ref.components)
+                        : {
+                                components: ref.components,
+                                recoveredCount: 0,
+                                isFunctionHandle: false,
+                                hasChainedAccessAfterCallOrIndex: false,
+                                hasDynamicMemberAccess: false,
+                                parseAmbiguous: false
+                            }
+                    const comps = recovered.components
+                    if (comps.length === 0) {
+                        continue
+                    }
+
+                    for (let k = 1; k < comps.length; k++) {
+                        if (comps[k].name !== memberName) {
+                            continue
+                        }
+                        if (recordedKeys.has(referenceLocationKey(Location.create(entry.uri, comps[k].range)))) {
+                            continue
+                        }
+                        pushCandidate(
+                            'dynamic_dispatch',
+                            entry.uri,
+                            comps[k].range,
+                            comps.slice(0, k + 1).map(c => c.name).join('.'),
+                            `Unresolved dotted access to private class ${memberKind} "${memberName}" inside class file.`
+                        )
+                    }
+
+                    if (
+                        sourceIndex != null &&
+                        (recovered.hasDynamicMemberAccess || recovered.hasChainedAccessAfterCallOrIndex || recovered.parseAmbiguous)
+                    ) {
+                        const tailEndOffset = sourceIndex.positionToOffset(comps[comps.length - 1].range.end)
+                        const inspected = inspectChainedOrDynamicReceiverAccess(sourceIndex, tailEndOffset, memberName)
+                        if (inspected.kind !== 'no_match' || recovered.parseAmbiguous) {
+                            const exprStart = sourceIndex.positionToOffset(comps[0].range.start)
+                            const exprEnd = inspected.kind !== 'no_match' ? inspected.endOffset : tailEndOffset
+                            const exprRange = Range.create(
+                                sourceIndex.offsetToPosition(exprStart),
+                                sourceIndex.offsetToPosition(exprEnd)
+                            )
+                            const exprText = sourceIndex.text.slice(exprStart, exprEnd).trim()
+                            pushCandidate(
+                                'dynamic_dispatch',
+                                entry.uri,
+                                exprRange,
+                                exprText.length > 0 ? exprText : `${comps[0].name}.${memberName}`,
+                                `Chained or dynamic call-result access inside class file could target private ${memberKind} "${memberName}".`
+                            )
+                        }
+                    }
+
+                    if (memberKind === 'method' && comps.length === 1 && comps[0].name === memberName) {
+                        if (recordedKeys.has(referenceLocationKey(Location.create(entry.uri, comps[0].range)))) {
+                            continue
+                        }
+                        const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
+                        if (localBinding != null && localBinding.kind !== 'ambiguous_import') {
+                            continue
+                        }
+                        // Non-static private method function-syntax calls require at least one argument (unless passed as a function handle `@helper`).
+                        if (!recovered.isFunctionHandle && (ref.firstArgIdName == null || ref.firstArgIdName.length === 0) && sourceIndex != null) {
+                            const afterEnd = skipForwardWsAndContinuations(sourceIndex.text, sourceIndex.positionToOffset(comps[0].range.end))
+                            if (/^\(\s*\)/.test(sourceIndex.text.slice(afterEnd))) {
+                                continue
+                            }
+                        }
+                        pushCandidate(
+                            'unverified_reference',
+                            entry.uri,
+                            comps[0].range,
+                            memberName,
+                            `Potential function-syntax call to private class method "${memberName}" with non-self or untyped argument cannot be statically resolved.`
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    return unresolved
+}
+
 function analyzeLocalReferences (
     target: Extract<TargetDescriptor, { kind: 'local_file' | 'local_class' }>,
     canonicalUri: string,
@@ -6772,13 +6974,30 @@ function analyzeLocalReferences (
     for (const location of target.localLocations) {
         occurrences.record({ location, role: 'identifier' })
     }
+    const localClassFileKeys = target.kind === 'local_class'
+        ? new Set([target.canonicalClassDefKey, ...deps.fileInfoIndex.getClassContributionKeys(target.canonicalClassDefKey)])
+        : null
     const dynamic = target.kind === 'local_file'
         ? collectLocalFileDynamicDispatch(canonicalUri, position, target, deps, occurrences, workspaceKeysToCheckCaller)
         : collectLocalClassDynamicDispatch(
-            new Set([target.canonicalClassDefKey, ...deps.fileInfoIndex.getClassContributionKeys(target.canonicalClassDefKey)]),
+            localClassFileKeys as ReadonlySet<string>,
             target.memberName, target.memberKind, deps, occurrences
         )
-    const unresolved = target.kind === 'local_file' ? target.unresolvedLocalCandidates ?? [] : []
+    const recordedKeys = target.kind === 'local_class'
+        ? new Set<string>([
+            ...target.localLocations.map(loc => referenceLocationKey(loc)),
+            ...target.localDeclarations.map(loc => referenceLocationKey(loc))
+        ])
+        : null
+    const unresolved = target.kind === 'local_file'
+        ? (target.unresolvedLocalCandidates ?? [])
+        : collectLocalClassUnresolvedReceiverCandidates(
+            localClassFileKeys as ReadonlySet<string>,
+            target.memberName,
+            target.memberKind,
+            recordedKeys as ReadonlySet<string>,
+            deps
+        )
     return {
         occurrences,
         coverage: analyzedReferences(
@@ -7051,7 +7270,19 @@ function analyzeClassFolderReferences (
         occurrences.record({ location, role: 'identifier' })
     }
     const dyn = collectLocalClassDynamicDispatch(classFileKeys, target.memberName, target.memberKind, deps, occurrences)
+    const recordedKeys = new Set<string>([
+        ...target.localLocations.map(loc => referenceLocationKey(loc)),
+        ...target.localDeclarations.map(loc => referenceLocationKey(loc))
+    ])
     const unresolvedCandidates = [
+        ...collectLocalClassUnresolvedReceiverCandidates(
+            classFileKeys,
+            target.memberName,
+            target.memberKind,
+            recordedKeys,
+            deps,
+            diag.validPrivateHelperKeys
+        ),
         ...collectUnresolvedPrivateHelperCandidates(
             diag.validPrivateHelperKeys,
             target.memberName,

@@ -149,6 +149,29 @@ describe('LintingSupportProvider', () => {
             assert.ok(actions.some(action => action.title === 'Add semicolon'))
         })
 
+        it('handles trailing (CAN FIX) lines without crashing or dropping subsequent diagnostics', async () => {
+            const doc = TextDocument.create(uri, 'matlab', 1, 'x = 1\ny = 2\n')
+            const documentManager = new TextDocuments(TextDocument)
+            sinon.stub(documentManager, 'get').withArgs(uri).returns(doc)
+
+            mockMvm.feval.resolves({
+                result: [makeMdaStringArray([
+                    'L 1 (C 1-5): NOPTS: ML1: Echoed message containing (CAN FIX)',
+                    'L 2 (C 1-5): NOPTS: ML1: Trailing diagnostic (CAN FIX)'
+                ])]
+            })
+
+            const report = await provider.handleDocumentDiagnosticRequest(
+                { textDocument: { uri } },
+                documentManager
+            )
+
+            assert.strictEqual(report.kind, DocumentDiagnosticReportKind.Full)
+            assert.strictEqual(report.items.length, 2)
+            assert.strictEqual(report.items[0].range.start.line, 0)
+            assert.strictEqual(report.items[1].range.start.line, 1)
+        })
+
         it('returns an authoritative empty Full report for clean and empty files', async () => {
             const cleanDoc = TextDocument.create(uri, 'matlab', 1, 'x = 1;\n')
             const documentManager = new TextDocuments(TextDocument)

@@ -1687,6 +1687,44 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
     }
 
+    // 3b. Defining-file local helper function collisions:
+    // Renaming a public function, classdef, or external @Class/<method>.m to the name of a
+    // file-local helper function defined in the same file produces a MATLAB syntax error.
+    {
+        const defKeysToCheck = new Set<string>()
+        if (target.kind === 'public_function' || target.kind === 'class') {
+            defKeysToCheck.add(target.canonicalDefKey)
+        } else if (
+            target.kind === 'local_class' ||
+            target.kind === 'static_method' ||
+            target.kind === 'private_static_method'
+        ) {
+            const decls = target.kind === 'local_class' ? target.localDeclarations : target.declarations
+            for (const decl of decls) {
+                const declKey = canonicalFileKey(toCanonicalFileUri(decl.uri))
+                if (declKey !== target.canonicalClassDefKey) {
+                    defKeysToCheck.add(declKey)
+                }
+            }
+        }
+        for (const defKey of defKeysToCheck) {
+            const defEntry = fileInfoIndex.getEntryByCanonicalKey(defKey)
+            const defCodeInfo = defEntry?.status === 'ok' ? defEntry.codeInfo : undefined
+            if (defEntry == null || defCodeInfo == null) {
+                continue
+            }
+            const collidingLocalFn = defCodeInfo.globalScopeInfo.functionScopes.get(newName)
+            if (collidingLocalFn?.functionScopeInfo != null) {
+                emitBindingConflict(
+                    'local_function',
+                    defEntry.uri,
+                    collidingLocalFn.functionScopeInfo.declarationNameId.range,
+                    `Renaming "${oldName}" to "${newName}" collides with existing local function "${newName}" in "${defEntry.uri}".`
+                )
+            }
+        }
+    }
+
     // 4. Filesystem & sibling mutual-shadowing collision checks for planned file/folder renames
     for (const rOp of plannedRenames) {
         let oldLstat
@@ -2454,12 +2492,52 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         : rootDestProbeIdx
 
     // For static methods, probe `Class.newName` / `pkg.Class.newName` AND every `Sub.newName`
-    // (catches `+Class/newName.m` or `+pkg/+Class/newName.m` namespace precedence over `@Class/newName.m`!)
+    // (catches `+Class/newName.m` or `+pkg/+Class/newName.m` namespace precedence over `@Class/newName.m`!).
+    // For class renames, collect static methods, enumerations, and constant properties (own + non-private
+    // inherited workspace ancestors) and probe `NewClass.<member>` so external/non-.m `+NewClass/` shadows are caught too.
     const staticSubProbeIndices: Array<{ qualified: string, idx: number }> = []
+    const classQualifiedMembers = new Set<string>()
     if (target.kind === 'static_method') {
         for (const sub of inheritingSubclasses) {
             const subQualified = `${sub.qualifiedName}.${newName}`
             staticSubProbeIndices.push({ qualified: subQualified, idx: addProbe(subQualified, '') })
+        }
+    } else if (target.kind === 'class') {
+        const classKeysToInspect: Array<{ key: string, includePrivate: boolean }> = [
+            { key: target.canonicalDefKey, includePrivate: true }
+        ]
+        if (hierarchy != null) {
+            for (const anc of hierarchy.getTransitiveWorkspaceAncestors(target.canonicalDefKey)) {
+                classKeysToInspect.push({ key: anc.canonicalKey, includePrivate: false })
+            }
+        }
+        for (const { key: cKey, includePrivate } of classKeysToInspect) {
+            const cEntry = fileInfoIndex.getEntryByCanonicalKey(cKey)
+            const cInfo = cEntry?.status === 'ok' ? cEntry.codeInfo?.globalScopeInfo.classScope : undefined
+            if (cEntry == null || cInfo == null) {
+                continue
+            }
+            for (const [mName, mInfo] of cInfo.functionScopes.entries()) {
+                if (mInfo.isStaticMethod && (includePrivate || mInfo.isPublic)) {
+                    classQualifiedMembers.add(mName)
+                }
+            }
+            for (const enumName of cInfo.enumerations.keys()) {
+                classQualifiedMembers.add(enumName)
+            }
+            const cSourceIndex = SourceIndex.forEntry(cEntry, documentManager)
+            if (cSourceIndex != null && cInfo.classdefInfo != null) {
+                for (const prop of cInfo.properties.values()) {
+                    const attrs = classifyPropertyAttributes(cSourceIndex, cInfo.classdefInfo, prop)
+                    if (attrs.isConstant === true && (includePrivate || attrs.getAccess !== 'private')) {
+                        classQualifiedMembers.add(prop.name)
+                    }
+                }
+            }
+        }
+        for (const memberName of classQualifiedMembers) {
+            const memberQualified = `${postRenameQualified}.${memberName}`
+            staticSubProbeIndices.push({ qualified: memberQualified, idx: addProbe(memberQualified, '') })
         }
     }
 
@@ -2706,30 +2784,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
         }
     } else if (target.kind === 'class' && eligibleWorkspaceKeys != null) {
-        const classEntry = fileInfoIndex.getEntryByCanonicalKey(target.canonicalDefKey)
-        const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
-        const classQualifiedMembers = new Set<string>()
-        if (classInfo != null) {
-            for (const [mName, mInfo] of classInfo.functionScopes.entries()) {
-                if (mInfo.isStaticMethod) {
-                    classQualifiedMembers.add(mName)
-                }
-            }
-            for (const enumName of classInfo.enumerations.keys()) {
-                classQualifiedMembers.add(enumName)
-            }
-            const classSourceIndex = classEntry != null
-                ? SourceIndex.forEntry(classEntry, documentManager)
-                : null
-            if (classSourceIndex != null && classInfo.classdefInfo != null) {
-                for (const prop of classInfo.properties.values()) {
-                    const attrs = classifyPropertyAttributes(classSourceIndex, classInfo.classdefInfo, prop)
-                    if (attrs.isConstant === true) {
-                        classQualifiedMembers.add(prop.name)
-                    }
-                }
-            }
-        }
         if (classQualifiedMembers.size > 0) {
             for (const wsKey of eligibleWorkspaceKeys) {
                 const e = fileInfoIndex.getEntryByCanonicalKey(wsKey)
@@ -2744,7 +2798,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             'namespace_precedence_shadowing',
                             e.uri,
                             `Class member "${postRenameQualified}.${memberName}" would be shadowed by namespace member in "${e.uri}".`,
-                            targetUri
+                            targetDefUri
                         )
                     }
                 }

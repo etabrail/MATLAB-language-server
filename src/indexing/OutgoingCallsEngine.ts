@@ -45,6 +45,7 @@ import { keyReference, KeyedReference } from './ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     getScopeUri,
+    parseClassdefAttributes,
     recoverDottedChainAt,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
@@ -915,10 +916,7 @@ function isClassSealed (classdefInfo: MatlabClassdefInfo, sourceIndex: SourceInd
     if (sourceIndex == null) {
         return false
     }
-    const startOffset = sourceIndex.positionToOffset(classdefInfo.range.start)
-    const nl = sourceIndex.text.indexOf('\n', startOffset)
-    const header = sourceIndex.text.slice(startOffset, nl < 0 ? sourceIndex.text.length : nl)
-    return /\bSealed\b(?:\s*=\s*true\b)?/i.test(header) && !/\bSealed\s*=\s*false\b/i.test(header)
+    return parseClassdefAttributes(sourceIndex, classdefInfo.range).isEffectivelySealed === true
 }
 
 const CALLABLE_SYMBOL_KINDS: ReadonlySet<SymbolKind> = new Set([
@@ -1155,7 +1153,11 @@ function classifyLocalDeclaration (
     }
     if (classScope != null) {
         for (const methodInfo of classScope.functionScopes.values()) {
-            if (methodInfo.functionScopeInfo != null && isLocalVarInFn(methodInfo.functionScopeInfo)) {
+            if (
+                methodInfo.functionScopeInfo != null &&
+                methodInfo.functionScopeInfo.parentScope instanceof MatlabClassdefInfo &&
+                isLocalVarInFn(methodInfo.functionScopeInfo)
+            ) {
                 return {
                     isCallable: false,
                     uri: canonicalUri,

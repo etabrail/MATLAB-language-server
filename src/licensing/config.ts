@@ -43,7 +43,7 @@ export function setInstallPath (path: string): void {
  *
  * @param version - The MATLAB version to be set
  */
-export function setMatlabVersion (version: string): void {
+export function setMatlabVersion (version: string | null): void {
     matlabVersion = version
 }
 

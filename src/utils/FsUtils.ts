@@ -13,9 +13,12 @@ const execFilePromise = promisify(execFile);
  * @param directoryPath - The path of the directory to create.
  * @returns {Promise<void>}
  */
-export async function createDirectoryIfNotExist (directoryPath: string): Promise<void> {
+export async function createDirectoryIfNotExist (directoryPath: string, options?: { mode?: number }): Promise<void> {
     try {
-        await fs.mkdir(directoryPath, { recursive: true });
+        await fs.mkdir(directoryPath, { recursive: true, ...(options?.mode != null ? { mode: options.mode } : {}) });
+        if (options?.mode != null && process.platform !== 'win32') {
+            await fs.chmod(directoryPath, options.mode).catch(() => undefined);
+        }
         Logger.log(`Directory created or already exists: ${directoryPath}`);
     } catch (error) {
         Logger.error(`Error creating directory: ${(error as NodeJS.ErrnoException).message}`);
@@ -29,10 +32,16 @@ export async function createDirectoryIfNotExist (directoryPath: string): Promise
  * @returns {Promise<void>}
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-export async function writeJSONDataToFile (filePath: string, data: any): Promise<void> {
+export async function writeJSONDataToFile (filePath: string, data: any, options?: { mode?: number }): Promise<void> {
     try {
         const dataString = JSON.stringify(data, null, 4);
-        await fs.writeFile(filePath, dataString, 'utf8');
+        await fs.writeFile(filePath, dataString, {
+            encoding: 'utf8',
+            ...(options?.mode != null ? { mode: options.mode } : {})
+        });
+        if (options?.mode != null && process.platform !== 'win32') {
+            await fs.chmod(filePath, options.mode).catch(() => undefined);
+        }
         Logger.log(`File written successfully to ${filePath}`);
     } catch (error) {
         Logger.error(`Error writing file: ${(error as NodeJS.ErrnoException).message}`);

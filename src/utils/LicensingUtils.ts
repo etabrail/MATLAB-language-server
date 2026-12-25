@@ -96,7 +96,15 @@ export function marshalErrorInfo (error: AppError | null): ErrorResponse {
 
 let licensingDeleteNotificationListener: Disposable | null = null;
 let licensingServerUrlNotificationListener: Disposable | null = null;
-let mLM: MatlabLifecycleManager;
+let mLM: MatlabLifecycleManager | null = null;
+
+export function setLicensingLifecycleManager (matlabLifecycleManager: MatlabLifecycleManager): void {
+    mLM = matlabLifecycleManager;
+}
+
+function redactAuthTokenFromUrl (rawUrl: string): string {
+    return rawUrl.replace(/([?&]mwi-auth-token=)[^&]+/i, '$1<redacted>');
+}
 
 /**
  * Sets up notification listeners required for licensing and updates languageserver client
@@ -110,10 +118,14 @@ export async function setupLicensingNotificationListenersAndUpdateClient (matlab
             Notification.LicensingDelete,
             // eslint-disable-next-line @typescript-eslint/no-misused-promises
             async () => {
-                Logger.log('Received notification to delete licensing from the extension')
-                await licensing.unsetLicensing()
-                // Update language client
-                NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
+                try {
+                    Logger.log('Received notification to delete licensing from the extension')
+                    await licensing.unsetLicensing()
+                    // Update language client
+                    NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
+                } catch (err) {
+                    Logger.error(`Failed to handle LicensingDelete notification: ${String(err)}`)
+                }
             }
         )
     }
@@ -121,11 +133,20 @@ export async function setupLicensingNotificationListenersAndUpdateClient (matlab
     if (licensingServerUrlNotificationListener == null) {
         licensingServerUrlNotificationListener = NotificationService.registerNotificationListener(
             Notification.LicensingServerUrl,
+            // eslint-disable-next-line @typescript-eslint/no-misused-promises
             async () => {
-                const url = await startLicensingServer(staticFolderPath, mLM);
-                Logger.log(`Received Notification requesting for licensing server url: ${url}`)
-                // Update language client
-                NotificationService.sendNotification(Notification.LicensingServerUrl, url)
+                try {
+                    if (mLM == null) {
+                        Logger.error('Cannot start licensing server: MatlabLifecycleManager is not initialized')
+                        return
+                    }
+                    const url = await startLicensingServer(staticFolderPath, mLM);
+                    Logger.log(`Received Notification requesting for licensing server url: ${redactAuthTokenFromUrl(url)}`)
+                    // Update language client
+                    NotificationService.sendNotification(Notification.LicensingServerUrl, url)
+                } catch (err) {
+                    Logger.error(`Failed to handle LicensingServerUrl notification: ${String(err)}`)
+                }
             }
         )
     }
@@ -157,6 +178,10 @@ export function removeLicensingNotificationListenersAndUpdateClient (): void {
  */
 export async function handleSignInChanged (configuration: Settings): Promise<void> {
     if (configuration.signIn) {
+        if (mLM == null) {
+            Logger.error('Cannot enable licensing sign-in: MatlabLifecycleManager is not initialized')
+            return
+        }
         await setupLicensingNotificationListenersAndUpdateClient(mLM)
     } else {
         removeLicensingNotificationListenersAndUpdateClient()

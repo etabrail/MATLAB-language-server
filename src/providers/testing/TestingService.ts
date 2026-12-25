@@ -31,13 +31,29 @@ export default class TestingService {
         NotificationService.registerNotificationListener(
             Notification.TestRunRequest,
             (data: TestRunRequestData) => {
-                void this.handleTestRunRequest(data)
+                void this.handleTestRunRequest(data).catch(err => {
+                    Logger.error(`Unhandled error in handleTestRunRequest: ${String(err)}`)
+                    NotificationService.sendNotification(Notification.TestRunComplete, {
+                        runId: data.runId,
+                        error: 'Test execution failed unexpectedly'
+                    })
+                })
             }
         )
     }
 
     private async handleTestRunRequest (data: TestRunRequestData): Promise<void> {
-        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        let matlabConnection: Awaited<ReturnType<MatlabLifecycleManager['getMatlabConnection']>> = null
+        try {
+            matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        } catch (err) {
+            Logger.error(`Failed to obtain MATLAB connection for test run: ${String(err)}`)
+            NotificationService.sendNotification(Notification.TestRunComplete, {
+                runId: data.runId,
+                error: 'MATLAB is not connected'
+            })
+            return
+        }
 
         if (matlabConnection == null || !this.mvm.isReady()) {
             NotificationService.sendNotification(Notification.TestRunComplete, {
@@ -49,15 +65,30 @@ export default class TestingService {
 
         const channelId = matlabConnection.getChannelId()
         const responseChannel = `${RUN_RESPONSE_CHANNEL}/${channelId}`
+        let completed = false
+
+        let disconnectListener: (() => void) | null = null
+        const finishRun = (error?: string): void => {
+            if (completed) {
+                return
+            }
+            completed = true
+            matlabConnection?.unsubscribe(responseSub)
+            if (disconnectListener != null) {
+                this.matlabLifecycleManager.eventEmitter?.off('disconnected', disconnectListener)
+                disconnectListener = null
+            }
+            NotificationService.sendNotification(Notification.TestRunComplete, {
+                runId: data.runId,
+                ...(error != null ? { error } : {})
+            })
+        }
 
         const responseSub = matlabConnection.subscribe(responseChannel, (message) => {
             const event = message as TestRunEvent
 
             if (event.type === 'complete') {
-                matlabConnection.unsubscribe(responseSub)
-                NotificationService.sendNotification(Notification.TestRunComplete, {
-                    runId: data.runId
-                })
+                finishRun()
             } else if (event.type === 'output') {
                 NotificationService.sendNotification(Notification.TestRunOutput, {
                     runId: data.runId,
@@ -70,6 +101,11 @@ export default class TestingService {
                 })
             }
         })
+
+        disconnectListener = () => {
+            finishRun('MATLAB disconnected during test execution')
+        }
+        this.matlabLifecycleManager.eventEmitter?.once('disconnected', disconnectListener)
 
         try {
             const mdaFiles = {
@@ -92,20 +128,12 @@ export default class TestingService {
                 const errorMsg = (response as MVMError).error.msg
                 Logger.error('Error received while running tests:')
                 Logger.error(errorMsg)
-                matlabConnection.unsubscribe(responseSub)
-                NotificationService.sendNotification(Notification.TestRunComplete, {
-                    runId: data.runId,
-                    error: errorMsg
-                })
+                finishRun(errorMsg)
             }
         } catch (err) {
             Logger.error('Error caught while running tests:')
             Logger.error(err as string)
-            matlabConnection.unsubscribe(responseSub)
-            NotificationService.sendNotification(Notification.TestRunComplete, {
-                runId: data.runId,
-                error: 'Test execution failed unexpectedly'
-            })
+            finishRun('Test execution failed unexpectedly')
         }
     }
 }

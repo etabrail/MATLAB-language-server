@@ -113,13 +113,14 @@ class LintingSupportProvider {
         this.bumpChangeGeneration(uri)
         this.clearCodeActionsForDocumentUri(uri)
         this._latestDiagnosticSnapshots.delete(uri)
-        this._pendingFilesToLint.set(
-            uri,
-            setTimeout(() => {
-                this._pendingFilesToLint.delete(uri)
-                void this.lintDocument(textDocument)
-            }, LINT_DELAY) // Specify timeout for debouncing, to avoid re-linting every keystroke while a user types
-        )
+        const timer = setTimeout(() => {
+            this._pendingFilesToLint.delete(uri)
+            void this.lintDocument(textDocument).catch(err => {
+                Logger.error(`Debounced document linting failed for ${uri}: ${String(err)}`)
+            })
+        }, LINT_DELAY) // Specify timeout for debouncing, to avoid re-linting every keystroke while a user types
+        timer.unref()
+        this._pendingFilesToLint.set(uri, timer)
     }
 
     /**
@@ -537,12 +538,28 @@ class LintingSupportProvider {
     }
 
     private async computeLintResults (uri: string, code: string, documentVersion: number): Promise<LintComputationResult> {
-        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+        let analysisLimit = 0
+        let matlabConnection: Awaited<ReturnType<MatlabLifecycleManager['getMatlabConnection']>> = null
+        try {
+            analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+        } catch (err) {
+            return {
+                status: 'error',
+                message: `Failed to read configuration for linting: ${String(err)}`
+            }
+        }
         if (analysisLimit > 0 && code.length > analysisLimit) {
             return { status: 'skipped_size_limit', analysisLimit }
         }
 
-        const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        try {
+            matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
+        } catch (err) {
+            return {
+                status: 'error',
+                message: `Failed to query MATLAB connection for linting: ${String(err)}`
+            }
+        }
         const isMatlabAvailable = matlabConnection != null
         const fileName = FileNameUtils.getFilePathFromUri(uri, true)
 
@@ -709,20 +726,44 @@ class LintingSupportProvider {
         ]
 
         const execResult = await new Promise<RawLintResult>(resolve => {
+            let settled = false
+            let child: childProcess.ChildProcess | undefined
+            const finish = (res: RawLintResult): void => {
+                if (settled) {
+                    return
+                }
+                settled = true
+                clearTimeout(timeoutHandle)
+                resolve(res)
+            }
+            const timeoutHandle = setTimeout(() => {
+                try {
+                    child?.kill()
+                } catch {
+                    // Ignore kill errors on already-exited child
+                }
+                Logger.error(`mlint executable timed out at ${mlintExecutable}`)
+                finish({
+                    status: 'error',
+                    message: 'mlint executable timed out'
+                })
+            }, 30_000)
+            timeoutHandle.unref()
+
             try {
-                childProcess.execFile(
+                child = childProcess.execFile(
                     mlintExecutable,
                     mlintArgs,
                     (error: childProcess.ExecFileException | null, stdout: string, stderr: string) => {
                         if (error != null) {
                             Logger.error(`Error from mlint executable: ${error.message}\n${error.stack ?? ''}`)
-                            resolve({
+                            finish({
                                 status: 'error',
                                 message: `mlint executable failed: ${error.message}`
                             })
                             return
                         }
-                        resolve({
+                        finish({
                             status: 'ok',
                             lintData: stderr.split(/\r?\n/) // For some reason, mlint appears to output on stderr instead of stdout
                         })
@@ -730,7 +771,7 @@ class LintingSupportProvider {
                 )
             } catch (e) {
                 Logger.error(`Error executing mlint executable at ${mlintExecutable}`)
-                resolve({
+                finish({
                     status: 'error',
                     message: `Error executing mlint executable at ${mlintExecutable}: ${String(e)}`
                 })
@@ -870,7 +911,11 @@ class LintingSupportProvider {
                 continue
             }
 
-            const fixInfo = lintData[dataIndex++]
+            if (dataIndex >= lintData.length) {
+                continue
+            }
+
+            const fixInfo = lintData[dataIndex]
 
             // Parse fix message
             // Diagnostic fixes will be reported with lines like the following:
@@ -880,6 +925,7 @@ class LintingSupportProvider {
             if (fixMsgMatch == null) {
                 continue
             }
+            dataIndex++
             const fixMsg = fixMsgMatch[1]
 
             // Gather fixes with versioned TextDocumentEdit so stale quick fixes cannot apply after edits

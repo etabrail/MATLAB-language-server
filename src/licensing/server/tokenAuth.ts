@@ -7,7 +7,7 @@ import * as crypto from 'crypto';
 import { MWI_AUTH_TOKEN_NAME_FOR_HTTP } from '../config'
 import { AuthToken, ValidAuthToken } from '../types';
 
-let authToken: string | null; let authTokenHashed: string | null = null;
+let authToken: string | null = null; let authTokenHashed: string | null = null;
 
 /**
  * Checks if the authentication token is present in the session cookie and is valid.
@@ -93,11 +93,23 @@ export function isRequestAuthentic (req: Request): boolean {
     return isAuthTokenInSessionCookie(req) || isAuthTokenInRequestHeaders(req) || isAuthTokenInRequestParams(req)
 }
 
+function safeEqualToken (candidate: string, expected: string | null): boolean {
+    if (expected === null || candidate.length !== expected.length) {
+        return false;
+    }
+    const candidateBuf = Buffer.from(candidate, 'utf8');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    if (candidateBuf.length !== expectedBuf.length) {
+        return false;
+    }
+    return crypto.timingSafeEqual(candidateBuf, expectedBuf);
+}
+
 /**
  * Validates the provided authentication token against the stored token and its hashed version.
  * @param token - The token to validate.
  * @returns True if the token is valid, otherwise false.
  */
-function isValidToken (token: string | null | undefined): boolean {
-    return token !== null && token !== undefined && (token === authToken || token === authTokenHashed)
+function isValidToken (token: unknown): boolean {
+    return typeof token === 'string' && token.length > 0 && (safeEqualToken(token, authToken) || safeEqualToken(token, authTokenHashed))
 }

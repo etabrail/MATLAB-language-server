@@ -26,6 +26,30 @@ export async function authenticateRequest (req: express.Request, res: express.Re
     }
 }
 
+const LOOPBACK_HOST_REGEX = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+
+function isLoopbackHost (hostHeader: string | undefined): boolean {
+    return typeof hostHeader === 'string' && LOOPBACK_HOST_REGEX.test(hostHeader.trim());
+}
+
+function isAllowedOrigin (originHeader: string | undefined, expectedHost: string | undefined): boolean {
+    if (originHeader === undefined) {
+        return true;
+    }
+    try {
+        const parsed = new URL(originHeader);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return false;
+        }
+        if (!isLoopbackHost(parsed.host)) {
+            return false;
+        }
+        return expectedHost == null || parsed.host.toLowerCase() === expectedHost.trim().toLowerCase();
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Adds various middlewares to an Express server instance.
  * @param server - The Express server instance to which middlewares will be added.
@@ -33,6 +57,21 @@ export async function authenticateRequest (req: express.Request, res: express.Re
  * @returns {void}
  */
 export function addMiddlwares (server: express.Express, buildPath: string): void {
+    // Reject DNS rebinding and cross-origin state-changing requests.
+    server.use((req, res, next) => {
+        const host = req.headers.host;
+        if (!isLoopbackHost(host)) {
+            res.sendStatus(403);
+            return;
+        }
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+        if (origin !== undefined && !isAllowedOrigin(origin, host)) {
+            res.sendStatus(403);
+            return;
+        }
+        next();
+    });
+
     // Adds paths to static file content
     server.use(express.static(buildPath));
 
@@ -48,8 +87,10 @@ export function addMiddlwares (server: express.Express, buildPath: string): void
         name: `${MWI_LICENSING_SESSION_COOKIE_NAME}-${uniqifySessionCookie}`, // Unique session cookie name
         secret: crypto.randomBytes(MWI_AUTH_TOKEN_LENGTH).toString('hex'), // Use a secure random secret
         resave: false,
-        saveUninitialized: true,
+        saveUninitialized: false,
         cookie: {
+            httpOnly: true,
+            sameSite: 'strict',
             secure: false
         }
     }));

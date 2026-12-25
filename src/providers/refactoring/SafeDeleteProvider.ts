@@ -425,6 +425,9 @@ function findEnclosingFunctionScopeByDeclLocation (
     const classScope = codeInfo.globalScopeInfo.classScope
     if (classScope != null) {
         for (const method of classScope.functionScopes.values()) {
+            if (method.functionScopeInfo != null && !(method.functionScopeInfo.parentScope instanceof MatlabClassdefInfo)) {
+                continue
+            }
             const found = searchFn(method)
             if (found != null) {
                 return found

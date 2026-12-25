@@ -1722,4 +1722,45 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(fourth.status, 'complete')
         assert.strictEqual(parsedBatches.length, 3, 'Lowered maxFileSizeForAnalysis must bypass reuse and re-evaluate')
     })
+
+    it('preserves Created(NewCase.m) when followed by Deleted(oldcase.m) in the same watched-file batch', async () => {
+        const root = await createTempWorkspace()
+        const oldPath = path.join(root, 'caseTarget.m')
+        const newPath = path.join(root, 'CaseTarget.m')
+        await fs.writeFile(oldPath, 'function caseTarget()\nend\n', 'utf8')
+        const oldUri = URI.file(oldPath).toString()
+        const newUri = URI.file(newPath).toString()
+        workspaceFolders = [{ uri: URI.file(root).toString(), name: 'root' }]
+
+        mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
+            if (fn === 'matlabls.handlers.indexing.parseInfoFromFiles') {
+                return {
+                    result: [makeMdaCell(args[0].mwdata.map((fp: string) => ({
+                        filePath: fp,
+                        status: 'ok',
+                        codeData: createRawCodeInfo(path.basename(fp, '.m')),
+                        normalizedSource: `function ${path.basename(fp, '.m')}()\nend\n`,
+                        rawByteSha256: computeRawByteSha256(`function ${path.basename(fp, '.m')}()\nend\n`)
+                    })))]
+                }
+            }
+            return { result: [createRawCodeInfo('CaseTarget')] }
+        })
+
+        assert.strictEqual((await workspaceIndexer.ensureWorkspaceIndexed()).state, 'complete')
+        await fs.rename(oldPath, newPath)
+        await fs.writeFile(newPath, 'function CaseTarget()\nend\n', 'utf8')
+
+        // Created(NewCase) arrives BEFORE Deleted(oldCase) in the same batch
+        await workspaceIndexer.handleDidChangeWatchedFiles({
+            changes: [
+                { uri: newUri, type: FileChangeType.Created },
+                { uri: oldUri, type: FileChangeType.Deleted }
+            ]
+        })
+
+        const afterState = await workspaceIndexer.ensureWorkspaceIndexed()
+        assert.strictEqual(afterState.eligibleFileKeys.has(canonicalFileKey(newUri)), true)
+        assert.strictEqual(fileInfoIndex.hasCodeInfo(newUri), true)
+    })
 })

@@ -1485,11 +1485,15 @@ function sweepAndAccumulateGlobalVarRefsOrDefs (
 
     // For MatlabGlobalScopeInfo, MatlabClassInfo, or MatlabFunctionScopeInfo
     for (const functionInfo of scope.functionScopes.values()) {
-        if (functionInfo.functionScopeInfo != null) {
-            sweepAndAccumulateGlobalVarRefsOrDefs(
-                refs, defs, functionInfo.functionScopeInfo, firstComponentName, uri, declaredGlobalInFunction, sourceIndex
-            )
+        if (functionInfo.functionScopeInfo == null) {
+            continue
         }
+        if (scope instanceof MatlabClassInfo && !(functionInfo.functionScopeInfo.parentScope instanceof MatlabClassdefInfo)) {
+            continue
+        }
+        sweepAndAccumulateGlobalVarRefsOrDefs(
+            refs, defs, functionInfo.functionScopeInfo, firstComponentName, uri, declaredGlobalInFunction, sourceIndex
+        )
     }
 }
 
@@ -1775,14 +1779,21 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     }
 
     // Explicit `import` or ambiguous `import` prevents definite local/nested function matching
+    // and shadows function-syntax calls to class methods (`import pkg.helper; helper(obj)` calls `pkg.helper`).
     let scopeImports: ScopeImportTable | undefined
-    if (tp.type === FunctionlikeType.Function && sourceIndex != null) {
+    if ((tp.type === FunctionlikeType.Function || tp.type === FunctionlikeType.Method) && sourceIndex != null) {
         scopeImports = getScopeImportsForSearch(sourceIndex, scope, parentImports)
-        if (scopeImports.hasOwnAmbiguity) {
-            return
-        }
-        if (!tp.initialCall && scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
-            return
+        if (tp.type === FunctionlikeType.Function) {
+            if (scopeImports.hasOwnAmbiguity) {
+                return
+            }
+            if (!tp.initialCall && scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
+                return
+            }
+        } else {
+            if (scopeImports.hasOwnAmbiguity || scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
+                tp.skipFunctionSyntaxReferences = true
+            }
         }
     }
 
