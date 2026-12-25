@@ -734,6 +734,7 @@ export class ClassHierarchyIndex {
     ): UnresolvedSuperclassInfo[] {
         const rootNode = this.getNode(rootKey)
         const result: UnresolvedSuperclassInfo[] = []
+        const seenWireKeys = new Set<string>()
         for (const item of this.trackedUnresolvedSuperclasses) {
             const isGlobalRisk = item.info.cause !== 'not_found'
             const isReachableSubclass = item.subclassKey === rootKey || reachableSubclassKeys.has(item.subclassKey)
@@ -742,7 +743,16 @@ export class ClassHierarchyIndex {
                 (rootNode.kind === 'workspace' && item.info.superclassName === rootNode.name)
             )
             if (isGlobalRisk || isReachableSubclass || matchesRootName) {
-                result.push(item.info)
+                const wireKey = JSON.stringify([
+                    canonicalFileKey(item.info.subclassUri),
+                    item.info.subclassName,
+                    item.info.superclassName,
+                    item.info.cause
+                ])
+                if (!seenWireKeys.has(wireKey)) {
+                    seenWireKeys.add(wireKey)
+                    result.push(item.info)
+                }
             }
         }
         return result

@@ -343,10 +343,22 @@ async function runSingleTestImpactAttempt (
         return { outcome: 'unsupported', code: 'indexing_disabled' }
     }
     if (wsState.state === 'failed') {
-        const failedSet = new Set(wsState.failedFiles.map(u => toCanonicalFileUri(u)))
-        const skippedSet = new Set(
-            wsState.skippedFiles.map(u => toCanonicalFileUri(u)).filter(u => !failedSet.has(u))
-        )
+        const failedByKey = new Map<string, string>()
+        for (const u of wsState.failedFiles) {
+            const canonical = toCanonicalFileUri(u)
+            const key = canonicalFileKey(canonical)
+            if (!failedByKey.has(key)) {
+                failedByKey.set(key, canonical)
+            }
+        }
+        const skippedByKey = new Map<string, string>()
+        for (const u of wsState.skippedFiles) {
+            const canonical = toCanonicalFileUri(u)
+            const key = canonicalFileKey(canonical)
+            if (!failedByKey.has(key) && !skippedByKey.has(key)) {
+                skippedByKey.set(key, canonical)
+            }
+        }
         return {
             outcome: 'analyzed',
             files: [],
@@ -356,8 +368,8 @@ async function runSingleTestImpactAttempt (
             analyzedNonTestCount: 0,
             gaps: [],
             limitations: ['indexing_failed'],
-            failedFiles: Array.from(failedSet).sort(compareStrings),
-            skippedFiles: Array.from(skippedSet).sort(compareStrings)
+            failedFiles: Array.from(failedByKey.values()).sort(compareStrings),
+            skippedFiles: Array.from(skippedByKey.values()).sort(compareStrings)
         }
     }
 
@@ -401,8 +413,29 @@ async function runSingleTestImpactAttempt (
         }
     })
 
-    const failedFilesSet = new Set<string>(eligible.failedFiles.map(u => toCanonicalFileUri(u)))
-    const skippedFilesSet = new Set<string>(eligible.skippedFiles.map(u => toCanonicalFileUri(u)))
+    const failedFilesByKey = new Map<string, string>()
+    const skippedFilesByKey = new Map<string, string>()
+    const recordFailedFile = (uri: string): void => {
+        const canonical = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonical)
+        if (!failedFilesByKey.has(key)) {
+            failedFilesByKey.set(key, canonical)
+        }
+        skippedFilesByKey.delete(key)
+    }
+    const recordSkippedFile = (uri: string): void => {
+        const canonical = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonical)
+        if (!failedFilesByKey.has(key) && !skippedFilesByKey.has(key)) {
+            skippedFilesByKey.set(key, canonical)
+        }
+    }
+    for (const u of eligible.failedFiles) {
+        recordFailedFile(u)
+    }
+    for (const u of eligible.skippedFiles) {
+        recordSkippedFile(u)
+    }
     const limitationsSet = new Set<TestImpactLimitation>()
     if (eligible.discoveryError != null) {
         limitationsSet.add('workspace_discovery')
@@ -420,8 +453,8 @@ async function runSingleTestImpactAttempt (
     }
     const catalog = MatlabSymbolCatalog.build({
         eligibleKeys: catalogKeys,
-        failedFiles: Array.from(failedFilesSet),
-        skippedFiles: Array.from(skippedFilesSet),
+        failedFiles: Array.from(failedFilesByKey.values()),
+        skippedFiles: Array.from(skippedFilesByKey.values()),
         fileInfoIndex: deps.fileInfoIndex,
         trackedView: tracker
     })
@@ -481,8 +514,7 @@ async function runSingleTestImpactAttempt (
         }
 
         if (prepared.status === 'failed') {
-            failedFilesSet.add(prepared.canonicalUri)
-            skippedFilesSet.delete(prepared.canonicalUri)
+            recordFailedFile(prepared.canonicalUri)
             addGap({
                 stage: 'seed',
                 code: 'seed_failed',
@@ -492,9 +524,7 @@ async function runSingleTestImpactAttempt (
         }
 
         if (prepared.status === 'skippedSizeLimit') {
-            if (!failedFilesSet.has(prepared.canonicalUri)) {
-                skippedFilesSet.add(prepared.canonicalUri)
-            }
+            recordSkippedFile(prepared.canonicalUri)
             addGap({
                 stage: 'seed',
                 code: 'seed_skipped_size_limit',
@@ -728,15 +758,10 @@ async function runSingleTestImpactAttempt (
         )
 
         for (const f of evalOutcome.diagnostics.failedFiles) {
-            const u = toCanonicalFileUri(f)
-            failedFilesSet.add(u)
-            skippedFilesSet.delete(u)
+            recordFailedFile(f)
         }
         for (const s of evalOutcome.diagnostics.skippedFiles) {
-            const u = toCanonicalFileUri(s)
-            if (!failedFilesSet.has(u)) {
-                skippedFilesSet.add(u)
-            }
+            recordSkippedFile(s)
         }
         for (const unresolved of evalOutcome.diagnostics.unresolvedSuperclasses) {
             addGap({
@@ -973,15 +998,10 @@ async function runSingleTestImpactAttempt (
                 limitationsSet.add('workspace_discovery')
             }
             for (const f of coverage.failedFiles ?? []) {
-                const u = toCanonicalFileUri(f)
-                failedFilesSet.add(u)
-                skippedFilesSet.delete(u)
+                recordFailedFile(f)
             }
             for (const s of coverage.skippedFiles ?? []) {
-                const u = toCanonicalFileUri(s)
-                if (!failedFilesSet.has(u)) {
-                    skippedFilesSet.add(u)
-                }
+                recordSkippedFile(s)
             }
             for (const cand of coverage.unresolvedCandidates ?? []) {
                 addGap({
@@ -1105,8 +1125,8 @@ async function runSingleTestImpactAttempt (
         }
     })
 
-    const failedFiles = Array.from(failedFilesSet).sort(compareStrings)
-    const skippedFiles = Array.from(skippedFilesSet).filter(u => !failedFilesSet.has(u)).sort(compareStrings)
+    const failedFiles = Array.from(failedFilesByKey.values()).sort(compareStrings)
+    const skippedFiles = Array.from(skippedFilesByKey.values()).sort(compareStrings)
 
     return {
         outcome: 'analyzed',

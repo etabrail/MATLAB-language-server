@@ -7,7 +7,8 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import sinon from 'sinon'
-import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
+import ConfigurationManager, { Argument } from '../../src/lifecycle/ConfigurationManager'
+import MatlabCommunicationManager, { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import LifecycleNotificationHelper from '../../src/lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import MatlabSession, { LocalMatlabSession } from '../../src/lifecycle/MatlabSession'
@@ -194,5 +195,43 @@ describe('LocalMatlabSession & MatlabLifecycleManager bounded shutdown', () => {
         } finally {
             try { process.kill(lateChild.pid, 'SIGKILL') } catch {}
         }
+    })
+
+    it('disconnect clears in-flight connectionPromise immediately without letting a cancelled attempt clobber a reconnect', async () => {
+        sinon.stub(ConfigurationManager, 'getArgument').withArgs(Argument.MatlabUrl).returns('https://localhost:31415')
+
+        let resolveFirst!: (conn: MatlabConnection) => void
+        let resolveSecond!: (conn: MatlabConnection) => void
+        const firstConnPromise = new Promise<MatlabConnection>(resolve => { resolveFirst = resolve })
+        const secondConnPromise = new Promise<MatlabConnection>(resolve => { resolveSecond = resolve })
+        const connectStub = sinon.stub(MatlabCommunicationManager, 'connectToExistingMatlab')
+        connectStub.onFirstCall().returns(firstConnPromise)
+        connectStub.onSecondCall().returns(secondConnPromise)
+
+        const firstConn = createStubConnection()
+        const secondConn = createStubConnection()
+
+        const manager = new MatlabLifecycleManager()
+        const firstConnect = manager.connectToMatlab()
+        assert.strictEqual(manager.isMatlabConnected(), true)
+
+        await manager.disconnectFromMatlabAndWait(1000)
+        assert.strictEqual(manager.isMatlabConnected(), false)
+
+        // Start a fresh reconnect before the cancelled first launch resolves
+        const secondConnect = manager.connectToMatlab()
+        assert.strictEqual(manager.isMatlabConnected(), true)
+        assert.strictEqual(connectStub.callCount, 2)
+
+        // Resolving the cancelled first launch tears down its connection and rejects firstConnect without clobbering secondConnect
+        resolveFirst(firstConn)
+        await assert.rejects(firstConnect, /MATLAB startup cancelled/)
+        assert.strictEqual((firstConn.close as sinon.SinonStub).callCount, 1)
+        assert.strictEqual(manager.isMatlabConnected(), true)
+
+        resolveSecond(secondConn)
+        const active = await secondConnect
+        assert.strictEqual(active.getConnection(), secondConn)
+        assert.strictEqual(manager.hasEstablishedMatlabSession(), true)
     })
 })

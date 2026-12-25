@@ -370,13 +370,14 @@ function isProcessAlive (pid: number): boolean {
     }
 }
 
-async function forceKillProcessTree (pid: number): Promise<void> {
+async function forceKillProcessTree (pid: number, timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS): Promise<void> {
     if (!isProcessAlive(pid)) {
         return
     }
     if (os.platform() === 'win32') {
+        const boundedTimeout = Math.max(1000, Math.ceil(timeoutMs))
         await new Promise<void>(resolve => {
-            execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {
+            execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: boundedTimeout }, () => {
                 resolve()
             })
         })
@@ -572,7 +573,8 @@ export class LocalMatlabSession extends AbstractMatlabSession {
             // processes before taskkill /T can traverse them. Run taskkill /T /F first while the tree is intact.
             const initialPids = this.getTrackedAlivePids()
             if (initialPids.length > 0) {
-                await Promise.all(initialPids.map(async pid => await forceKillProcessTree(pid)))
+                const remainingBudget = Math.max(0, overallDeadline - Date.now())
+                await Promise.all(initialPids.map(async pid => await forceKillProcessTree(pid, remainingBudget)))
             }
             if (!this.isCompletelyExited()) {
                 this.terminateTrackedProcessesSync()
@@ -596,7 +598,8 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         }
 
         const alivePids = this.getTrackedAlivePids()
-        await Promise.all(alivePids.map(async pid => await forceKillProcessTree(pid)))
+        const remainingBudget = Math.max(0, overallDeadline - Date.now())
+        await Promise.all(alivePids.map(async pid => await forceKillProcessTree(pid, remainingBudget)))
         await this.waitForExitUntil(overallDeadline)
     }
 
