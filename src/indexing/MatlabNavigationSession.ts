@@ -82,6 +82,7 @@ import {
     NavigationSourceRecord,
     OutgoingParams,
     OutgoingResult,
+    ReferenceOwnerIssue,
     ReferenceSite,
     ReferencesParams,
     ReferencesResult,
@@ -105,7 +106,7 @@ const MAX_CONSISTENCY_ATTEMPTS = 2
 
 export type PhysicalOwnerResolution =
     | { readonly kind: 'entity', readonly entity: NavigationEntitySpec }
-    | { readonly kind: 'unresolved', readonly reason: string }
+    | { readonly kind: 'unresolved', readonly issue: ReferenceOwnerIssue }
 
 /**
  * Shared physical owner attribution for a committed MATLAB file, used by both
@@ -117,11 +118,11 @@ export function createPhysicalOwnerResolver (
     analysis: PhysicalFileAnalysis | undefined
 ): (range: Range) => PhysicalOwnerResolution {
     if (analysis == null) {
-        return () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
+        return () => ({ kind: 'unresolved', issue: 'source_unavailable' })
     }
     const errorInfo = entry.errorInfo
     if (errorInfo != null && errorInfo.trim().length > 0) {
-        return () => ({ kind: 'unresolved', reason: `File has parse errors: ${errorInfo}` })
+        return () => ({ kind: 'unresolved', issue: 'parse_error' })
     }
 
     const file = analysis.fileEntity
@@ -174,7 +175,7 @@ export function createPhysicalOwnerResolver (
 
     return occRange => {
         if (!containsFullRange(file.range, occRange)) {
-            return { kind: 'unresolved', reason: 'Occurrence range is outside committed file bounds.' }
+            return { kind: 'unresolved', issue: 'out_of_bounds' }
         }
 
         // Priority 1: Deepest enclosing callable (function, method, constructor)
@@ -186,7 +187,7 @@ export function createPhysicalOwnerResolver (
         const callables = callableSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
         const bestCallable = pickDeepest(callables)
         if (bestCallable.status === 'ambiguous') {
-            return { kind: 'unresolved', reason: 'Conflicting enclosing callable ranges for occurrence.' }
+            return { kind: 'unresolved', issue: 'ambiguous_callable' }
         }
         if (bestCallable.status === 'unique') {
             return ownerFor(bestCallable.item)
@@ -201,7 +202,7 @@ export function createPhysicalOwnerResolver (
             const sections = sectionSymbols.filter(f => containsFullRange(f.leaf.symbol.range, occRange))
             const bestSection = pickDeepest(sections)
             if (bestSection.status === 'ambiguous') {
-                return { kind: 'unresolved', reason: 'Conflicting enclosing script section ranges for occurrence.' }
+                return { kind: 'unresolved', issue: 'ambiguous_section' }
             }
             if (bestSection.status === 'unique') {
                 return ownerFor(bestSection.item)
@@ -211,7 +212,7 @@ export function createPhysicalOwnerResolver (
         // Priority 3: Enclosing class for class-level code outside a callable
         const bestClass = pickDeepest(enclosingClasses)
         if (bestClass.status === 'ambiguous') {
-            return { kind: 'unresolved', reason: 'Conflicting enclosing class ranges for occurrence.' }
+            return { kind: 'unresolved', issue: 'ambiguous_class' }
         }
         if (bestClass.status === 'unique') {
             return ownerFor(bestClass.item)
@@ -233,7 +234,7 @@ export function createPhysicalOwnerResolver (
             return startIn !== endIn
         })
         if (straddlesBoundary) {
-            return { kind: 'unresolved', reason: 'Occurrence straddles enclosing symbol boundary.' }
+            return { kind: 'unresolved', issue: 'boundary_straddle' }
         }
 
         return ownerFor(null)
@@ -242,7 +243,7 @@ export function createPhysicalOwnerResolver (
 
 type ReferenceOwner =
     | { readonly kind: 'entity', readonly entityId: string }
-    | { readonly kind: 'unresolved', readonly reason: string }
+    | { readonly kind: 'unresolved', readonly issue: ReferenceOwnerIssue }
 
 export interface NavigationSessionDependencies extends DefinitionDependencies {
     readonly readDiskBytes?: (fsPath: string) => Promise<Buffer>
@@ -1697,7 +1698,7 @@ export default class MatlabNavigationSession {
                 if (owner.kind === 'entity') {
                     sites.push({ span: match.range, role: match.role, ownerId: owner.entityId })
                 } else {
-                    sites.push({ span: match.range, role: match.role, ownerReason: owner.reason })
+                    sites.push({ span: match.range, role: match.role, ownerIssue: owner.issue })
                 }
             }
             return sites

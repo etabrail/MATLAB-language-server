@@ -102,7 +102,6 @@ export type TestClassificationGapCode =
 
 export interface TestClassificationGap {
     readonly code: TestClassificationGapCode
-    readonly reason: string
     readonly uri?: string
 }
 
@@ -453,7 +452,7 @@ export function getUnresolvedSuperclassesOnAncestors (
     ancestorKeys: ReadonlySet<string>
 ): string[] {
     return collectUnresolvedSuperclassesOnAncestors(hierarchy, classKey, ancestorKeys).map(
-        item => `${item.subclassName} < ${item.superclassName} (${item.reason})`
+        item => `${item.subclassName} < ${item.superclassName} (${item.cause})`
     )
 }
 
@@ -583,31 +582,23 @@ function resolveOwningClassKey (
 function collectClassHierarchyGaps (facts: TestClassHierarchyFacts): TestClassificationGap[] {
     const gaps: TestClassificationGap[] = []
     if (facts.ancestors.hasCycle) {
-        gaps.push({
-            code: 'hierarchy_cycle',
-            reason: `Class "${facts.classNode.qualifiedName}" participates in a reachable inheritance cycle.`
-        })
+        gaps.push({ code: 'hierarchy_cycle' })
     }
     if (facts.ancestors.hasUnknownEdge) {
         if (facts.ancestors.unknownEdges.length > 0) {
             for (const uEdge of facts.ancestors.unknownEdges) {
                 gaps.push({
                     code: 'unknown_hierarchy_legality',
-                    reason: uEdge.reason,
                     ...(uEdge.uri != null ? { uri: uEdge.uri } : {})
                 })
             }
         } else {
-            gaps.push({
-                code: 'unknown_hierarchy_legality',
-                reason: `Undetermined inheritance legality for "${facts.classNode.qualifiedName}".`
-            })
+            gaps.push({ code: 'unknown_hierarchy_legality' })
         }
     }
     for (const unresolved of facts.unresolvedAncestors) {
         gaps.push({
             code: 'unresolved_superclass',
-            reason: `Unresolved superclass "${unresolved.superclassName}" on "${unresolved.subclassName}" could not be resolved in the workspace or MATLAB metadata.`,
             uri: unresolved.subclassUri
         })
     }
@@ -622,37 +613,28 @@ function classifyPropertyAsTest (
 ): TestDeclarationClassification {
     const propAttrs = hierarchy.getWorkspacePropertyAttributes(facts.classNode, propName)
     if (propAttrs == null) {
-        gaps.push({
-            code: 'unknown_member_attribute',
-            reason: `Could not determine property attributes for "${facts.classNode.qualifiedName}.${propName}".`
-        })
+        gaps.push({ code: 'unknown_member_attribute' })
         return { match: null, gaps }
     }
 
-    const flags: Array<[string, boolean | 'unknown']> = [
-        ['TestParameter', propAttrs.isTestParameter],
-        ['ClassSetupParameter', propAttrs.isClassSetupParameter],
-        ['MethodSetupParameter', propAttrs.isMethodSetupParameter]
+    const flags: Array<boolean | 'unknown'> = [
+        propAttrs.isTestParameter,
+        propAttrs.isClassSetupParameter,
+        propAttrs.isMethodSetupParameter
     ]
     let isParam = false
-    for (const [attrName, value] of flags) {
+    for (const value of flags) {
         if (value === true) {
             isParam = true
         } else if (value === 'unknown') {
-            gaps.push({
-                code: 'unknown_member_attribute',
-                reason: `Property "${facts.classNode.qualifiedName}.${propName}" has undetermined test attribute "${attrName}".`
-            })
+            gaps.push({ code: 'unknown_member_attribute' })
         }
     }
     if (!isParam) {
         return { match: null, gaps }
     }
     if (facts.isAbstract === 'unknown') {
-        gaps.push({
-            code: 'unknown_class_attribute',
-            reason: `Test class "${facts.classNode.qualifiedName}" has undetermined Abstract attribute.`
-        })
+        gaps.push({ code: 'unknown_class_attribute' })
     }
     return {
         match: {
@@ -714,10 +696,7 @@ export function classifyTestDeclaration (params: {
 
         if (symbolKind === SymbolKind.Class) {
             if (facts.isAbstract === 'unknown') {
-                gaps.push({
-                    code: 'unknown_class_attribute',
-                    reason: `Test class "${facts.classNode.qualifiedName}" has undetermined Abstract attribute.`
-                })
+                gaps.push({ code: 'unknown_class_attribute' })
             }
             return {
                 match: {
@@ -770,10 +749,7 @@ export function classifyTestDeclaration (params: {
             // Constructors are emitted with SymbolKind.Method in MatlabSymbolTree; check isConstructor explicitly.
             if (methodInfo.isConstructor) {
                 if (facts.isAbstract === 'unknown') {
-                    gaps.push({
-                        code: 'unknown_class_attribute',
-                        reason: `Test class "${facts.classNode.qualifiedName}" has undetermined Abstract attribute.`
-                    })
+                    gaps.push({ code: 'unknown_class_attribute' })
                 }
                 return {
                     match: {
@@ -793,38 +769,29 @@ export function classifyTestDeclaration (params: {
             }
 
             const attrs = getWorkspaceMethodAttributes(facts.classNode, methodInfo)
-            const wholeSuiteFlags: Array<[string, boolean | 'unknown']> = [
-                ['TestMethodSetup', attrs.isTestMethodSetup],
-                ['TestClassSetup', attrs.isTestClassSetup],
-                ['TestMethodTeardown', attrs.isTestMethodTeardown],
-                ['TestClassTeardown', attrs.isTestClassTeardown],
-                ['TestParameterDefinition', attrs.isTestParameterDefinition]
+            const wholeSuiteFlags: Array<boolean | 'unknown'> = [
+                attrs.isTestMethodSetup,
+                attrs.isTestClassSetup,
+                attrs.isTestMethodTeardown,
+                attrs.isTestClassTeardown,
+                attrs.isTestParameterDefinition
             ]
 
             let isWholeSuite = false
-            for (const [attrName, value] of wholeSuiteFlags) {
+            for (const value of wholeSuiteFlags) {
                 if (value === true) {
                     isWholeSuite = true
                 } else if (value === 'unknown') {
-                    gaps.push({
-                        code: 'unknown_member_attribute',
-                        reason: `Method "${facts.classNode.qualifiedName}.${methodName}" has undetermined test attribute "${attrName}".`
-                    })
+                    gaps.push({ code: 'unknown_member_attribute' })
                 }
             }
             if (attrs.isTest === 'unknown') {
-                gaps.push({
-                    code: 'unknown_member_attribute',
-                    reason: `Method "${facts.classNode.qualifiedName}.${methodName}" has undetermined test attribute "Test".`
-                })
+                gaps.push({ code: 'unknown_member_attribute' })
             }
 
             if (isWholeSuite) {
                 if (facts.isAbstract === 'unknown') {
-                    gaps.push({
-                        code: 'unknown_class_attribute',
-                        reason: `Test class "${facts.classNode.qualifiedName}" has undetermined Abstract attribute.`
-                    })
+                    gaps.push({ code: 'unknown_class_attribute' })
                 }
                 return {
                     match: {
@@ -839,16 +806,10 @@ export function classifyTestDeclaration (params: {
 
             if (attrs.isTest === true) {
                 if (facts.isAbstract === 'unknown') {
-                    gaps.push({
-                        code: 'unknown_class_attribute',
-                        reason: `Test class "${facts.classNode.qualifiedName}" has undetermined Abstract attribute.`
-                    })
+                    gaps.push({ code: 'unknown_class_attribute' })
                 }
                 if (attrs.isAbstract === 'unknown') {
-                    gaps.push({
-                        code: 'unknown_member_attribute',
-                        reason: `Test method "${facts.classNode.qualifiedName}.${methodName}" has undetermined Abstract attribute.`
-                    })
+                    gaps.push({ code: 'unknown_member_attribute' })
                 }
                 const runnable = facts.isAbstract === false && attrs.isAbstract === false
                 return {
@@ -896,12 +857,7 @@ export function classifyTestDeclaration (params: {
             return { match: null, gaps }
         }
         if (fnFacts.isFunctionFile && (fnFacts.hasUnresolvedDispatch || fnFacts.hasFunctionTestsPrimitive)) {
-            gaps.push({
-                code: 'unresolved_function_test_dispatch',
-                reason: fnFacts.hasFunctionTestsPrimitive
-                    ? `Function file "${entry.uri}" references functiontests outside its primary function; suite construction cannot be proven.`
-                    : `Function file "${entry.uri}" contains dynamic dispatch that could construct a functiontests suite.`
-            })
+            gaps.push({ code: 'unresolved_function_test_dispatch' })
         }
         return { match: null, gaps }
     }

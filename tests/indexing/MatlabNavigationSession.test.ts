@@ -1485,7 +1485,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(callerFile.sites, [{
             span: Range.create(1, 8, 1, 14),
             role: 'identifier',
-            ownerReason: 'Conflicting enclosing callable ranges for occurrence.'
+            ownerIssue: 'ambiguous_callable'
         }])
         assert.deepStrictEqual(targetFile.sites, [])
         assert.deepStrictEqual(targetFile.entities.map(entity => entity.id), [result.targetEntityId])
@@ -2403,7 +2403,7 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(flakyRes.unresolvedSuperclasses[0].subclassUri, subFlakyUri)
             assert.strictEqual(flakyRes.unresolvedSuperclasses[0].subclassName, 'FlakySub')
             assert.strictEqual(flakyRes.unresolvedSuperclasses[0].superclassName, 'FlakyExt')
-            assert.ok(flakyRes.unresolvedSuperclasses[0].reason.trim().length > 0)
+            assert.strictEqual(flakyRes.unresolvedSuperclasses[0].cause, 'metadata_error')
 
             // 4. Ignored workspace base inside file:///ws -> MUST keep local target.kind === 'entity' (never reclassified external)
             const ignoredSubSha = h.seedClosed(ignoredSubUri, ignoredSubSrc)

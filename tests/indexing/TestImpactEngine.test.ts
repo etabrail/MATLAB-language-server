@@ -1260,13 +1260,15 @@ describe('TestImpactEngine & protocol validation', () => {
             const unverifiedGaps = baseRes.gaps.filter(g => g.code === 'unverified_implementation')
             assert.ok(unverifiedGaps.length > 0)
             let sawBaseAnchoredGap = false
+            for (const g of baseRes.gaps) {
+                assert.strictEqual('reason' in g, false, 'v56 TestImpactGap must not serialize wire reason prose')
+            }
             for (const g of unverifiedGaps) {
                 const anchorUri = g.entityId != null ? baseEntities.get(g.entityId)?.uri : g.uri
                 if (anchorUri === h.uriFor('PublicBase.m')) {
                     sawBaseAnchoredGap = true
-                    assert.strictEqual(g.reason.includes('SecretSub'), false, `Leaked SecretSub on PublicBase anchor: ${g.reason}`)
                 } else {
-                    // Any gap mentioning SecretSub must be anchored to ignored/SecretSub.m so project admission redacts it
+                    // Any gap for SecretSub must be anchored to ignored/SecretSub.m so project admission redacts it
                     assert.strictEqual(anchorUri, h.uriFor('ignored/SecretSub.m'))
                 }
             }
@@ -1274,7 +1276,7 @@ describe('TestImpactEngine & protocol validation', () => {
             const inhCandidateGaps = baseRes.gaps.filter(g => g.code === 'unresolved_candidate' && g.uri === h.uriFor('PublicBase.m'))
             assert.ok(inhCandidateGaps.length > 0)
             for (const g of inhCandidateGaps) {
-                assert.strictEqual(g.reason.includes('SecretSub'), false, `Leaked SecretSub on PublicBase.m URI: ${g.reason}`)
+                assert.strictEqual('reason' in g, false)
             }
 
             const subRes = await h.provider.handleResolveTestImpactRequest({

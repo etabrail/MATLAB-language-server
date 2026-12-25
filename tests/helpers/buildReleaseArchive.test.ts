@@ -92,7 +92,7 @@ describe('buildReleaseArchive', () => {
             })
 
             assert.strictEqual(res1.sha256, res2.sha256, 'Archive must be byte-for-byte deterministic')
-            assert.strictEqual(res1.protocolVersion, 55)
+            assert.strictEqual(res1.protocolVersion, 56)
             assert.strictEqual(res1.nodeMinMajor, 26)
             assert.ok(res1.bundledPackages.includes('chokidar'))
             assert.strictEqual(res1.bundledPackages.includes('fsevents'), false, 'Optional native fsevents must not be bundled')
@@ -104,7 +104,7 @@ describe('buildReleaseArchive', () => {
 
             const externalManifest = JSON.parse(fs.readFileSync(res1.manifestPath, 'utf8'))
             assert.strictEqual(externalManifest.sha256, res1.sha256)
-            assert.strictEqual(externalManifest.protocolVersion, 55)
+            assert.strictEqual(externalManifest.protocolVersion, 56)
             assert.strictEqual(externalManifest.entryScript, 'out/index.js')
 
             const entries = listTarEntries(res1.archivePath)
@@ -115,7 +115,7 @@ describe('buildReleaseArchive', () => {
             assert.ok(entries.has('LICENSE'))
             assert.ok(entries.has('release-manifest.json'))
             const embeddedManifest = JSON.parse(entries.get('release-manifest.json')!.toString('utf8'))
-            assert.strictEqual(embeddedManifest.protocolVersion, 55)
+            assert.strictEqual(embeddedManifest.protocolVersion, 56)
             assert.strictEqual(embeddedManifest.revision, '0123456789abcdef0123456789abcdef01234567')
         } finally {
             fs.rmSync(outDir1, { recursive: true, force: true })
@@ -171,7 +171,7 @@ describe('buildReleaseArchive', () => {
                 encoding: 'utf8'
             })
             assert.strictEqual(proc.status, 0, `Standalone archive check failed:\nstdout: ${proc.stdout}\nstderr: ${proc.stderr}`)
-            assert.match(proc.stdout, /Bundle OK, protocol v55/)
+            assert.match(proc.stdout, /Bundle OK, protocol v56/)
         } finally {
             fs.rmSync(outDir, { recursive: true, force: true })
             fs.rmSync(extractDir, { recursive: true, force: true })

@@ -332,7 +332,7 @@ function evaluateClassGuards (
         )
     }
     if (depUnresolved.length > 0 || ancUnresolved.length > 0) {
-        const detail = ancUnresolved[0] ?? `${depUnresolved[0].subclassName} < ${depUnresolved[0].superclassName} (${depUnresolved[0].reason})`
+        const detail = ancUnresolved[0] ?? `${depUnresolved[0].subclassName} < ${depUnresolved[0].superclassName} (${depUnresolved[0].cause})`
         return block(
             'partial',
             'unresolved_superclass',
@@ -501,7 +501,7 @@ function evaluateMethodGuards (
         )
     }
     if (depUnresolved.length > 0 || ancUnresolved.length > 0) {
-        const detail = ancUnresolved[0] ?? `${depUnresolved[0].subclassName} < ${depUnresolved[0].superclassName} (${depUnresolved[0].reason})`
+        const detail = ancUnresolved[0] ?? `${depUnresolved[0].subclassName} < ${depUnresolved[0].superclassName} (${depUnresolved[0].cause})`
         return block(
             'partial',
             'unresolved_superclass',
@@ -808,7 +808,7 @@ function evaluatePropertyGuards (
         )
     }
     if (depUnresolved.length > 0 || ancUnresolved.length > 0) {
-        const detail = ancUnresolved[0] ?? `${depUnresolved[0].subclassName} < ${depUnresolved[0].superclassName} (${depUnresolved[0].reason})`
+        const detail = ancUnresolved[0] ?? `${depUnresolved[0].subclassName} < ${depUnresolved[0].superclassName} (${depUnresolved[0].cause})`
         return block(
             'partial',
             'unresolved_superclass',

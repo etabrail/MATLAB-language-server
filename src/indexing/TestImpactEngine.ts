@@ -117,7 +117,6 @@ interface PendingSelection {
 interface PendingGap {
     readonly stage: TestImpactGapStage
     readonly code: TestImpactGapCode
-    readonly reason: string
     readonly seedIndex?: number
     readonly entity?: ImpactNode
     readonly uri?: string
@@ -451,7 +450,7 @@ async function runSingleTestImpactAttempt (
         const anchorKey = gap.seedIndex != null
             ? `seed:${gap.seedIndex}`
             : (gap.entity != null ? `ent:${gap.entity.key}` : (gap.uri != null ? `uri:${toCanonicalFileUri(gap.uri)}` : 'none'))
-        const dedupKey = `${gap.stage}|${gap.code}|${anchorKey}|${gap.reason}`
+        const dedupKey = `${gap.stage}|${gap.code}|${anchorKey}`
         if (!seenGapKeys.has(dedupKey)) {
             seenGapKeys.add(dedupKey)
             pendingGaps.push(gap)
@@ -476,8 +475,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'budget',
                 code: 'max_nodes_reached',
-                seedIndex,
-                reason: `Reached maxNodes=${params.maxNodes} while seeding symbols.`
+                seedIndex
             })
             continue
         }
@@ -488,8 +486,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'seed',
                 code: 'seed_failed',
-                seedIndex,
-                reason: prepared.errorReason ?? `Failed to index seed file "${prepared.canonicalUri}".`
+                seedIndex
             })
             continue
         }
@@ -501,8 +498,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'seed',
                 code: 'seed_skipped_size_limit',
-                seedIndex,
-                reason: prepared.errorReason ?? `Seed file exceeds MATLAB.maxFileSizeForAnalysis: ${prepared.canonicalUri}`
+                seedIndex
             })
             continue
         }
@@ -540,8 +536,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'seed',
                     code: 'unresolved_seed',
-                    seedIndex,
-                    reason: `No symbol matching the requested selector was found in "${prepared.canonicalUri}".`
+                    seedIndex
                 })
                 continue
             }
@@ -597,8 +592,7 @@ async function runSingleTestImpactAttempt (
                     addGap({
                         stage: 'seed',
                         code: 'unsupported_script',
-                        seedIndex,
-                        reason: `MATLAB script "${prepared.canonicalUri}" cannot be statically traced for top-level script callers.`
+                        seedIndex
                     })
                 }
                 if (resolvedRoots.length === 0) {
@@ -608,8 +602,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'seed',
                     code: 'no_symbols_in_file',
-                    seedIndex,
-                    reason: `No named symbols found in "${prepared.canonicalUri}"; cannot statically trace callers.`
+                    seedIndex
                 })
                 continue
             }
@@ -625,8 +618,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'budget',
                     code: 'max_nodes_reached',
-                    seedIndex,
-                    reason: `Reached maxNodes=${params.maxNodes} while seeding symbols.`
+                    seedIndex
                 })
                 hitSeedNodeCap = true
                 break
@@ -660,7 +652,7 @@ async function runSingleTestImpactAttempt (
         if (resolver == null) {
             const entry = tracker.getEntry(canonicalUri)
             if (entry == null) {
-                resolver = () => ({ kind: 'unresolved', reason: 'Committed source or AST unavailable for owner attribution.' })
+                resolver = () => ({ kind: 'unresolved', issue: 'source_unavailable' })
             } else {
                 resolver = createPhysicalOwnerResolver(canonicalUri, entry, tracker.getPhysicalFile(canonicalUri))
             }
@@ -688,8 +680,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'budget',
                     code: 'max_nodes_reached',
-                    entity: parentNode,
-                    reason: `Stopped reverse traversal at maxNodes=${params.maxNodes}.`
+                    entity: parentNode
                 })
                 return
             }
@@ -751,24 +742,21 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'implementations',
                 code: 'unresolved_superclass',
-                uri: toCanonicalFileUri(unresolved.subclassUri),
-                reason: `Unresolved superclass "${unresolved.superclassName}" on "${unresolved.subclassName}" could not be resolved in the workspace or MATLAB metadata.`
+                uri: toCanonicalFileUri(unresolved.subclassUri)
             })
         }
         for (const cycle of evalOutcome.diagnostics.cycles) {
             if (cycle.uris.length === 0) {
                 addGap({
                     stage: 'implementations',
-                    code: 'hierarchy_cycle',
-                    reason: 'An inheritance cycle was detected in the class hierarchy.'
+                    code: 'hierarchy_cycle'
                 })
             } else {
                 for (const rawCycleUri of cycle.uris) {
                     addGap({
                         stage: 'implementations',
                         code: 'hierarchy_cycle',
-                        uri: toCanonicalFileUri(rawCycleUri),
-                        reason: 'An inheritance cycle involves a class defined in this file.'
+                        uri: toCanonicalFileUri(rawCycleUri)
                     })
                 }
             }
@@ -779,8 +767,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'implementations',
                     code: 'unsupported_implementation',
-                    entity: originNode,
-                    reason: `Implementation analysis for "${originNode.entity.namePath}" could not be completed.`
+                    entity: originNode
                 })
             }
             return
@@ -793,8 +780,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'implementations',
                 code: 'unverified_implementation',
-                entity: originNode,
-                reason: `Implementation or subclass verification for "${originNode.entity.namePath}" was incomplete due to undetermined class or member attributes.`
+                entity: originNode
             })
         }
 
@@ -811,8 +797,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'implementations',
                     code: 'unverified_implementation',
-                    uri: siteUri,
-                    reason: `Could not align implementation declaration at "${siteUri}" with a unique physical symbol.`
+                    uri: siteUri
                 })
                 continue
             }
@@ -846,15 +831,13 @@ async function runSingleTestImpactAttempt (
                     addGap({
                         stage: 'classification',
                         code: cGap.code,
-                        uri: toCanonicalFileUri(cGap.uri),
-                        reason: cGap.reason
+                        uri: toCanonicalFileUri(cGap.uri)
                     })
                 } else {
                     addGap({
                         stage: 'classification',
                         code: cGap.code,
-                        entity: node,
-                        reason: cGap.reason
+                        entity: node
                     })
                 }
             }
@@ -883,8 +866,7 @@ async function runSingleTestImpactAttempt (
                         addGap({
                             stage: 'classification',
                             code: 'unknown_class_attribute',
-                            entity: suiteNode,
-                            reason: `Test class "${match.suiteClassNode.qualifiedName}" has undetermined Sealed/AllowedSubclasses attributes.`
+                            entity: suiteNode
                         })
                     }
                     if (sealedAttr !== true) {
@@ -892,8 +874,7 @@ async function runSingleTestImpactAttempt (
                             addGap({
                                 stage: 'budget',
                                 code: 'max_depth_reached',
-                                entity: suiteNode,
-                                reason: `Stopped TestCase subclass propagation at maxDepth=${params.maxDepth}.`
+                                entity: suiteNode
                             })
                         } else {
                             await expandImplementationsForNode(suiteNode, node, chain, depth, true)
@@ -914,8 +895,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'references',
                 code: 'unsupported_symbol',
-                entity: node,
-                reason: `Non-test script/module symbol "${node.entity.namePath}" cannot be traced further by symbol position.`
+                entity: node
             })
             continue
         }
@@ -924,8 +904,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'references',
                 code: 'unsupported_symbol',
-                entity: node,
-                reason: `Cross-file references for class event "${node.entity.namePath}" are not supported.`
+                entity: node
             })
             continue
         }
@@ -934,8 +913,7 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'budget',
                 code: 'max_depth_reached',
-                entity: node,
-                reason: `Stopped reverse traversal at maxDepth=${params.maxDepth}; callers beyond this depth were not inspected.`
+                entity: node
             })
             continue
         }
@@ -980,15 +958,13 @@ async function runSingleTestImpactAttempt (
             addGap({
                 stage: 'references',
                 code: 'unsupported_symbol',
-                entity: node,
-                reason: `No referenceable MATLAB symbol target could be resolved at "${node.entity.namePath}".`
+                entity: node
             })
         } else if (refOutcome.kind === 'unsupported') {
             addGap({
                 stage: 'references',
                 code: 'unsupported_symbol',
-                entity: node,
-                reason: refOutcome.reason
+                entity: node
             })
         } else {
             analyzedNonTestCount += 1
@@ -1011,10 +987,7 @@ async function runSingleTestImpactAttempt (
                 addGap({
                     stage: 'references',
                     code: 'unresolved_candidate',
-                    uri: toCanonicalFileUri(cand.uri),
-                    reason: cand.causeCode === 'inheritance'
-                        ? 'Class hierarchy verification for this file was incomplete due to unresolved superclasses, cycles, or undetermined attributes.'
-                        : cand.reason
+                    uri: toCanonicalFileUri(cand.uri)
                 })
             }
 
@@ -1027,8 +1000,7 @@ async function runSingleTestImpactAttempt (
                     addGap({
                         stage: 'references',
                         code: 'unresolved_owner',
-                        uri: occUri,
-                        reason: owner.reason
+                        uri: occUri
                     })
                     continue
                 }
@@ -1110,7 +1082,6 @@ async function runSingleTestImpactAttempt (
             return {
                 stage: gap.stage,
                 code: gap.code,
-                reason: gap.reason,
                 seedIndex: gap.seedIndex
             }
         }
@@ -1118,7 +1089,6 @@ async function runSingleTestImpactAttempt (
             return {
                 stage: gap.stage,
                 code: gap.code,
-                reason: gap.reason,
                 entityId: registerNode(gap.entity)
             }
         }
@@ -1126,14 +1096,12 @@ async function runSingleTestImpactAttempt (
             return {
                 stage: gap.stage,
                 code: gap.code,
-                reason: gap.reason,
                 uri: toCanonicalFileUri(gap.uri)
             }
         }
         return {
             stage: gap.stage,
-            code: gap.code,
-            reason: gap.reason
+            code: gap.code
         }
     })
 

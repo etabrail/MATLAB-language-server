@@ -1,4 +1,4 @@
-# MATLAB Analysis Protocol v55
+# MATLAB Analysis Protocol v56
 
 ## Overview
 
@@ -7,7 +7,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 ```json
 {
   "experimental": {
-    "matlabAnalysisProtocol": { "version": 55 }
+    "matlabAnalysisProtocol": { "version": 56 }
   }
 }
 ```
@@ -16,7 +16,7 @@ Serena and the server accept only the exact version object shown above. Other ve
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 
-Install both repositories as a matched v55 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51, v52, v53 and v54. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
+Install both repositories as a matched v56 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51, v52, v53, v54 and v55. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
 ## Symbol selectors
 
@@ -218,7 +218,7 @@ Every response is a closed discriminated union on `outcome` with no `null` value
   - `selections[]`: Required `{ suiteId, kind, runnable, chainIds }` plus `procedure` (required non-empty string iff `kind === "unittest_method"`, forbidden otherwise). `kind` is `"unittest_method" | "unittest_class" | "function_test" | "test_file"`. `runnable` is `false` for abstract or unknown-abstractness `TestCase` owners retained as evidence. `chainIds` must be non-empty, contain distinct entity IDs, and begin with an entity ID present in `seedResults[].rootIds`.
   - `visitedSymbolCount`: Non-negative integer in `len(distinct seedResults[].rootIds)..maxNodes`.
   - `analyzedNonTestCount`: Non-negative integer in `0..visitedSymbolCount` counting visited non-test declarations whose reference analysis ran (`outcome !== "unsupported"`).
-  - `gaps[]`: Required `{ stage, code, reason }` plus at most one mutually exclusive anchor: `seedIndex` (`0..seeds.length - 1`, required when `stage === "seed"`), `entityId` (in `files[]`), `uri` (canonical absolute `file://` URI), or no anchor. `stage` is `"seed" | "classification" | "references" | "implementations" | "budget"`. `code` is `"unresolved_seed" | "no_symbols_in_file" | "seed_failed" | "seed_skipped_size_limit" | "unsupported_script" | "unknown_class_attribute" | "unknown_member_attribute" | "unresolved_superclass" | "hierarchy_cycle" | "unknown_hierarchy_legality" | "unresolved_function_test_dispatch" | "unsupported_symbol" | "unresolved_candidate" | "unresolved_owner" | "unsupported_implementation" | "unverified_implementation" | "max_depth_reached" | "max_nodes_reached"`.
+  - `gaps[]`: Required `{ stage, code }` plus at most one mutually exclusive anchor: `seedIndex` (`0..seeds.length - 1`, required when `stage === "seed"`), `entityId` (in `files[]`), `uri` (canonical absolute `file://` URI), or no anchor. Wire `reason` is forbidden; Serena derives path-safe explanations from `code` and any admitted anchor. `stage` is `"seed" | "classification" | "references" | "implementations" | "budget"`. `code` is `"unresolved_seed" | "no_symbols_in_file" | "seed_failed" | "seed_skipped_size_limit" | "unsupported_script" | "unknown_class_attribute" | "unknown_member_attribute" | "unresolved_superclass" | "hierarchy_cycle" | "unknown_hierarchy_legality" | "unresolved_function_test_dispatch" | "unsupported_symbol" | "unresolved_candidate" | "unresolved_owner" | "unsupported_implementation" | "unverified_implementation" | "max_depth_reached" | "max_nodes_reached"`.
   - `limitations[]`: Distinct lexically sorted array over `"workspace_discovery" | "release_unavailable" | "unverified_implementation" | "indexing_failed" | "indexing_timeout"`.
   - `failedFiles[]`, `skippedFiles[]`: Disjoint sorted unique canonical absolute `file://` URIs.
 
@@ -250,7 +250,7 @@ Each response has one of two closed forms, selected by `outcome`.
 | `matlab/fieldPathUsagesWithStatus` | `siteContexts`, `producers`, `readers` and `existenceChecks`. Return all confirmed occurrences. |
 | `matlab/structShapeWithStatus` | `maxDepth`, `truncatedByDepth` and `fields`. Include `siteContexts` only for `sampled`. Each node has its own `status`. |
 
-Each cause has a distinct `kind` and a nonempty `affects` array of distinct categories. The union of those arrays determines all partial categories before project filtering. An empty union means complete coverage. Each unresolved example keeps its own `reason` and location.
+Each cause has a distinct `kind` and a nonempty `affects` array of distinct categories. The union of those arrays determines all partial categories before project filtering. An empty union means complete coverage. Each unresolved example carries its closed `kind`, `category`, `expression`, and location; Serena derives the display explanation from `kind`.
 
 - Field usage categories are `producer`, `reader` and `existence_check`. A producer with uncertain field presence can also affect readers and checks.
 - Struct shape categories are `produced` and `consumed`. Both reads and existence checks affect consumption.
@@ -279,9 +279,9 @@ Compute these effects from the analysis before limiting examples. Do not place e
 }
 ```
 
-Both methods count distinct unresolved candidates across the full analysis. The identity of a candidate consists of its URI, kind, category, start line, start character and reason. A direct finding takes precedence over an unlinked workspace finding with the same identity. Compute coverage before sampling. An omitted candidate can be the only finding that affects a category.
+Both methods count distinct unresolved candidates across the full analysis. The identity of a candidate consists of its URI, kind, category, range (start and end), and expression. A direct finding takes precedence over an unlinked workspace finding with the same identity. Compute coverage before sampling. An omitted candidate can be the only finding that affects a category.
 
-Return the first `min(40, unresolvedCandidateCount)` examples. Put findings from the selected value first. Unlinked accesses and workspace-wide diagnostics follow. These diagnostics include unsupported syntax and scopes where fixed-point analysis did not converge. Within each group, sort by URI, start line, start character, category, kind, expression and reason. Compare strings by UTF-16 code unit. A file that occurs only in omitted examples has no source record. This limit applies only to unresolved examples. Return all confirmed field usages and apply the separate struct shape limits below.
+Return the first `min(40, unresolvedCandidateCount)` examples. Put findings from the selected value first. Unlinked accesses and workspace-wide diagnostics follow. These diagnostics include unsupported syntax and scopes where fixed-point analysis did not converge. Within each group, sort by URI, start line, start character, end line, end character, category, kind, and expression. Compare strings by UTF-16 code unit. A file that occurs only in omitted examples has no source record. This limit applies only to unresolved examples. Return all confirmed field usages and apply the separate struct shape limits below.
 
 Serena combines the affected categories with the categories of excluded confirmed occurrences. The result is partial if this union is nonempty. Filtering an unresolved example changes only the example counts. Serena checks the example count before filtering. It keeps all server causes and reports the unresolved total as the sum of omitted, filtered and retained candidates. Excluding a known occurrence increments `filtered_occurrence_count` separately and makes the affected category and the overall result partial. A filtered query returns an unsupported result. Only admitted examples may appear in the answer.
 
@@ -299,7 +299,7 @@ Each analyzed response includes a source table. Field usages and sampled shapes 
 
 - `sources` holds the committed revision of each reported file. The query must use `sourceId` 0. Other sources can be referenced in any order. Resolve each `sourceId` against this array, including IDs that occur only in omitted counts.
 - `siteContexts` holds the distinct contexts of confirmed occurrences. Use an empty array if there are no sites. Assign consecutive `contextId` values in first-use order. Reject out-of-order first references to contexts. Visit producers, readers and existence checks in order. For a shape, visit each field in returned order and process its sites before descending into its children.
-- An unresolved example has exactly `sourceId`, `range`, `expression`, `category`, `kind` and `reason`. Its location is independent of the site contexts.
+- An unresolved example has exactly `sourceId`, `range`, `expression`, `category`, and `kind`. Wire `reason` is forbidden; Serena derives the display explanation from `kind`. Its location is independent of the site contexts.
 
 Each context has `sourceId`, `expression`, `enclosingScope`, `syntaxKind`, `conditional` and optional `viaHelper`. The conditional flag is a boolean. The expression, scope, syntax kind and helper are strings. Compare all six values, including the presence of the helper, when sharing contexts.
 
@@ -420,7 +420,7 @@ Serena counts rejected matches in `dropped_locations` and rejected diagnostics i
 
 ### `matlab/referencesWithStatus`
 
-Each site has exactly `span`, `role`, and one owner field. `span` is the UTF-16 occurrence range. A resolved physical owner uses `ownerId` with a response-wide entity ID; an unresolved owner uses a nonblank `ownerReason`. The former `range` and nested `owner` representation is invalid. Owner attribution and site ordering are unchanged.
+Each site has exactly `span`, `role`, and one owner field. `span` is the UTF-16 occurrence range. A resolved physical owner uses `ownerId` with a response-wide entity ID; an unresolved owner uses a closed `ownerIssue` code (`source_unavailable`, `parse_error`, `out_of_bounds`, `ambiguous_callable`, `ambiguous_section`, `ambiguous_class`, `boundary_straddle`). Legacy `ownerReason`, `range`, and nested `owner` representations are invalid. Serena derives the display explanation from `ownerIssue`. Owner attribution and site ordering are unchanged.
 
 If a position selects no symbol, for example in a comment or in whitespace, return `RequestFailed` with `data.reason` set to `target_not_found`. Recheck the bound source first. A change to that source takes precedence and returns `ContentModified`. A verified named selection such as a script section remains valid even if its heading has no selectable token. A verified target with no references can have complete coverage.
 
@@ -454,10 +454,10 @@ Candidate order, repeated findings and empty arrays are preserved. An excluded c
 
 Each element of `files` has exactly three fields: `revision`, `entities`, and `sites`. `revision` is the open or closed source record described above. `entities` holds the target or resolved owners in that file. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves `sites` empty. Each other group must contain at least one site and may have empty `entities` when all of its sites have unresolved owners. Files mentioned only in diagnostics do not get a group.
 
-A site has exactly `range`, `role` and `owner`. It inherits its URI from `revision`. The range uses UTF-16 coordinates. `role` is one of `declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`. Each confirmed physical `(canonical file, range)` occurrence is classified once per attempt: target declaration ranges take `declaration`, verified physical constructs (`import`, `metaclass`, `string_dispatch`, `run_script`) take precedence over generic `identifier` evidence regardless of discovery order, and ranges are unique within each file group. `includeDeclaration` and `includeImports` filter finalized roles before caller files are pinned or owners resolved; standard LSP references, rename and safe delete project from the same per-attempt collection. Order sites by start position, end position and `role`.
+A site has exactly `span`, `role`, and either `ownerId` or `ownerIssue`. It inherits its URI from `revision`. `span` uses UTF-16 coordinates. `role` is one of `declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`. Each confirmed physical `(canonical file, span)` occurrence is classified once per attempt: target declaration ranges take `declaration`, verified physical constructs (`import`, `metaclass`, `string_dispatch`, `run_script`) take precedence over generic `identifier` evidence regardless of discovery order, and ranges are unique within each file group. `includeDeclaration` and `includeImports` filter finalized roles before caller files are pinned or owners resolved; standard LSP references, rename and safe delete project from the same per-attempt collection. Order sites by start position, end position and `role`.
 
-- A resolved owner has the form `{ kind: "entity", entityId }`. The entity must be in the same file group's `entities`. The groups contain exactly the target and resolved owners, with one record per ID.
-- An unresolved owner has the form `{ kind: "unresolved", reason }`. Keep the site. Serena derives partial coverage from it. The reason must be nonempty.
+- A resolved owner uses `ownerId`. The entity must be in the same file group's `entities`. The groups contain exactly the target and resolved owners, with one record per ID.
+- An unresolved owner uses `ownerIssue` (one of `source_unavailable`, `parse_error`, `out_of_bounds`, `ambiguous_callable`, `ambiguous_section`, `ambiguous_class`, `boundary_straddle`). Keep the site. Serena derives partial coverage and the display explanation from `ownerIssue`.
 
 Serena shares one immutable `ReferenceCoverage` value across the location, symbol and filtered results. In Python, `result.coverage.unresolved_owners` holds confirmed occurrences with their source snapshots and owner explanations. These sites remain in location results. Only sites with resolved owners can produce referencing symbols. The separate `result.coverage.unresolved_candidates` tuple holds possible matches. The two categories share one display limit, with possible matches first and separate totals and omission counts. When a diagnostic check requires complete references, a partial lookup stops the check and reports the same coverage details.
 
@@ -485,7 +485,7 @@ The response also requires `implementationIds`, `files`, `unresolvedSuperclasses
   - Every `implementationIds[i]` is unique, exists in a file group's `entities`, and has `entityKind === "symbol"` (unmatched or ambiguous sites are omitted and mark coverage `partial`; variable `binding` entities are never synthesized).
   - Local `target` (`target.kind === "entity"`) has `entityKind === "symbol"` for `analyzed`, and `entityKind` in `{"symbol", "section", "file"}` for target-verified `unsupported`.
   - Emitted entities match referenced IDs (`implementationIds` ∪ `{target.entityId}`) 1-to-1, and every emitted file group has at least one referenced entity.
-  - `unresolvedSuperclasses[i]` has exact keys `["subclassUri", "subclassName", "superclassName", "reason"]`; `cycles[i]` has exact keys `["classes", "uris"]` (`uris.length` may be `< classes.length` when a cycle includes external classes).
+  - `unresolvedSuperclasses[i]` has exact keys `["subclassUri", "subclassName", "superclassName", "cause"]`, where `cause` is one of `"failed_file" | "not_found" | "metadata_error" | "metadata_unavailable"` (wire `reason` is forbidden; Serena derives the display explanation from `cause`); `cycles[i]` has exact keys `["classes", "uris"]` (`uris.length` may be `< classes.length` when a cycle includes external classes).
 
 ### `matlab/resolveOutgoingCalls`
 

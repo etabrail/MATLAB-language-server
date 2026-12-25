@@ -62,8 +62,8 @@ export class FieldCandidates {
     }
 
     add (candidate: FieldPathUnresolvedCandidate, origin: Entry['origin'] = 'direct'): void {
-        const { uri, kind, category, range: { start }, reason } = candidate
-        const key = JSON.stringify([uri, kind, category, start.line, start.character, reason])
+        const { uri, kind, category, range: { start, end }, expression } = candidate
+        const key = JSON.stringify([uri, kind, category, start.line, start.character, end.line, end.character, expression])
         this.insert(key, { candidate, origin })
     }
 
@@ -141,10 +141,11 @@ export class FieldCandidates {
         if (a.uri !== b.uri) return a.uri < b.uri ? -1 : 1
         if (a.range.start.line !== b.range.start.line) return a.range.start.line - b.range.start.line
         if (a.range.start.character !== b.range.start.character) return a.range.start.character - b.range.start.character
+        if (a.range.end.line !== b.range.end.line) return a.range.end.line - b.range.end.line
+        if (a.range.end.character !== b.range.end.character) return a.range.end.character - b.range.end.character
         if (a.category !== b.category) return a.category < b.category ? -1 : 1
         if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1
         if (a.expression !== b.expression) return a.expression < b.expression ? -1 : 1
-        if (a.reason !== b.reason) return a.reason < b.reason ? -1 : 1
         return 0
     }
 }

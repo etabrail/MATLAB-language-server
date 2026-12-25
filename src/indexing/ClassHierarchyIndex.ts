@@ -70,11 +70,20 @@ export interface ExternalClassMetadataProvider {
     getMetadata: (className: string, pathEpoch: number) => Promise<ExternalClassMetadataResult>
 }
 
+export const UNRESOLVED_SUPERCLASS_CAUSES = [
+    'failed_file',
+    'not_found',
+    'metadata_error',
+    'metadata_unavailable'
+] as const
+
+export type UnresolvedSuperclassCause = typeof UNRESOLVED_SUPERCLASS_CAUSES[number]
+
 export interface UnresolvedSuperclassInfo {
     readonly subclassUri: string
     readonly subclassName: string
     readonly superclassName: string
-    readonly reason: string
+    readonly cause: UnresolvedSuperclassCause
 }
 
 export interface HierarchyCycleInfo {
@@ -1323,7 +1332,7 @@ export async function buildClassHierarchyIndex (
                                     subclassUri: contextUri,
                                     subclassName: curExt.qualifiedName,
                                     superclassName: directParentName,
-                                    reason: ancEntry.errorInfo ?? `Superclass file "${ancPathRes.uri}" failed to index or was skipped.`
+                                    cause: 'failed_file'
                                 }
                             })
                             continue
@@ -1374,7 +1383,7 @@ export async function buildClassHierarchyIndex (
                             subclassUri: contextUri,
                             subclassName: curExt.qualifiedName,
                             superclassName: directParentName,
-                            reason: unresolvedReason
+                            cause: parentMetaRes.status === 'error' ? 'metadata_error' : 'not_found'
                         }
                     })
                 }
@@ -1417,7 +1426,7 @@ export async function buildClassHierarchyIndex (
                             subclassUri: childNode.defUri,
                             subclassName: childNode.qualifiedName,
                             superclassName: baseName,
-                            reason: resolvedEntry.errorInfo ?? `Superclass file "${pathRes.uri}" failed to index or was skipped.`
+                            cause: 'failed_file'
                         }
                     })
                     continue
@@ -1458,9 +1467,7 @@ export async function buildClassHierarchyIndex (
                         subclassUri: childNode.defUri,
                         subclassName: childNode.qualifiedName,
                         superclassName: baseName,
-                        reason: metaRes.status === 'error'
-                            ? metaRes.message
-                            : `Superclass "${baseName}" could not be resolved in the workspace or MATLAB metadata.`
+                        cause: metaRes.status === 'error' ? 'metadata_error' : 'not_found'
                     }
                 })
             } else {
@@ -1471,7 +1478,7 @@ export async function buildClassHierarchyIndex (
                         subclassUri: childNode.defUri,
                         subclassName: childNode.qualifiedName,
                         superclassName: baseName,
-                        reason: `Superclass "${baseName}" is outside the indexed workspace and external class metadata is unavailable.`
+                        cause: 'metadata_unavailable'
                     }
                 })
             }

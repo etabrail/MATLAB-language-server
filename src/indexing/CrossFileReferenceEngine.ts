@@ -3696,7 +3696,7 @@ function computeStaticInheritanceContext (
             uri: u.subclassUri,
             range: Range.create(0, 0, 0, 0),
             expression: u.superclassName,
-            reason: `Unresolved superclass "${u.superclassName}" on "${u.subclassName}": ${u.reason}`
+            reason: `Unresolved superclass "${u.superclassName}" on "${u.subclassName}" (${u.cause}).`
         })
     }
 

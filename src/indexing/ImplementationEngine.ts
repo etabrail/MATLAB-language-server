@@ -1084,8 +1084,8 @@ class ImplementationSelection {
         }
     }
 
-    unresolved (workspace: WorkspaceEvidence, issue: UnresolvedSuperclassInfo): ImplementationEvaluation {
-        return this.analyzed([], [], workspace, [issue], [], issue.reason)
+    unresolved (workspace: WorkspaceEvidence, issue: UnresolvedSuperclassInfo, metadataError?: string): ImplementationEvaluation {
+        return this.analyzed([], [], workspace, [issue], [], metadataError)
     }
 }
 
@@ -1311,8 +1311,8 @@ export async function evaluateImplementations (
                 subclassUri: target.subclassUri,
                 subclassName: target.subclassName,
                 superclassName: target.qualifiedName,
-                reason: target.reason
-            })
+                cause: 'metadata_error'
+            }, target.reason)
         }
         const hierarchy = deps.classHierarchyIndex ?? await buildClassHierarchyIndex(deps, snapshot, workspace.keysToIndex)
         const externalTarget = target.uri != null
@@ -1386,8 +1386,8 @@ export async function evaluateImplementations (
             subclassUri: external.subclassUri,
             subclassName: external.subclassName,
             superclassName: external.qualifiedName,
-            reason: external.message
-        })
+            cause: 'metadata_error'
+        }, external.message)
     }
 
     const { metadata } = external

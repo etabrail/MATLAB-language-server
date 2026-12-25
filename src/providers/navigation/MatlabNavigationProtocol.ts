@@ -26,6 +26,8 @@ import type { MatlabTestSelectionKind } from '../../indexing/MatlabTestSemantics
 import { ExternalTarget } from './ExternalTarget'
 import { canonicalFileKey, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
+export { UNRESOLVED_SUPERCLASS_CAUSES, UnresolvedSuperclassCause } from '../../indexing/ClassHierarchyIndex'
+
 export type NavigationSourceRecord = SymbolSourceRecord
 export type OpenNavigationSourceRecord = OpenSymbolSourceRecord
 export type ClosedNavigationSourceRecord = ClosedSymbolSourceRecord
@@ -280,7 +282,6 @@ export type TestImpactGapCode =
 export interface TestImpactGapBase {
     readonly stage: TestImpactGapStage
     readonly code: TestImpactGapCode
-    readonly reason: string
 }
 
 export type TestImpactGap =
@@ -453,6 +454,18 @@ export type DefinitionV6Result =
         readonly files: readonly []
     }
 
+export const REFERENCE_OWNER_ISSUES = [
+    'source_unavailable',
+    'parse_error',
+    'out_of_bounds',
+    'ambiguous_callable',
+    'ambiguous_section',
+    'ambiguous_class',
+    'boundary_straddle'
+] as const
+
+export type ReferenceOwnerIssue = typeof REFERENCE_OWNER_ISSUES[number]
+
 interface ReferenceSiteBase {
     readonly span: Range
     readonly role: ReferenceRole
@@ -460,7 +473,7 @@ interface ReferenceSiteBase {
 
 export type ReferenceSite = ReferenceSiteBase & (
     | { readonly ownerId: string }
-    | { readonly ownerReason: string }
+    | { readonly ownerIssue: ReferenceOwnerIssue }
 )
 
 export interface ReferenceFile extends NavigationFile {

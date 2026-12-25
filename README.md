@@ -1,7 +1,7 @@
 # MATLAB language server
 [![Open in MATLAB Online](https://www.mathworks.com/images/responsive/global/open-in-matlab-online.svg)](https://matlab.mathworks.com/open/github/v1?repo=mathworks/MATLAB-language-server)
 
-MATLAB&reg; language server implements the Microsoft&reg; [Language Server Protocol](https://github.com/Microsoft/language-server-protocol) (LSP 3.17) for the MATLAB language. This maintained fork extends the upstream MathWorks server with **MATLAB Analysis Protocol v55** (`experimental.matlabAnalysisProtocol`) for source-revision-verified semantic navigation, cross-file struct dataflow analysis, transactional refactoring, and static test-impact selection in paired clients such as [Serena](https://github.com/etabrail/serena).
+MATLAB&reg; language server implements the Microsoft&reg; [Language Server Protocol](https://github.com/Microsoft/language-server-protocol) (LSP 3.17) for the MATLAB language. This maintained fork extends the upstream MathWorks server with **MATLAB Analysis Protocol v56** (`experimental.matlabAnalysisProtocol`) for source-revision-verified semantic navigation, cross-file struct dataflow analysis, transactional refactoring, and static test-impact selection in paired clients such as [Serena](https://github.com/etabrail/serena).
 
 MATLAB language server requires MATLAB version R2021b or later and Node.js version 26.0.0 or later (`node >= 26.0.0`). Older Node.js releases are not supported and the server exits at startup when run on them. Run the language server only in trusted workspaces.
 
@@ -23,15 +23,15 @@ Standard LSP clients can connect without negotiating the custom analysis protoco
 * Document highlights — [documentHighlightProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_documentHighlight)
 * Semantic tokens — [semanticTokensProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_semanticTokens)
 
-## MATLAB Analysis Protocol v55 (Paired Clients)
-Clients that negotiate `experimental.matlabAnalysisProtocol: { "version": 55 }` during LSP `initialize` gain access to source-revision-verified (`textUtf8Sha256` / `rawByteSha256`) custom endpoints with explicit completeness coverage:
+## MATLAB Analysis Protocol v56 (Paired Clients)
+Clients that negotiate `experimental.matlabAnalysisProtocol: { "version": 56 }` during LSP `initialize` gain access to source-revision-verified (`textUtf8Sha256` / `rawByteSha256`) custom endpoints with explicit completeness coverage:
 * **Authoritative symbol catalog (`matlab/querySymbols`):** Logical and physical symbol trees supporting `+package` and `@Class` dotted selectors, coverage diagnostics, and cooperative LSP cancellation (`$/cancelRequest`).
 * **Source-bound navigation (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`, `matlab/resolveOutgoingCalls`):** Reference role classification (`declaration`, `identifier`, `import`, `metaclass`, `string_dispatch`, `run_script`), `arguments (Output)` return-type inference, structured ambiguity/unresolved evidence, and verified external targets (`file`, `metadata`, `builtin`).
 * **Cross-file struct dataflow (`matlab/fieldPathUsagesWithStatus`, `matlab/structShapeWithStatus`):** Traces producers, readers, and `isfield` checks across functions, `arguments` Name-Value blocks, and persistent caches with snapshot-keyed caching.
 * **Transactional refactoring (`matlab/planMutation`, `matlab/validatePlanFreshness`, `matlab/syncAfterWorkspaceMutation`):** Plans renames (including primary-function files and `@Class` folders) and safe deletions with MATLAB shadowing/collision detection and TOCTOU resource-inventory verification.
 * **Static test-impact selection (`matlab/resolveTestImpact`):** Server-owned classification of `matlab.unittest.TestCase` / `perftest` / `uitest` classes and `functiontests` suites with bounded reverse caller/subtype traversal, without executing user tests inside the LSP MVM.
 
-See [docs/matlab-analysis-protocol.md](docs/matlab-analysis-protocol.md) for the complete protocol v55 specification.
+See [docs/matlab-analysis-protocol.md](docs/matlab-analysis-protocol.md) for the complete protocol v56 specification.
 
 ## Building, Packaging & Verification
 ```bash
@@ -41,7 +41,7 @@ npm run package
 
 `npm run package` emits the production bundle at `out/index.js` (which runs alongside this repository's `matlab/` helper directory and `node_modules/`).
 
-To build a deterministic, cross-platform, self-contained v55 release archive (`dist/matlab-language-server-v55-<version>.tar.gz`, `.sha256`, and `.manifest.json`) bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS transitive dependencies:
+To build a deterministic, cross-platform, self-contained v56 release archive (`dist/matlab-language-server-v56-<version>.tar.gz`, `.sha256`, and `.manifest.json`) bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS transitive dependencies:
 
 ```bash
 npm run package-release
@@ -65,16 +65,16 @@ ls_specific_settings:
   matlab:
     server_script: /absolute/path/to/MATLAB-language-server/out/index.js
     # Or use a verified self-contained release archive instead of server_script:
-    # server_archive: /absolute/path/to/matlab-language-server-v55-1.3.17.tar.gz
+    # server_archive: /absolute/path/to/matlab-language-server-v56-1.3.17.tar.gz
     # server_archive_sha256: <64-char-hex-sha256>
     index_workspace: true
 ```
 
-Both Serena and this server enforce exact protocol version matching (`v55`). Update and rebuild both checkouts together when upgrading protocol versions.
+Both Serena and this server enforce exact protocol version matching (`v56`). Update and rebuild both checkouts together when upgrading protocol versions.
 
 ## Clients
 MATLAB language server supports these editors and agent clients:
-* Serena — [etabrail/serena](https://github.com/etabrail/serena) (paired Analysis Protocol v55 client for LLM coding agents)
+* Serena — [etabrail/serena](https://github.com/etabrail/serena) (paired Analysis Protocol v56 client for LLM coding agents)
 * Emacs — [Emacs-MATLAB-Mode](https://github.com/mathworks/Emacs-MATLAB-Mode)
 * Neovim — [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig)
 * Visual Studio&reg; Code — [MATLAB extension for Visual Studio Code](https://github.com/mathworks/MATLAB-extension-for-vscode)

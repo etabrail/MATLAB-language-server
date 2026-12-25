@@ -171,7 +171,8 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.deepStrictEqual(result.coverageCauses, [
                 { kind: 'unresolved_candidates', affects: ['consumed'] }
             ])
-            assert.match(result.unresolvedCandidates[0].reason, /Dynamic field read/)
+            assert.strictEqual(result.unresolvedCandidates[0].kind, 'dynamic_field_access')
+            assert.strictEqual('reason' in result.unresolvedCandidates[0], false)
             assert.strictEqual(JSON.stringify(result).includes('cfg.(helperKey)'), count <= 40)
         })
     }

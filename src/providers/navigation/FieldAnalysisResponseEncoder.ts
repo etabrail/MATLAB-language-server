@@ -31,12 +31,14 @@ interface FieldUsageSite extends FieldSite {
     readonly originLabel?: string
 }
 
+type EncodedFieldPathUnresolvedCandidate = SourceReference<Omit<FieldPathUnresolvedCandidate, 'reason'>>
+
 interface FieldResponse<D> extends FieldCoverageResult<D> {
     readonly outcome: 'analyzed'
     readonly workspaceScope: 'closed_world_indexed_workspace'
     readonly query: FieldSelection
     readonly sources: readonly SymbolSourceRecord[]
-    readonly unresolvedCandidates: ReadonlyArray<SourceReference<FieldPathUnresolvedCandidate>>
+    readonly unresolvedCandidates: readonly EncodedFieldPathUnresolvedCandidate[]
     readonly failedFiles: readonly string[]
     readonly skippedFiles: readonly string[]
 }
@@ -214,6 +216,10 @@ export class FieldAnalysisResponseEncoder<D> {
         }))
     }
 
+    private candidate ({ uri, range, expression, category, kind }: FieldPathUnresolvedCandidate): EncodedFieldPathUnresolvedCandidate {
+        return { sourceId: this.sourceId(uri), range, expression, category, kind }
+    }
+
     private finish<T> (payload: T): FieldResponse<D> & T {
         const { coverageCauses, unresolvedCandidateCount, unresolvedCandidates, failedFiles, skippedFiles } = this.analysis
         const response: FieldResponse<D> = {
@@ -223,7 +229,7 @@ export class FieldAnalysisResponseEncoder<D> {
             sources: this.sources,
             coverageCauses,
             unresolvedCandidateCount,
-            unresolvedCandidates: unresolvedCandidates.map(item => this.locate(item)),
+            unresolvedCandidates: unresolvedCandidates.map(item => this.candidate(item)),
             failedFiles,
             skippedFiles
         }
