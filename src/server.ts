@@ -66,6 +66,7 @@ import GraphicsPrewarmService from './lifecycle/GraphicsPrewarmService'
 import TestingService from './providers/testing/TestingService'
 
 import { handleDefaultEditorConfigChange, setDefaultEditorVsCode } from './utils/DefaultEditorUtils'
+import { canonicalFileKey, normalizeMatlabSourceText } from './utils/CanonicalUriUtils'
 import FileInfoIndex from './indexing/FileInfoIndex'
 import ProjectEventNotifier from './projects/ProjectEventNotifier'
 
@@ -95,6 +96,63 @@ export async function startServer (): Promise<void> {
     const indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
     const workspaceIndexer = new WorkspaceIndexer(indexer, fileInfoIndex)
     const documentIndexer = new DocumentIndexer(indexer, fileInfoIndex)
+    const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
+    // Maps canonical file keys opened cleanly against an already-indexed closed disk entry
+    // to their normalized text, so unmodified read-only didOpen/didClose cycles do not wipe
+    // expensive MATLAB path/class-metadata caches unless disk content actually diverged.
+    const cleanReadOnlyOpens = new Map<string, string>()
+    const pendingCleanCloseExpectedText = new Map<string, string>()
+    const externalClassMetadataProvider = new MvmExternalClassMetadataProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
+    const externalHelpProvider = new MvmExternalHelpProvider(
+        mvm,
+        pathSynchronizer,
+        pathResolver
+    )
+    const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
+
+    const invalidateExternalCaches = (): void => {
+        pathResolver.invalidateCache()
+        externalClassMetadataProvider.invalidateCache()
+        externalHelpProvider.invalidateCache()
+        renameEnvironmentService.invalidatePathCache()
+    }
+
+    const attachCleanCloseDivergenceCheck = (
+        canonicalKey: string,
+        expectedNormalizedText: string,
+        promise: Promise<{ status: string }>
+    ): void => {
+        void promise.then(result => {
+            const currentEntry = fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+            if (
+                result.status !== 'ok' ||
+                currentEntry == null ||
+                currentEntry.lifecycleState !== 'closed' ||
+                currentEntry.status !== 'ok' ||
+                typeof currentEntry.rawByteSha256 !== 'string' ||
+                currentEntry.normalizedSourceText !== expectedNormalizedText
+            ) {
+                invalidateExternalCaches()
+            }
+        }, () => {
+            invalidateExternalCaches()
+        })
+    }
+
+    // Register divergence check BEFORE workspaceIndexer.trackCloseReindex so any cache
+    // invalidation runs before ensureWorkspaceIndexed() observes pendingMutations drained.
+    documentIndexer.addCloseReindexListener(event => {
+        const expectedNormalizedText = pendingCleanCloseExpectedText.get(event.canonicalKey)
+        if (expectedNormalizedText == null) {
+            return
+        }
+        pendingCleanCloseExpectedText.delete(event.canonicalKey)
+        attachCleanCloseDivergenceCheck(event.canonicalKey, expectedNormalizedText, event.promise)
+    })
     documentIndexer.addCloseReindexListener(event => {
         workspaceIndexer.trackCloseReindex(event)
     })
@@ -116,17 +174,6 @@ export async function startServer (): Promise<void> {
     const lintingSupportProvider = new LintingSupportProvider(matlabLifecycleManager, mvm)
     const executeCommandProvider = new ExecuteCommandProvider(lintingSupportProvider)
     const completionSupportProvider = new CompletionSupportProvider(matlabLifecycleManager, mvm)
-    const externalClassMetadataProvider = new MvmExternalClassMetadataProvider(
-        mvm,
-        pathSynchronizer,
-        pathResolver
-    )
-    const externalHelpProvider = new MvmExternalHelpProvider(
-        mvm,
-        pathSynchronizer,
-        pathResolver
-    )
-    const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
     const navigationSupportProvider = new NavigationSupportProvider(
         matlabLifecycleManager,
         fileInfoIndex,
@@ -216,8 +263,6 @@ export async function startServer (): Promise<void> {
 
     void new ProjectEventNotifier(matlabLifecycleManager)
 
-    const pendingSyntheticOpenChanges = new Map<string, { version: number, text: string }>()
-
     let hasMatlabBeenRequested: boolean = false
 
     matlabLifecycleManager.eventEmitter.on('connected', () => {
@@ -228,6 +273,8 @@ export async function startServer (): Promise<void> {
 
     mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
         if (state === MatlabMVMConnectionState.CONNECTED) {
+            cleanReadOnlyOpens.clear()
+            pendingCleanCloseExpectedText.clear()
             // Handle when the MVM has connected
             void mvm.feval('matlabls.utils.startupHelper', 0, [])
 
@@ -252,6 +299,8 @@ export async function startServer (): Promise<void> {
                 void navigationSupportProvider.handleDocumentSymbol(textDocument.uri, documentManager, RequestType.DocumentSymbol)
             })
         } else if (state === MatlabMVMConnectionState.DISCONNECTED) {
+            cleanReadOnlyOpens.clear()
+            pendingCleanCloseExpectedText.clear()
             mutationPlanManager.clearAllPlans()
             fieldPathProvider.invalidateCache()
             externalClassMetadataProvider.invalidateCache()
@@ -353,10 +402,8 @@ export async function startServer (): Promise<void> {
         pathSynchronizer.setupWorkspaceListeners()
 
         connection.onDidChangeWatchedFiles(params => {
-            pathResolver.invalidateCache()
-            externalClassMetadataProvider.invalidateCache()
-            externalHelpProvider.invalidateCache()
-            renameEnvironmentService.invalidatePathCache()
+            cleanReadOnlyOpens.clear()
+            invalidateExternalCaches()
             void workspaceIndexer.handleDidChangeWatchedFiles(params)
         })
 
@@ -414,6 +461,8 @@ export async function startServer (): Promise<void> {
     // Handles a shutdown request
     connection.onShutdown(async () => {
         analysisProtocol.reset()
+        cleanReadOnlyOpens.clear()
+        pendingCleanCloseExpectedText.clear()
 
         // Shut down MATLAB
         matlabLifecycleManager.disconnectFromMatlab()
@@ -481,11 +530,27 @@ export async function startServer (): Promise<void> {
 
     // Handles files opened
     documentManager.onDidOpen(params => {
+        const canonicalKey = canonicalFileKey(params.document.uri)
+        const openedNormalizedText = normalizeMatlabSourceText(params.document.getText())
+        const existingEntry = fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
+        const matchesClosedDiskIndex =
+            existingEntry != null &&
+            existingEntry.lifecycleState === 'closed' &&
+            existingEntry.status === 'ok' &&
+            typeof existingEntry.rawByteSha256 === 'string' &&
+            existingEntry.normalizedSourceText === openedNormalizedText
+
+        if (matchesClosedDiskIndex) {
+            cleanReadOnlyOpens.set(canonicalKey, openedNormalizedText)
+        } else {
+            cleanReadOnlyOpens.delete(canonicalKey)
+            externalHelpProvider.invalidateCache()
+        }
+
         pendingSyntheticOpenChanges.set(params.document.uri, {
             version: params.document.version,
             text: params.document.getText()
         })
-        externalHelpProvider.invalidateCache()
         reportFileOpened(params.document)
         if (!supportsPullDiagnostics) {
             void lintingSupportProvider.lintDocument(params.document)
@@ -496,21 +561,29 @@ export async function startServer (): Promise<void> {
     })
 
     documentManager.onDidClose(params => {
+        const canonicalKey = canonicalFileKey(params.document.uri)
+        const expectedNormalizedText = cleanReadOnlyOpens.get(canonicalKey)
+        cleanReadOnlyOpens.delete(canonicalKey)
         pendingSyntheticOpenChanges.delete(params.document.uri)
-        pathResolver.invalidateCache()
-        externalClassMetadataProvider.invalidateCache()
-        externalHelpProvider.invalidateCache()
-        renameEnvironmentService.invalidatePathCache()
         lintingSupportProvider.handleDocumentClosed(params.document, !supportsPullDiagnostics)
-        void documentIndexer.handleDocumentClosed(params.document.uri)
+
+        if (expectedNormalizedText == null) {
+            pendingCleanCloseExpectedText.delete(canonicalKey)
+            invalidateExternalCaches()
+            void documentIndexer.handleDocumentClosed(params.document.uri)
+        } else {
+            pendingCleanCloseExpectedText.set(canonicalKey, expectedNormalizedText)
+            const closeReindexPromise = documentIndexer.handleDocumentClosed(params.document.uri)
+            if (pendingCleanCloseExpectedText.delete(canonicalKey)) {
+                attachCleanCloseDivergenceCheck(canonicalKey, expectedNormalizedText, closeReindexPromise)
+            }
+        }
     })
 
     // Handles files saved
     documentManager.onDidSave(params => {
-        pathResolver.invalidateCache()
-        externalClassMetadataProvider.invalidateCache()
-        externalHelpProvider.invalidateCache()
-        renameEnvironmentService.invalidatePathCache()
+        cleanReadOnlyOpens.delete(canonicalFileKey(params.document.uri))
+        invalidateExternalCaches()
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath
@@ -532,10 +605,8 @@ export async function startServer (): Promise<void> {
             }
         }
 
-        pathResolver.invalidateCache()
-        externalClassMetadataProvider.invalidateCache()
-        externalHelpProvider.invalidateCache()
-        renameEnvironmentService.invalidatePathCache()
+        cleanReadOnlyOpens.delete(canonicalFileKey(params.document.uri))
+        invalidateExternalCaches()
         lintingSupportProvider.notifyDocumentChanged(params.document)
         const isConnected = matlabLifecycleManager.isMatlabConnected()
         if (isConnected && !supportsPullDiagnostics) {

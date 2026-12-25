@@ -56,6 +56,8 @@ import { MvmExternalClassMetadataProvider } from '../src/indexing/ClassHierarchy
 import { MatlabLSCommands } from '../src/providers/lspCommands/ExecuteCommandProvider'
 import PathSynchronizer from '../src/lifecycle/PathSynchronizer'
 import PathResolver from '../src/providers/navigation/PathResolver'
+import FileInfoIndex, { FileIndexEntry } from '../src/indexing/FileInfoIndex'
+import MatlabRenameEnvironmentService from '../src/refactoring/MatlabRenameEnvironmentService'
 import { startServer } from '../src/server'
 
 const analysisCapabilities = { matlabAnalysisProtocol: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION } } as const
@@ -1265,5 +1267,100 @@ describe('server lifecycle and diagnostics orchestration', () => {
         resolveConfig(createSettings())
         await shutdownPromise
         await assertAllCustomRejected(lsp)
+    })
+
+    it('preserves MATLAB external caches across unmodified read-only didOpen/didClose while still invalidating on edits or disk divergence', async () => {
+        const lsp = createMockLspConnection()
+        ClientConnection._setConnection(lsp.connection)
+
+        const docUri = 'file:///C:/repo/DerivedModel.m'
+        const originalText = 'classdef DerivedModel < BaseModel\nend\n'
+        let storedEntry: FileIndexEntry | undefined = {
+            canonicalKey: docUri.toLowerCase(),
+            uri: docUri,
+            lifecycleState: 'closed',
+            generation: 1,
+            status: 'ok',
+            rawByteSha256: 'a'.repeat(64),
+            normalizedSourceText: originalText
+        }
+        sinon.stub(FileInfoIndex.prototype, 'getEntryByCanonicalKey').callsFake(() => storedEntry)
+
+        const invalidateResolverSpy = sinon.spy(PathResolver.prototype, 'invalidateCache')
+        const invalidateExtMetaSpy = sinon.spy(MvmExternalClassMetadataProvider.prototype, 'invalidateCache')
+        const invalidateHelpSpy = sinon.spy(MvmExternalHelpProvider.prototype, 'invalidateCache')
+        const invalidateRenameEnvSpy = sinon.spy(MatlabRenameEnvironmentService.prototype, 'invalidatePathCache')
+
+        await startServer()
+        lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true }
+        })
+        await lsp.triggerInitialized()
+
+        // 1. Clean read-only open/close (including CRLF/BOM equivalent text) must NOT wipe external caches
+        lsp.openDocument(docUri, `\uFEFF${originalText.replace(/\n/g, '\r\n')}`, 1)
+        lsp.closeDocument(docUri)
+        await flushMicrotasks()
+
+        assert.strictEqual(invalidateResolverSpy.callCount, 0)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 0)
+        assert.strictEqual(invalidateHelpSpy.callCount, 0)
+        assert.strictEqual(invalidateRenameEnvSpy.callCount, 0)
+
+        // 2. Clean open followed by silent disk mutation detected during close reindex MUST invalidate
+        lsp.openDocument(docUri, originalText, 1)
+        storedEntry = {
+            ...storedEntry,
+            normalizedSourceText: 'classdef DerivedModel < OtherBase\nend\n'
+        }
+        lsp.closeDocument(docUri)
+        await flushMicrotasks()
+
+        assert.strictEqual(invalidateResolverSpy.callCount, 1)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 1)
+        assert.strictEqual(invalidateHelpSpy.callCount, 1)
+        assert.strictEqual(invalidateRenameEnvSpy.callCount, 1)
+
+        // 3. Open with unsaved content differing from disk MUST invalidate synchronously on close
+        storedEntry = {
+            ...storedEntry,
+            normalizedSourceText: originalText
+        }
+        lsp.openDocument(docUri, 'classdef DerivedModel < UnsavedBase\nend\n', 1)
+        assert.strictEqual(invalidateHelpSpy.callCount, 2)
+        lsp.closeDocument(docUri)
+
+        assert.strictEqual(invalidateResolverSpy.callCount, 2)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 2)
+        assert.strictEqual(invalidateHelpSpy.callCount, 3)
+        assert.strictEqual(invalidateRenameEnvSpy.callCount, 2)
+
+        // 4. Clean open followed by in-memory edit and close (discarding edit) MUST invalidate on both change and close
+        lsp.openDocument(docUri, originalText, 1)
+        lsp.changeDocument(docUri, 'classdef DerivedModel < EditedBase\nend\n', 2)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 3)
+        lsp.closeDocument(docUri)
+
+        assert.strictEqual(invalidateResolverSpy.callCount, 4)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 4)
+        assert.strictEqual(invalidateHelpSpy.callCount, 5)
+        assert.strictEqual(invalidateRenameEnvSpy.callCount, 4)
+
+        // 5. Parent-directory watched deletion clears clean-open tracking for child files
+        lsp.openDocument(docUri, originalText, 1)
+        lsp.triggerWatchedFilesChanged({
+            changes: [{ uri: 'file:///C:/repo', type: FileChangeType.Deleted }]
+        })
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 5)
+        lsp.closeDocument(docUri)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 6)
+
+        // 6. Clean open whose close reindex settles stale (e.g. concurrent reopen) MUST invalidate
+        ;(DocumentIndexer.prototype.handleDocumentClosed as sinon.SinonStub).resolves({ status: 'stale' })
+        lsp.openDocument(docUri, originalText, 1)
+        lsp.closeDocument(docUri)
+        await flushMicrotasks()
+        assert.strictEqual(invalidateResolverSpy.callCount, 7)
+        assert.strictEqual(invalidateExtMetaSpy.callCount, 7)
     })
 })
