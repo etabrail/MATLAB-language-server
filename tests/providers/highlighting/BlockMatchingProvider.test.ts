@@ -611,5 +611,31 @@ describe('BlockMatchingProvider', () => {
             assert.deepStrictEqual(result[0], DocumentHighlight.create(Range.create(0, 0, 0, 2), DocumentHighlightKind.Text))
             assert.deepStrictEqual(result[1], DocumentHighlight.create(Range.create(2, 0, 2, 3), DocumentHighlightKind.Text))
         })
+
+        it('should not highlight a definition block when cursor is on a keyword in a trailing comment', () => {
+            const content = 'function foo() % properties\nend'
+            const document = createDocument(content)
+            const fnScopes = new Map([
+                ['foo', {
+                    functionScopeInfo: {
+                        range: Range.create(0, 0, 1, 3),
+                        argumentsBlocks: [],
+                        functionScopes: new Map()
+                    }
+                }]
+            ])
+            setCodeInfo({
+                conditionalBlocks: [],
+                globalScopeInfo: {
+                    classScope: undefined,
+                    functionScopes: fnScopes
+                }
+            })
+
+            const commentKeywordCol = content.indexOf('properties')
+            assert.strictEqual(provider.getBlockHighlights(document, Position.create(0, commentKeywordCol)), null)
+            const onStart = provider.getBlockHighlights(document, Position.create(0, 0))
+            assert.ok(onStart != null && onStart.length === 2)
+        })
     })
 })

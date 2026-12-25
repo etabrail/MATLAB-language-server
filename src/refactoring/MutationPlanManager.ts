@@ -23,6 +23,7 @@ import PathResolver from '../providers/navigation/PathResolver'
 import { ExternalClassMetadataProvider } from '../indexing/ClassHierarchyIndex'
 import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecycle/ConfigurationManager'
 import { isWorkspaceAnalysisSnapshotUnchanged, WorkspaceAnalysisSnapshot } from '../indexing/WorkspaceAnalysisSnapshot'
+import { findOpenDocumentByUri } from '../indexing/MatlabSourceRecovery'
 import { ConsistencyInvalidatedError } from '../indexing/MatlabNavigationSession'
 import WorkspaceIgnoreMatcher from '../utils/WorkspaceIgnoreMatcher'
 import * as FileNameUtils from '../utils/FileNameUtils'
@@ -1210,7 +1211,7 @@ export default class MutationPlanManager {
                             dirConverged = false
                             break
                         }
-                        const openDoc = entry?.lifecycleState === 'open' ? this.deps.documentManager.get(file.uri) : undefined
+                        const openDoc = entry?.lifecycleState === 'open' ? findOpenDocumentByUri(this.deps.documentManager, file.uri) : undefined
                         if (
                             entry == null ||
                             entry.status !== 'ok' ||
@@ -1280,7 +1281,7 @@ export default class MutationPlanManager {
                     failedUris.push(uri)
                     continue
                 }
-                const openDoc = entry?.lifecycleState === 'open' ? this.deps.documentManager.get(uri) : undefined
+                const openDoc = entry?.lifecycleState === 'open' ? findOpenDocumentByUri(this.deps.documentManager, uri) : undefined
                 if (
                     entry == null ||
                     entry.status !== 'ok' ||

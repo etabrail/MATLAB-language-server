@@ -359,57 +359,73 @@ export class FieldCallAnalysis {
     }
 
     private collectCandidateExprs (callerScope: ScopeFieldIR, calleeName: string): {
+        readonly isAmbiguous?: boolean
         readonly localMatch?: FieldCallTarget
+        readonly exactExpr?: string
+        readonly wildcardExprs: readonly string[]
+        readonly bareExpr?: string
         readonly candidateExprs: readonly string[]
     } {
         const fileScopes = this.fileIRs.get(callerScope.fileKey)?.scopes ?? []
-
-        if (!calleeName.includes('.')) {
-            const nestedMatch = fileScopes.find(s => s.parentScopeKey === callerScope.scopeKey && s.shortName === calleeName)
-            if (nestedMatch != null) {
-                return { localMatch: nestedMatch, candidateExprs: [] }
-            }
-            if (callerScope.parentScopeKey != null) {
-                const siblingNested = fileScopes.find(s => s.parentScopeKey === callerScope.parentScopeKey && s.shortName === calleeName)
-                if (siblingNested != null) {
-                    return { localMatch: siblingNested, candidateExprs: [] }
-                }
-            }
-            const localMatch = fileScopes.find(s => s.parentScopeKey == null && !s.isScriptGlobal && !s.isClassMethod && s.shortName === calleeName)
-            if (localMatch != null) {
-                return { localMatch, candidateExprs: [] }
-            }
-        }
-
+        const scopeByKey = new Map<string, ScopeFieldIR>(fileScopes.map(s => [s.scopeKey, s]))
         const imports = callerScope.importTable.getScopeImports()
         const parts = calleeName.split('.')
-        const rawExprs: string[] = []
-        const exact = imports.exactByAlias.get(parts[0])
-        if (exact != null) {
-            rawExprs.push(parts.length > 1 ? `${exact}.${parts.slice(1).join('.')}` : exact)
-        } else {
-            if (imports.wildcardPrefixes.length > 0) {
-                for (const prefix of imports.wildcardPrefixes) {
-                    rawExprs.push(`${prefix}.${calleeName}`)
-                }
-            }
-            rawExprs.push(calleeName)
+        const leadName = parts[0]
+
+        const importAmbiguous =
+            imports.hasGlobalAmbiguity === true ||
+            imports.ambiguousAliases?.has(leadName) === true ||
+            (imports.hasGlobalAmbiguity === undefined && imports.isAmbiguous)
+        if (importAmbiguous) {
+            return { isAmbiguous: true, wildcardExprs: [], candidateExprs: [] }
         }
 
-        const candidateExprs: string[] = []
-        for (const expr of rawExprs) {
+        // MATLAB R2019b+ precedence:
+        // 1. Exact import (`import pkg.fn`) outranks nested and file-local functions.
+        const exact = imports.exactByAlias.get(leadName)
+        if (exact != null) {
+            const exactExpr = parts.length > 1 ? `${exact}.${parts.slice(1).join('.')}` : exact
+            return { exactExpr, wildcardExprs: [], candidateExprs: [exactExpr] }
+        }
+
+        // 2. Enclosing nested functions (innermost -> outermost) and file-local functions
+        //    (excluding packaged primary functions, which cannot be called by bare name).
+        if (!calleeName.includes('.')) {
+            let cur: ScopeFieldIR | undefined = callerScope
+            while (cur != null) {
+                const directNested = fileScopes.find(s => s.parentScopeKey === cur?.scopeKey && s.shortName === calleeName)
+                if (directNested != null) {
+                    return { localMatch: directNested, wildcardExprs: [], candidateExprs: [] }
+                }
+                cur = cur.parentScopeKey != null ? scopeByKey.get(cur.parentScopeKey) : undefined
+            }
+            const localMatch = fileScopes.find(
+                s => s.parentScopeKey == null &&
+                    !s.isScriptGlobal &&
+                    !s.isClassMethod &&
+                    !(s.isPrimaryFunction && s.qualifiedName.includes('.')) &&
+                    s.shortName === calleeName
+            )
+            if (localMatch != null) {
+                return { localMatch, wildcardExprs: [], candidateExprs: [] }
+            }
+        }
+
+        // 3. Wildcard imports (checked before bare fallback, including external wildcard hits so
+        //    an external `pkgA.fn` stops fallback to a shadowed workspace `fn.m`).
+        const wildcardExprs = imports.wildcardPrefixes.map(prefix => `${prefix}.${calleeName}`)
+
+        const shouldProbeBare = (expr: string): boolean => {
             const exprParts = expr.split('.')
             const lastLower = exprParts[exprParts.length - 1].toLowerCase()
             const prevLower = exprParts.length >= 2 ? exprParts[exprParts.length - 2].toLowerCase() : null
-            if (
-                !this.workspaceResolvableNamesLower.has(lastLower) &&
-                (prevLower == null || !this.workspaceResolvableNamesLower.has(prevLower))
-            ) {
-                continue
-            }
-            candidateExprs.push(expr)
+            return this.workspaceResolvableNamesLower.has(lastLower) ||
+                (prevLower != null && this.workspaceResolvableNamesLower.has(prevLower))
         }
-        return { candidateExprs }
+
+        const bareExpr = shouldProbeBare(calleeName) ? calleeName : undefined
+        const candidateExprs: string[] = [...wildcardExprs, ...(bareExpr != null ? [bareExpr] : [])]
+        return { wildcardExprs, bareExpr, candidateExprs }
     }
 
     private async resolveCalls (scopes: ReadonlyMap<string, ScopeFieldIR>): Promise<void> {
@@ -473,58 +489,93 @@ export class FieldCallAnalysis {
     }
 
     private async resolveCallTarget (callerScope: ScopeFieldIR, calleeName: string): Promise<FieldCallTarget> {
-        const { localMatch, candidateExprs } = this.collectCandidateExprs(callerScope, calleeName)
+        const { isAmbiguous, localMatch, exactExpr, wildcardExprs, bareExpr } = this.collectCandidateExprs(callerScope, calleeName)
+        if (isAmbiguous === true) {
+            return 'ambiguous'
+        }
         if (localMatch != null) {
             return localMatch
         }
 
         const cacheKey = FieldCallAnalysis.key(callerScope, calleeName)
-        const resolvedTargets: ScopeFieldIR[] = []
-        const seenScopeKeys = new Set<string>()
-        let sawUnavailableWorkspaceTarget = false
-        for (const expr of candidateExprs) {
-            const res = await raceWithCancellation(
-                this.deps.pathResolver.resolvePath(expr, callerScope.uri, ''),
-                this.cancel?.cancellationToken
-            )
-            if (res.status === 'error') {
-                this._hadResolverErrors = true
-                this.shadowedWorkspaceBuiltins.add(cacheKey)
-                continue
-            }
-            if (res.status === 'resolved' && this.deps.isUriInWorkspace(res.uri)) {
-                this.shadowedWorkspaceBuiltins.add(cacheKey)
-                const targetFileScopes = this.fileIRs.get(res.canonicalKey)?.scopes ?? []
-                const primary = targetFileScopes.find(s => s.isPrimaryFunction)
-                if (primary != null) {
-                    if (!seenScopeKeys.has(primary.scopeKey)) {
-                        seenScopeKeys.add(primary.scopeKey)
-                        resolvedTargets.push(primary)
-                    }
+        const probeTier = async (exprs: readonly string[]): Promise<{
+            readonly matched: boolean
+            readonly result: FieldCallTarget
+        }> => {
+            const resolvedTargets: ScopeFieldIR[] = []
+            const seenScopeKeys = new Set<string>()
+            let sawExternalMatch = false
+            let sawUnavailableWorkspaceTarget = false
+            for (const expr of exprs) {
+                const res = await raceWithCancellation(
+                    this.deps.pathResolver.resolvePath(expr, callerScope.uri, ''),
+                    this.cancel?.cancellationToken
+                )
+                if (res.status === 'error') {
+                    this._hadResolverErrors = true
+                    this.shadowedWorkspaceBuiltins.add(cacheKey)
+                    sawUnavailableWorkspaceTarget = true
                     continue
                 }
-                const lastSeg = expr.split('.').pop()
-                if (lastSeg != null) {
-                    const staticMethod = targetFileScopes.find(s => s.isClassMethod && s.isStaticMethod && s.shortName === lastSeg)
-                    if (staticMethod != null) {
-                        if (!seenScopeKeys.has(staticMethod.scopeKey)) {
-                            seenScopeKeys.add(staticMethod.scopeKey)
-                            resolvedTargets.push(staticMethod)
+                if (res.status === 'resolved') {
+                    if (!this.deps.isUriInWorkspace(res.uri)) {
+                        this.shadowedWorkspaceBuiltins.add(cacheKey)
+                        sawExternalMatch = true
+                        continue
+                    }
+                    this.shadowedWorkspaceBuiltins.add(cacheKey)
+                    const targetFileScopes = this.fileIRs.get(res.canonicalKey)?.scopes ?? []
+                    const primary = targetFileScopes.find(s => s.isPrimaryFunction)
+                    if (primary != null) {
+                        if (!seenScopeKeys.has(primary.scopeKey)) {
+                            seenScopeKeys.add(primary.scopeKey)
+                            resolvedTargets.push(primary)
                         }
                         continue
                     }
+                    const lastSeg = expr.split('.').pop()
+                    if (lastSeg != null) {
+                        const staticMethod = targetFileScopes.find(s => s.isClassMethod && s.isStaticMethod && s.shortName === lastSeg)
+                        if (staticMethod != null) {
+                            if (!seenScopeKeys.has(staticMethod.scopeKey)) {
+                                seenScopeKeys.add(staticMethod.scopeKey)
+                                resolvedTargets.push(staticMethod)
+                            }
+                            continue
+                        }
+                    }
+                    sawUnavailableWorkspaceTarget = true
                 }
-                sawUnavailableWorkspaceTarget = true
             }
+
+            if (sawUnavailableWorkspaceTarget) {
+                return { matched: true, result: resolvedTargets.length > 0 ? 'ambiguous' : 'unavailable' }
+            }
+            if (resolvedTargets.length === 1 && !sawExternalMatch) {
+                return { matched: true, result: resolvedTargets[0] }
+            }
+            if (resolvedTargets.length > 0) {
+                return { matched: true, result: 'ambiguous' }
+            }
+            if (sawExternalMatch) {
+                return { matched: true, result: 'external' }
+            }
+            return { matched: false, result: 'external' }
         }
 
-        if (resolvedTargets.length === 1 && !sawUnavailableWorkspaceTarget) {
-            return resolvedTargets[0]
+        if (exactExpr != null) {
+            return (await probeTier([exactExpr])).result
         }
-        if (resolvedTargets.length > 0) {
-            return 'ambiguous'
+        if (wildcardExprs.length > 0) {
+            const wildcardRes = await probeTier(wildcardExprs)
+            if (wildcardRes.matched) {
+                return wildcardRes.result
+            }
         }
-        return sawUnavailableWorkspaceTarget ? 'unavailable' : 'external'
+        if (bareExpr != null) {
+            return (await probeTier([bareExpr])).result
+        }
+        return 'external'
     }
 
     private collectCallsInExpr (expr: FieldExpr, localVars: ReadonlySet<string>, out: Set<string>): void {

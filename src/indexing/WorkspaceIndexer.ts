@@ -190,6 +190,9 @@ export default class WorkspaceIndexer {
         ConfigurationManager.addSettingCallback('ignoredPathsBaseUri', (config) => {
             void this.handleConfigurationChanged(config)
         })
+        ConfigurationManager.addSettingCallback('maxFileSizeForAnalysis', (config) => {
+            void this.handleConfigurationChanged(config)
+        })
 
         if (!this.isWorkspaceIndexingSupported) {
             return
@@ -1219,6 +1222,14 @@ export default class WorkspaceIndexer {
         }
 
         if (!(await this.shouldIndexWorkspace())) {
+            // Re-index any pre-invalidated closed entries (e.g. @Class siblings cached on demand)
+            // so in-file features on open documents never observe stale cached codeInfo.
+            for (const [key, uri] of preInvalidatedUris.entries()) {
+                const diskToken = preInvalidatedTokens.get(key) ?? null
+                if (diskToken != null) {
+                    await this.indexer.indexFileFromDisk(uri, diskToken)
+                }
+            }
             return
         }
 
@@ -1298,6 +1309,7 @@ export default class WorkspaceIndexer {
                 if (res.status === 'ok') {
                     this.failedFilesByKey.delete(canonicalKey)
                     this.skippedFilesByKey.delete(canonicalKey)
+                    this.reconcileEligibleOpenEntries()
                 } else if (res.status === 'skippedSizeLimit') {
                     this.failedFilesByKey.delete(canonicalKey)
                     this.skippedFilesByKey.set(canonicalKey, canonicalUri)
@@ -1585,7 +1597,13 @@ export default class WorkspaceIndexer {
     private reconcileEligibleOpenEntries (): void {
         for (const key of this.eligibleFileKeys) {
             const entry = this.fileInfoIndex.getEntryByCanonicalKey(key)
-            if (entry != null && (entry.lifecycleState === 'open' || entry.status === 'error')) {
+            if (
+                entry != null &&
+                (entry.lifecycleState === 'open' ||
+                    entry.status === 'error' ||
+                    this.failedFilesByKey.has(key) ||
+                    this.skippedFilesByKey.has(key))
+            ) {
                 this.reconcileSingleEntry(key)
             }
         }

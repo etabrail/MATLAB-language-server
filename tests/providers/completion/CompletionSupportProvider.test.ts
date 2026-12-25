@@ -336,7 +336,9 @@ describe('CompletionSupportProvider', () => {
 
             const help = await provider.handleSignatureHelpRequest(params, documentManager)
             assert.ok(help != null)
+            assert.strictEqual(help.activeSignature, 1)
             assert.strictEqual(help.activeParameter, 1)
+            assert.strictEqual(help.signatures[1].activeParameter, 1)
             assert.deepStrictEqual(
                 help.signatures.map(sig => sig.label),
                 [

@@ -182,6 +182,9 @@ export async function handleSignInChanged (configuration: Settings): Promise<voi
             Logger.error('Cannot enable licensing sign-in: MatlabLifecycleManager is not initialized')
             return
         }
+        if (configuration.installPath !== '') {
+            setInstallPath(configuration.installPath)
+        }
         await setupLicensingNotificationListenersAndUpdateClient(mLM)
     } else {
         removeLicensingNotificationListenersAndUpdateClient()
@@ -200,13 +203,14 @@ export function handleInstallPathSettingChanged (configuration: Settings): void 
     // Entitlements are based on the MATLAB version
     // As installPath is changed, we need to update the entitlements using the
     // new MATLAB version.
-    if (licensing.isMHLMLicensing()) {
-        licensing.updateAndPersistLicensing().then(isSuccessful => {
+    void licensing.ready().then(async () => {
+        if (licensing.isMHLMLicensing()) {
+            const isSuccessful = await licensing.updateAndPersistLicensing()
             if (isSuccessful) {
                 Logger.log('Successfully updated entitlements using the new MATLAB version')
             } else {
                 Logger.log('Failed to update entitlements using the new MATLAB version')
             }
-        }, () => {})
-    }
+        }
+    }).catch(() => {})
 }

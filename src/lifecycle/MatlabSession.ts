@@ -66,6 +66,10 @@ export async function launchNewMatlab (
     }
     if (configuration.signIn) {
         const licensing = new Licensing()
+        await licensing.ready()
+        if (isCancelled?.() === true) {
+            throw new Error('MATLAB startup cancelled')
+        }
 
         if (!licensing.isLicensed()) {
             const url = await startLicensingServer(staticFolderPath, matlabLifecycleManager)
@@ -338,11 +342,16 @@ export async function connectToMatlab (url: string): Promise<MatlabSession> {
 
     const matlabSession = new RemoteMatlabSession()
 
-    const matlabConnection = await MatlabCommunicationManager.connectToExistingMatlab(url)
-    matlabSession.initialize(matlabConnection)
+    try {
+        const matlabConnection = await MatlabCommunicationManager.connectToExistingMatlab(url)
+        matlabSession.initialize(matlabConnection)
 
-    await matlabSession.startConnection()
-    return matlabSession
+        await matlabSession.startConnection()
+        return matlabSession
+    } catch (err) {
+        matlabSession.shutdown()
+        throw err
+    }
 }
 
 /**

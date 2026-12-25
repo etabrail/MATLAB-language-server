@@ -221,6 +221,8 @@ interface ClassFileContribution {
     readonly canonicalKey: string
     readonly uri: string
     readonly rawCodeInfo: CodeInfo
+    readonly generation: number
+    readonly rawByteSha256?: string
 }
 
 interface ClassAggregateState {
@@ -513,7 +515,9 @@ class FileInfoIndex {
             candidateContributions.set(canonicalKey, {
                 canonicalKey,
                 uri: canonicalUri,
-                rawCodeInfo
+                rawCodeInfo,
+                generation: entry.generation,
+                rawByteSha256
             })
 
             const lostClassdefOnReparse = canonicalKey === nextClassKey &&
@@ -576,6 +580,10 @@ class FileInfoIndex {
             for (const [memberKey, parsed] of nextCodeInfos.entries()) {
                 const memberEntry = this.entriesByKey.get(memberKey)
                 if (memberEntry != null) {
+                    const contribution = candidateContributions.get(memberKey)
+                    if (contribution != null && memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
+                        memberEntry.rawByteSha256 = contribution.rawByteSha256
+                    }
                     memberEntry.codeInfo = parsed
                     memberEntry.status = 'ok'
                     memberEntry.errorInfo = undefined
@@ -1093,6 +1101,10 @@ class FileInfoIndex {
         for (const [memberKey, parsed] of nextCodeInfos.entries()) {
             const memberEntry = this.entriesByKey.get(memberKey)
             if (memberEntry != null) {
+                const contribution = candidateContributions.get(memberKey)
+                if (contribution != null && memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
+                    memberEntry.rawByteSha256 = contribution.rawByteSha256
+                }
                 memberEntry.codeInfo = parsed
                 memberEntry.status = 'ok'
                 memberEntry.errorInfo = undefined

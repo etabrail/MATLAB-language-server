@@ -20,7 +20,7 @@ class ClientCapabilitiesManager {
 
     /** Whether the client supports `workspace/configuration` requests. */
     hasWorkspaceConfiguration (): boolean {
-        return this.getCapabilities()?.workspace?.configuration != null
+        return this.getCapabilities()?.workspace?.configuration === true
     }
 
     /** Whether the client supports dynamic registration of `workspace/didChangeConfiguration`. */

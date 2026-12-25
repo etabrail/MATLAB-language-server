@@ -46,6 +46,7 @@ import {
     classifyMethodAttributes,
     getScopeUri,
     parseClassdefAttributes,
+    parsePersistentDeclarations,
     recoverDottedChainAt,
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
@@ -131,7 +132,7 @@ const DYNAMIC_DISPATCH_FUNCTIONS = new Set([
 ])
 
 const STRUCT_PROVENANCE_FUNCTIONS = new Set([
-    'isstruct', 'isfield', 'rmfield', 'setfield', 'getfield', 'fieldnames', 'orderfields'
+    'isfield', 'rmfield', 'setfield', 'getfield', 'orderfields'
 ])
 
 function isNonCallableExternalKind (kind?: string): boolean {
@@ -405,7 +406,8 @@ function hasExplicitSuperclassSuffix (sourceIndex: SourceIndex, endPos: Position
 function analyzeCallerVariableProvenance (
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     sourceIndex: SourceIndex | null,
-    isOwnedRange: (r: Range) => boolean
+    isOwnedRange: (r: Range) => boolean,
+    parentFunctionScopes: readonly MatlabFunctionScopeInfo[] = []
 ): {
         handleTaintedVars: Set<string>
         handleTaintedFields: Set<string>
@@ -420,6 +422,7 @@ function analyzeCallerVariableProvenance (
     }
 
     const text = sourceIndex.text
+    const explicitStructVars = new Set<string>()
 
     // 1. Check arguments block explicit types (`function_handle`, `struct`)
     if (scope instanceof MatlabFunctionScopeInfo && scope.argumentsBlocks.length > 0) {
@@ -429,23 +432,50 @@ function analyzeCallerVariableProvenance (
             if (lower === 'function_handle') {
                 handleTaintedVars.add(varName)
             } else if (lower === 'struct') {
+                explicitStructVars.add(varName)
                 knownStructVars.add(varName)
             }
         }
     }
 
+    const persistentVars = scope instanceof MatlabFunctionScopeInfo
+        ? parsePersistentDeclarations(sourceIndex, scope)
+        : new Set<string>()
+    const hasScopeEvalTaint = Array.from(SCOPE_TAINT_BUILTINS).some(
+        name => scope.functionOrUnboundReferences.has(name)
+    ) || scope.functionOrUnboundReferences.has('load')
+    const isExternallyBoundVar = (varName: string): boolean => {
+        if (scope.globals.has(varName) || persistentVars.has(varName)) {
+            return true
+        }
+        if (scope instanceof MatlabFunctionScopeInfo && (scope.inputArgs.has(varName) || scope.outputArgs.has(varName))) {
+            return true
+        }
+        for (const parentFn of parentFunctionScopes) {
+            if (
+                parentFn.variables.has(varName) ||
+                parentFn.globals.has(varName) ||
+                parentFn.inputArgs.has(varName) ||
+                parentFn.outputArgs.has(varName) ||
+                parsePersistentDeclarations(sourceIndex, parentFn).has(varName)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     // 2. Inspect variable definitions inside caller's owned body
     for (const [varName, varInfo] of scope.variables.entries()) {
+        let sawStructOrDottedDef = false
+        let sawNonStructWholeDef = false
         for (const def of varInfo.definitions) {
             if (!isOwnedRange(def.range)) {
                 continue
             }
-            if (def.components.length >= 2) {
-                // Dotted write like `cfg.channel = ...` or `s.cb = @fn`
-                knownStructVars.add(varName)
-            }
             const endOffset = sourceIndex.positionToOffset(def.range.end)
             const eqIdx = skipWhitespaceAndContinuationsForward(text, endOffset)
+            let isStructCtorAssign = false
             if (eqIdx < text.length && text[eqIdx] === '=' && text[eqIdx + 1] !== '=') {
                 const rhsStart = skipWhitespaceAndContinuationsForward(text, eqIdx + 1)
                 if (rhsStart < text.length) {
@@ -456,13 +486,30 @@ function analyzeCallerVariableProvenance (
                         } else {
                             handleTaintedFields.add(def.components.map(c => c.name).join('.'))
                         }
-                    } else if (/^struct\b/.test(rhsHead)) {
+                    } else if (/^struct\s*\(/.test(rhsHead)) {
                         if (def.components.length === 1) {
-                            knownStructVars.add(varName)
+                            isStructCtorAssign = true
+                            sawStructOrDottedDef = true
                         }
                     }
                 }
             }
+            if (def.components.length >= 2) {
+                // Dotted write like `cfg.channel = ...` can create a struct ONLY for uninitialized locals
+                // (not inputs/globals/persistents/parent-captured vars or vars also assigned class objects).
+                sawStructOrDottedDef = true
+            } else if (!isStructCtorAssign) {
+                sawNonStructWholeDef = true
+            }
+        }
+        if (
+            sawStructOrDottedDef &&
+            !sawNonStructWholeDef &&
+            !hasScopeEvalTaint &&
+            !isExternallyBoundVar(varName) &&
+            !explicitStructVars.has(varName)
+        ) {
+            knownStructVars.add(varName)
         }
     }
 
@@ -1714,7 +1761,14 @@ export async function analyzeOutgoingCalls (
     const { handleTaintedVars, handleTaintedFields, knownStructVars } = analyzeCallerVariableProvenance(
         callerScope,
         sourceIndex,
-        isOwnedBodyRange
+        isOwnedBodyRange,
+        caller.parentFunctionScopes
+    )
+    const callerPersistentVars = callerScope instanceof MatlabFunctionScopeInfo && sourceIndex != null
+        ? parsePersistentDeclarations(sourceIndex, callerScope)
+        : new Set<string>()
+    const parentPersistentVars = caller.parentFunctionScopes.map(p =>
+        sourceIndex != null ? parsePersistentDeclarations(sourceIndex, p) : new Set<string>()
     )
     const resolveHandle = async (name: string, range: Range): Promise<boolean> => {
         const target = sourceIndex == null ? undefined : namedHandleAt(callerScope, sourceIndex, name, range.start)
@@ -1724,14 +1778,21 @@ export async function analyzeOutgoingCalls (
         return true
     }
     const isBoundVariableInCallerOrParent = (varName: string): boolean => {
-        if (callerScope.variables.has(varName)) {
+        if (callerScope.variables.has(varName) || callerScope.globals.has(varName) || callerPersistentVars.has(varName)) {
             return true
         }
         if (callerScope instanceof MatlabFunctionScopeInfo && (callerScope.inputArgs.has(varName) || callerScope.outputArgs.has(varName))) {
             return true
         }
-        for (const parentFn of caller.parentFunctionScopes) {
-            if (parentFn.variables.has(varName) || parentFn.inputArgs.has(varName) || parentFn.outputArgs.has(varName)) {
+        for (let i = 0; i < caller.parentFunctionScopes.length; i++) {
+            const parentFn = caller.parentFunctionScopes[i]
+            if (
+                parentFn.variables.has(varName) ||
+                parentFn.globals.has(varName) ||
+                parentFn.inputArgs.has(varName) ||
+                parentFn.outputArgs.has(varName) ||
+                parentPersistentVars[i].has(varName)
+            ) {
                 return true
             }
         }
@@ -1843,6 +1904,21 @@ export async function analyzeOutgoingCalls (
                     continue
                 }
                 const receiverClass = await session.resolveReceiverClassAtScope(firstName, callRange.start)
+                if (receiverClass.kind === 'ambiguous') {
+                    if (hasParens) {
+                        markHandledPos(callRange.start)
+                        recordUnresolvedSite(
+                            callRange,
+                            exprText,
+                            {
+                                issue: 'ambiguous',
+                                ambiguityCodes: receiverClass.ambiguityCodes,
+                                candidates: materializeCandidates(receiverClass.candidates)
+                            }
+                        )
+                    }
+                    continue
+                }
                 const isExplicitStructClass = receiverClass.kind === 'primitive_type' && receiverClass.qualifiedName.toLowerCase() === 'struct'
                 if ((receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') && !isExplicitStructClass) {
                     const res = await session.resolveAtPosition(lastComp.range.start)

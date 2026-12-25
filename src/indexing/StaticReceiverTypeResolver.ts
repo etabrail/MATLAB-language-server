@@ -710,10 +710,7 @@ export async function resolveClassByName (
             lowerRawClassName === 'categorical'
         const pathRes = await resolveExpr(rawClassName, contextUri)
         if (pathRes.status === 'resolved' && deps.isUriInWorkspace(pathRes.uri)) {
-            const wsHit = await tryResolveSingleClassExpr(rawClassName, false)
-            if (wsHit.kind !== 'not_found') {
-                return wsHit
-            }
+            return await tryResolveSingleClassExpr(rawClassName, false)
         } else if (isDotMBackedDatatype) {
             const datatypeHit = await tryResolveSingleClassExpr(rawClassName, false)
             if (datatypeHit.kind !== 'not_found') {
@@ -1020,15 +1017,14 @@ async function resolveMonomorphicCallReturnClass (
         return await resolveQualifiedSymbolExpr(rawExpr)
     }
 
-    if (BUILTIN_PRIMITIVE_TYPES.has(rawExpr.toLowerCase())) {
+    const classHit = await resolveClassByName(rawExpr, canonicalUri, undefined, deps)
+    if (classHit.kind === 'primitive_type') {
         // Builtin constructors like `struct(w)` or `double(w)` can dispatch to object converter methods
         // unless the call has zero or provably non-object literal arguments.
         return isNonObjectCallArgs
-            ? { kind: 'primitive_type', qualifiedName: rawExpr }
+            ? classHit
             : { kind: 'not_found' }
     }
-
-    const classHit = await resolveClassByName(rawExpr, canonicalUri, undefined, deps)
     if (classHit.kind !== 'not_found') {
         return classHit
     }

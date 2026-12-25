@@ -1358,12 +1358,13 @@ class DefinitionProvider {
                 return (definingClassKey != null && ancestors.keys.has(definingClassKey)) ||
                     ancestors.names.has(definingClassQualifiedName)
             }
-            // Access = {?Friend1, ?Friend2}: grants access ONLY to the defining class and exact listed friend classes (not subclasses)
+            // Access = {?Friend1, ?Friend2}: per MathWorks docs & live R2026b verification,
+            // grants access to the defining class, listed friend classes, and subclasses of listed friend classes.
             if (callerClassQualifiedName != null && callerClassQualifiedName === definingClassQualifiedName) {
                 return true
             }
             for (const friend of access.allowedClasses) {
-                if (callerClassQualifiedName != null && friend === callerClassQualifiedName) {
+                if (ancestors.names.has(friend)) {
                     return true
                 }
             }
@@ -1834,6 +1835,10 @@ class DefinitionProvider {
             interface TypedPropertyHit {
                 readonly definingClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' }>
                 readonly propType: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' | 'primitive_type' }> | null
+                readonly ambiguous?: {
+                    readonly codes: readonly AmbiguityCode[]
+                    readonly candidates: readonly DefinitionCandidateInfo[]
+                }
             }
 
             const visited = new Set<string>()
@@ -1858,10 +1863,14 @@ class DefinitionProvider {
                             return resolvedType
                         }
                         if (resolvedType.kind === 'ambiguous') {
-                            for (const code of resolvedType.ambiguityCodes) {
-                                ambiguousCodes.add(code)
-                            }
-                            ambiguousCandidates.push(...resolvedType.candidates)
+                            hits.push({
+                                definingClass: cur,
+                                propType: null,
+                                ambiguous: {
+                                    codes: resolvedType.ambiguityCodes,
+                                    candidates: resolvedType.candidates
+                                }
+                            })
                         } else if (resolvedType.kind !== 'not_found') {
                             hits.push({ definingClass: cur, propType: resolvedType })
                         } else {
@@ -1909,8 +1918,17 @@ class DefinitionProvider {
             }
 
             const resolvedHits = new Map<string, Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' | 'primitive_type' }>>()
+            let hasUntypedSurviving = false
             for (const h of survivingHits) {
+                if (h.ambiguous != null) {
+                    for (const code of h.ambiguous.codes) {
+                        ambiguousCodes.add(code)
+                    }
+                    ambiguousCandidates.push(...h.ambiguous.candidates)
+                    continue
+                }
                 if (h.propType == null) {
+                    hasUntypedSurviving = true
                     continue
                 }
                 const key = h.propType.kind === 'workspace_class'
@@ -1924,7 +1942,7 @@ class DefinitionProvider {
             }
 
             const distinctHits = Array.from(resolvedHits.values())
-            const directCandidates: DefinitionCandidateInfo[] = distinctHits.length > 1
+            const directCandidates: DefinitionCandidateInfo[] = distinctHits.length > 1 || (distinctHits.length > 0 && hasUntypedSurviving)
                 ? distinctHits.map((h): DefinitionCandidateInfo => {
                     if (h.kind === 'workspace_class') {
                         return {
@@ -1947,7 +1965,7 @@ class DefinitionProvider {
                 })
                 : []
 
-            if (distinctHits.length > 1) {
+            if (distinctHits.length > 1 || (distinctHits.length > 0 && hasUntypedSurviving)) {
                 ambiguousCodes.add('inherited_property_type')
             }
             if (ambiguousCodes.size > 0) {
@@ -3487,12 +3505,50 @@ class DefinitionProvider {
             }
         }
 
+        const resolvedClassHandlesMatch = (a: ResolvedClassHandle, b: ResolvedClassHandle): boolean => {
+            if (a.kind !== b.kind) {
+                return false
+            }
+            if (a.kind === 'workspace_class' && b.kind === 'workspace_class') {
+                return a.canonicalKey === b.canonicalKey
+            }
+            if (a.kind === 'external_class' && b.kind === 'external_class') {
+                return a.qualifiedName === b.qualifiedName
+            }
+            if (a.kind === 'primitive_type' && b.kind === 'primitive_type') {
+                return a.qualifiedName.toLowerCase() === b.qualifiedName.toLowerCase()
+            }
+            if (a.kind === 'ambiguous' && b.kind === 'ambiguous') {
+                return a.ambiguityCodes.join(',') === b.ambiguityCodes.join(',')
+            }
+            return true
+        }
+
         const resolveReceiverClassAtScope = async (
             varName: string,
             scopePosition: Position
         ): Promise<ResolvedClassHandle> => {
             const ctx = findEnclosingScopeContext(primaryOwnedScopes, scopePosition)
-            return await resolveStaticReceiverClass(varName, ctx, primaryOwnedScopes, releaseMode !== 'pre_r2019b')
+            const r2019bHandle = await resolveStaticReceiverClass(varName, ctx, primaryOwnedScopes, releaseMode !== 'pre_r2019b')
+            if (releaseMode !== 'unknown' || preR2019bOwnedScopes == null) {
+                return r2019bHandle
+            }
+            const anyScopeHasImport =
+                primaryOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity) ||
+                preR2019bOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity)
+            if (!anyScopeHasImport) {
+                return r2019bHandle
+            }
+            const preCtx = findEnclosingScopeContext(preR2019bOwnedScopes, scopePosition)
+            const pre2019bHandle = await resolveStaticReceiverClass(varName, preCtx, preR2019bOwnedScopes, false)
+            if (resolvedClassHandlesMatch(r2019bHandle, pre2019bHandle)) {
+                return r2019bHandle
+            }
+            return {
+                kind: 'ambiguous',
+                ambiguityCodes: ['import_scope'],
+                candidates: []
+            }
         }
 
         const checkBuiltins = async (names: readonly string[]): Promise<ReadonlySet<string>> => {

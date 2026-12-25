@@ -1442,6 +1442,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         // Bindings (variables, functions, explicit imports) are emitted once per physical range in
         // first-encounter order; bare calls remain separate per occurrence.
         const topLevelConflict = codeInfo.globalScopeInfo.functionScopes.get(newName)
+        const classdefDecl = codeInfo.globalScopeInfo.classScope?.classdefInfo?.declarationNameId
         const variableBindings = resolveScopeVariableBindings(scopes, sourceIndex, newName)
         const emitFunctionConflict = (
             fnInfo: MatlabFunctionInfo | undefined,
@@ -1466,6 +1467,14 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
             if (topLevelConflict != null) {
                 emitFunctionConflict(topLevelConflict, topLevelConflict.isPublic ? 'primary_function' : 'local_function', ctx)
+            }
+            if (classdefDecl != null && classdefDecl.name === newName) {
+                emitBindingConflict(
+                    'class_name',
+                    targetUri,
+                    classdefDecl.range,
+                    `Renaming "${oldName}" to "${newName}" collides with class "${newName}" in "${targetUri}".`
+                )
             }
 
             const winningImport = ctx.importTable.getEffectiveExactItems().find(item => item.alias === newName)
@@ -1692,6 +1701,32 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     // file-local helper function defined in the same file produces a MATLAB syntax error.
     {
         const defKeysToCheck = new Set<string>()
+        const checkNestedInsideRenamedFn = (
+            rootFnScope: MatlabFunctionScopeInfo | undefined,
+            fileUri: string
+        ): void => {
+            if (rootFnScope == null) {
+                return
+            }
+            const nestedStack: MatlabFunctionScopeInfo[] = [rootFnScope]
+            while (nestedStack.length > 0) {
+                const curFnScope = nestedStack.pop() as MatlabFunctionScopeInfo
+                const collidingNestedFn = curFnScope.functionScopes.get(newName)
+                if (collidingNestedFn?.functionScopeInfo != null) {
+                    emitBindingConflict(
+                        'nested_function',
+                        fileUri,
+                        collidingNestedFn.functionScopeInfo.declarationNameId.range,
+                        `Renaming "${oldName}" to "${newName}" collides with existing nested function "${newName}" in "${fileUri}".`
+                    )
+                }
+                for (const childFn of curFnScope.functionScopes.values()) {
+                    if (childFn.functionScopeInfo != null) {
+                        nestedStack.push(childFn.functionScopeInfo)
+                    }
+                }
+            }
+        }
         if (target.kind === 'public_function' || target.kind === 'class') {
             defKeysToCheck.add(target.canonicalDefKey)
         } else if (
@@ -1704,6 +1739,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 const declKey = canonicalFileKey(toCanonicalFileUri(decl.uri))
                 if (declKey !== target.canonicalClassDefKey) {
                     defKeysToCheck.add(declKey)
+                } else {
+                    const clsEntry = fileInfoIndex.getEntryByCanonicalKey(declKey)
+                    const clsCodeInfo = clsEntry?.status === 'ok' ? clsEntry.codeInfo : undefined
+                    const inlineMethodScope = clsCodeInfo?.globalScopeInfo.classScope?.functionScopes.get(oldName)?.functionScopeInfo
+                    if (clsEntry != null) {
+                        checkNestedInsideRenamedFn(inlineMethodScope, clsEntry.uri)
+                    }
                 }
             }
         }
@@ -1722,27 +1764,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     `Renaming "${oldName}" to "${newName}" collides with existing local function "${newName}" in "${defEntry.uri}".`
                 )
             }
-            // Also check nested functions inside the renamed primary function or external @Class/<method>.m
-            const primaryFnScope = defCodeInfo.globalScopeInfo.functionScopes.get(oldName)?.functionScopeInfo
-            if (primaryFnScope != null) {
-                const nestedStack: MatlabFunctionScopeInfo[] = [primaryFnScope]
-                while (nestedStack.length > 0) {
-                    const curFnScope = nestedStack.pop() as MatlabFunctionScopeInfo
-                    const collidingNestedFn = curFnScope.functionScopes.get(newName)
-                    if (collidingNestedFn?.functionScopeInfo != null) {
-                        emitBindingConflict(
-                            'local_function',
-                            defEntry.uri,
-                            collidingNestedFn.functionScopeInfo.declarationNameId.range,
-                            `Renaming "${oldName}" to "${newName}" collides with existing nested function "${newName}" in "${defEntry.uri}".`
-                        )
-                    }
-                    for (const childFn of curFnScope.functionScopes.values()) {
-                        if (childFn.functionScopeInfo != null) {
-                            nestedStack.push(childFn.functionScopeInfo)
-                        }
-                    }
-                }
+            // Also check nested functions inside the renamed primary function, external @Class/<method>.m,
+            // or class constructor (when renaming a class).
+            checkNestedInsideRenamedFn(defCodeInfo.globalScopeInfo.functionScopes.get(oldName)?.functionScopeInfo, defEntry.uri)
+            if (target.kind === 'class') {
+                checkNestedInsideRenamedFn(defCodeInfo.globalScopeInfo.classScope?.functionScopes.get(oldName)?.functionScopeInfo, defEntry.uri)
             }
         }
     }

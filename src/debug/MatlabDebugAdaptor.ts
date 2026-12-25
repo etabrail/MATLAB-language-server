@@ -202,16 +202,17 @@ export default class MatlabDebugAdaptor {
         throw new Error('Unimplemented method: sendResponse');
     }
 
-    private async _waitForPendingBreakpointsRequest (): Promise<void> {
+    private async _waitForPendingBreakpointsRequest (): Promise<{ readonly token: ResolvablePromise<void> }> {
         while (this._pendingSetBreakpointPromise !== undefined) {
             await this._pendingSetBreakpointPromise;
         }
         const pending = createResolvablePromise();
         pending.catch(() => {});
         this._pendingSetBreakpointPromise = pending;
+        return { token: pending };
     }
 
-    private async _waitForPendingStackChanges (createNewPendingChange: boolean = true): Promise<void> {
+    private async _waitForPendingStackChanges (createNewPendingChange: boolean = true): Promise<{ readonly token: ResolvablePromise<void> } | undefined> {
         while (this._pendingTemporaryStackChangePromise !== undefined) {
             await this._pendingTemporaryStackChangePromise;
         }
@@ -221,16 +222,26 @@ export default class MatlabDebugAdaptor {
             const pending = createResolvablePromise();
             pending.catch(() => {});
             this._pendingTemporaryStackChangePromise = pending;
+            return { token: pending };
         }
+        return undefined;
     }
 
-    private _clearPendingBreakpointsRequest (): void {
+    private _clearPendingBreakpointsRequest (token?: ResolvablePromise<void>): void {
+        if (token !== undefined && this._pendingSetBreakpointPromise !== token) {
+            token.resolve();
+            return;
+        }
         const oldPromise = this._pendingSetBreakpointPromise;
         this._pendingSetBreakpointPromise = undefined;
         oldPromise?.resolve();
     }
 
-    private _clearPendingStackChanges (): void {
+    private _clearPendingStackChanges (token?: ResolvablePromise<void>): void {
+        if (token !== undefined && this._pendingTemporaryStackChangePromise !== token) {
+            token.resolve();
+            return;
+        }
         const oldPromise = this._pendingTemporaryStackChangePromise;
         this._pendingTemporaryStackChangePromise = undefined;
         oldPromise?.resolve();
@@ -410,8 +421,9 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
+        let bpLockToken: ResolvablePromise<void>;
         try {
-            await this._waitForPendingBreakpointsRequest();
+            bpLockToken = (await this._waitForPendingBreakpointsRequest()).token;
         } catch (e) {
             this.sendResponse(response);
             return;
@@ -480,7 +492,7 @@ export default class MatlabDebugAdaptor {
 
                 let matlabBreakpointInfos: BreakpointInfo[] = [];
                 const listener = this._registerBreakpointChangeListener((changeType, bpInfo) => {
-                    if (changeType === BreakpointChangeType.ADD && bpInfo.filePath === pathToSetOrClear) {
+                    if (changeType === BreakpointChangeType.ADD && bpInfo.filePath === canonicalizedPath) {
                         matlabBreakpointInfos.push(bpInfo);
                     }
                 });
@@ -506,7 +518,7 @@ export default class MatlabDebugAdaptor {
             response.success = false;
         } finally {
             this.sendResponse(response);
-            this._clearPendingBreakpointsRequest();
+            this._clearPendingBreakpointsRequest(bpLockToken);
         }
     }
 
@@ -672,7 +684,7 @@ export default class MatlabDebugAdaptor {
             }
         }
 
-        if (isError(maybeVariableResult)) {
+        if (isError(maybeVariableResult) || !Array.isArray(maybeVariableResult?.result) || maybeVariableResult.result[0] == null) {
             this.sendResponse(response);
             return;
         }
@@ -761,12 +773,12 @@ export default class MatlabDebugAdaptor {
             }
         }
 
-        if (isError(maybeResult)) {
+        if (isError(maybeResult) || !Array.isArray(maybeResult?.result) || typeof maybeResult.result[0] !== 'string') {
             this.sendResponse(response);
             return;
         }
 
-        let result = maybeResult.result[0] as string;
+        let result = maybeResult.result[0];
 
         // eslint-disable-next-line no-control-regex
         result = result.replace(/(\[|\]|\{|\})\x08/g, '');
@@ -831,8 +843,9 @@ export default class MatlabDebugAdaptor {
             return null;
         }
 
+        let lockToken: ResolvablePromise<void> | undefined;
         try {
-            await this._waitForPendingStackChanges();
+            lockToken = (await this._waitForPendingStackChanges())?.token;
         } catch (e) {
             return null;
         }
@@ -840,20 +853,22 @@ export default class MatlabDebugAdaptor {
         try {
             await this._waitForStack();
         } catch (e) {
-            this._clearPendingStackChanges();
+            this._clearPendingStackChanges(lockToken);
             return null;
         }
 
         const movedAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
         if (movedAmount !== 0) {
             try {
-                if (movedAmount > 0) {
-                    await this._mvm.feval('dbup', 0, [movedAmount]);
-                } else {
-                    await this._mvm.feval('dbdown', 0, [-movedAmount]);
+                const moveRes = movedAmount > 0
+                    ? await this._mvm.feval('dbup', 0, [movedAmount])
+                    : await this._mvm.feval('dbdown', 0, [-movedAmount]);
+                if (isError(moveRes)) {
+                    this._clearPendingStackChanges(lockToken);
+                    return null;
                 }
             } catch (e) {
-                this._clearPendingStackChanges();
+                this._clearPendingStackChanges(lockToken);
                 throw e;
             }
         }
@@ -879,7 +894,7 @@ export default class MatlabDebugAdaptor {
                         }
                     }
                 } finally {
-                    this._clearPendingStackChanges();
+                    this._clearPendingStackChanges(lockToken);
                 }
             }
         };
@@ -890,8 +905,9 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
+        let lockToken: ResolvablePromise<void> | undefined;
         try {
-            await this._waitForPendingStackChanges();
+            lockToken = (await this._waitForPendingStackChanges())?.token;
         } catch (e) {
             return;
         }
@@ -910,7 +926,7 @@ export default class MatlabDebugAdaptor {
         } catch (e) {
             // Release pending stack change lock on any wait or feval error
         } finally {
-            this._clearPendingStackChanges();
+            this._clearPendingStackChanges(lockToken);
         }
     }
 
@@ -940,13 +956,14 @@ export default class MatlabDebugAdaptor {
 
         const requestStackHelper = (): void => {
             this._mvm.feval('dbstack', 2, []).then((maybeResult: MatlabData) => {
-                if (isError(maybeResult)) {
-                    console.error(maybeResult.error);
+                if (isError(maybeResult) || !Array.isArray(maybeResult?.result) || typeof maybeResult.result[1] !== 'number') {
+                    if (isError(maybeResult)) {
+                        console.error(maybeResult.error);
+                    }
                     finishStackUpdate();
                     return;
                 }
-                const result = maybeResult.result;
-                this._currentMATLABFrame = result[1];
+                this._currentMATLABFrame = maybeResult.result[1];
 
                 if (this._followUpStackRequested) {
                     this._followUpStackRequested = false;
@@ -955,6 +972,9 @@ export default class MatlabDebugAdaptor {
                     finishStackUpdate();
                 }
             }, (err: MatlabData) => {
+                console.error(err);
+                finishStackUpdate();
+            }).catch((err: unknown) => {
                 console.error(err);
                 finishStackUpdate();
             });

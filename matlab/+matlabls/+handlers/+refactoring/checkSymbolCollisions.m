@@ -43,7 +43,11 @@ function result = checkSymbolCollisions (candidates, contextDirs)
             end
 
             try
-                if ~isempty(targetDir) && isfolder(targetDir)
+                if ~isempty(targetDir)
+                    if ~isfolder(targetDir)
+                        error('matlabls:checkSymbolCollisions:MissingTargetDir', ...
+                            'Target context directory does not exist: %s', targetDir);
+                    end
                     if ~strcmp(currentDir, targetDir)
                         cd(targetDir);
                         currentDir = pwd();

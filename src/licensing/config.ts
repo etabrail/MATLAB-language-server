@@ -19,6 +19,8 @@ export const MWI_LICENSING_SESSION_COOKIE_NAME = 'matlab-licensing-session'
 
 let installPath: string | null = null;
 let matlabVersion: string | null = null;
+let versionLookupGeneration = 0;
+let pendingVersionPromise: Promise<string | null> | null = null;
 export const staticFolderPath: string = path.join(__dirname, 'licensing', 'static')
 
 /**
@@ -26,15 +28,31 @@ export const staticFolderPath: string = path.join(__dirname, 'licensing', 'stati
  * 1) The LSP is initialzed
  * &
  * 2) The installPath setting changes by its config change handler
- * @param path - The MATLAB install path
+ * @param newInstallPath - The MATLAB install path
  */
-export function setInstallPath (path: string): void {
-    installPath = path;
+export function setInstallPath (newInstallPath: string): void {
+    const normalized = newInstallPath.trim();
+    installPath = normalized.length > 0 ? normalized : null;
+    matlabVersion = null;
+    const gen = ++versionLookupGeneration;
 
-    // When installPath changes, update MATLAB version
-    getMatlabVersionFromInstallPath(installPath).then((version) => {
-        matlabVersion = version;
-    }, () => {});
+    if (installPath === null) {
+        pendingVersionPromise = null;
+        return;
+    }
+
+    // When installPath changes, track the in-flight lookup so getMatlabVersion awaits it
+    const lookup = getMatlabVersionFromInstallPath(installPath).then((version) => {
+        if (versionLookupGeneration === gen) {
+            matlabVersion = version;
+        }
+        return version;
+    }, () => null).finally(() => {
+        if (pendingVersionPromise === lookup) {
+            pendingVersionPromise = null;
+        }
+    });
+    pendingVersionPromise = lookup;
 }
 
 /**
@@ -44,6 +62,8 @@ export function setInstallPath (path: string): void {
  * @param version - The MATLAB version to be set
  */
 export function setMatlabVersion (version: string | null): void {
+    versionLookupGeneration++;
+    pendingVersionPromise = null;
     matlabVersion = version
 }
 
@@ -52,10 +72,21 @@ export function setMatlabVersion (version: string | null): void {
  * @returns {Promise<string | null>} The MATLAB version or null if it cannot be determined
  */
 export async function getMatlabVersion (): Promise<string | null> {
+    if (pendingVersionPromise !== null) {
+        await pendingVersionPromise;
+    }
     // If MATLAB version was already determined (either by this function or the setInstallPath function), return it directly.
     if (matlabVersion !== null) {
         return matlabVersion
+    } else if (installPath !== null) {
+        const gen = versionLookupGeneration;
+        const version = await getMatlabVersionFromInstallPath(installPath);
+        if (versionLookupGeneration === gen) {
+            matlabVersion = version;
+        }
+        return version;
     } else {
+        const gen = versionLookupGeneration;
         const matlabExecutableOnPath = await findExecutableOnPath('matlab')
         // If there's no matlab executable on system PATH return null
         if (matlabExecutableOnPath === null) {
@@ -66,8 +97,11 @@ export async function getMatlabVersion (): Promise<string | null> {
         const matlabRoot = path.resolve(absoluteMatlabPath, '..', '..')
 
         // Update matlabVersion variable before returning to avoid recomputation.
-        matlabVersion = await getMatlabVersionFromInstallPath(matlabRoot)
-        return matlabVersion
+        const version = await getMatlabVersionFromInstallPath(matlabRoot)
+        if (versionLookupGeneration === gen) {
+            matlabVersion = version
+        }
+        return version
     }
 }
 

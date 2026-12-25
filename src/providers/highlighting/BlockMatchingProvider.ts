@@ -63,7 +63,10 @@ class BlockMatchingProvider {
         let matchedBlock: Range | undefined
 
         if (isOnStart) {
-            const candidates = definitionBlocks.filter(b => b.start.line === position.line)
+            const candidates = definitionBlocks.filter(b =>
+                b.start.line === position.line &&
+                this.isCharacterAtBlockStart(lineText, character, b.start.character)
+            )
             matchedBlock = candidates.length > 0 ? this.getInnermostBlock(candidates) : undefined
         } else {
             const candidates = definitionBlocks.filter(b =>
@@ -233,6 +236,15 @@ class BlockMatchingProvider {
                 endChar >= ekr.start.character &&
                 endChar <= ekr.end.character
         })
+    }
+
+    /** Checks if the cursor and block-start offset belong to the same start keyword. */
+    private isCharacterAtBlockStart (lineText: string, character: number, startCharacter: number): boolean {
+        const match = this.findKeywordMatchAtPosition(lineText, character, BLOCK_START_PATTERN)
+        if (match == null) {
+            return false
+        }
+        return startCharacter >= match.index && startCharacter <= match.index + match[0].length
     }
 
     /** Checks if the cursor and block-end offset belong to the same `end` keyword. */

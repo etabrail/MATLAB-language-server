@@ -59,9 +59,9 @@ function result = discoverTests(paths, mode)
                 filenames{i} = matlabls.handlers.testing.qualifiedNameToPath(char(suite(i).BaseFolder), parts{1});
             end
 
-            parenIdx = strfind(fullName, '(');
-            if ~isempty(parenIdx)
-                parameterizations{i} = fullName(parenIdx(1)+1:end-1);
+            paramTokens = regexp(fullName, '\(([^)]*)\)', 'tokens');
+            if ~isempty(paramTokens)
+                parameterizations{i} = strjoin(cellfun(@(t) t{1}, paramTokens, 'UniformOutput', false), ', ');
             else
                 parameterizations{i} = '';
             end

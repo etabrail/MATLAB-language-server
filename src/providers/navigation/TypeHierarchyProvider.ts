@@ -352,9 +352,10 @@ function isLeadShadowedByVariableOrLocal (
                 return true
             }
         }
-        // R2019b+: own exact import outranks nested/file-local functions
+        // R2019b+: own exact import outranks nested/file-local functions; pre-R2019b nested functions
+        // do not inherit parent-scope imports.
         const curImports = importChain[i]
-        if (curImports?.getOwnExactByAlias().has(leadName) ?? false) {
+        if ((inheritNestedImports || i === 0) && (curImports?.getOwnExactByAlias().has(leadName) ?? false)) {
             return false
         }
         const nested = cur.functionScopes.get(leadName)

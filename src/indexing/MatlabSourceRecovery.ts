@@ -1010,6 +1010,63 @@ export function readDottedIdentifierAt (
     }
 }
 
+function previousLineEndsWithContinuation (text: string, newlineOffset: number): boolean {
+    let lineEnd = newlineOffset
+    if (lineEnd > 0 && text[lineEnd - 1] === '\r') {
+        lineEnd -= 1
+    }
+    let lineStart = lineEnd
+    while (lineStart > 0 && text[lineStart - 1] !== '\n') {
+        lineStart -= 1
+    }
+    let inDoubleQuote = false
+    let inSingleQuote = false
+    let prevNonSpace = ''
+    for (let i = lineStart; i < lineEnd; i++) {
+        const ch = text[i]
+        if (inDoubleQuote) {
+            if (ch === '"') {
+                if (i + 1 < lineEnd && text[i + 1] === '"') {
+                    i += 1
+                } else {
+                    inDoubleQuote = false
+                }
+            }
+            continue
+        }
+        if (inSingleQuote) {
+            if (ch === '\'') {
+                if (i + 1 < lineEnd && text[i + 1] === '\'') {
+                    i += 1
+                } else {
+                    inSingleQuote = false
+                }
+            }
+            continue
+        }
+        if (ch === '%') {
+            return false
+        }
+        if (ch === '.' && i + 2 < lineEnd && text[i + 1] === '.' && text[i + 2] === '.') {
+            return true
+        }
+        if (ch === '"') {
+            inDoubleQuote = true
+        } else if (ch === '\'') {
+            // Single quote starts a char literal unless acting as transpose after identifier/number/closing delimiter
+            if (!/[A-Za-z0-9_)\]}]/.test(prevNonSpace)) {
+                inSingleQuote = true
+            }
+        }
+        if (!isHorizontalSpace(ch)) {
+            prevNonSpace = ch
+        }
+    }
+    return false
+}
+
+const STATEMENT_PREFIX_KEYWORDS = new Set(['else', 'try', 'otherwise', 'spmd'])
+
 export function isAtStatementStart (text: string, offset: number): boolean {
     let i = offset - 1
     while (i >= 0 && isHorizontalSpace(text[i])) {
@@ -1019,7 +1076,26 @@ export function isAtStatementStart (text: string, offset: number): boolean {
         return true
     }
     const prev = text[i]
-    return prev === '\n' || prev === ';' || prev === ','
+    if (prev === ';' || prev === ',') {
+        return true
+    }
+    if (prev === '\n') {
+        return !previousLineEndsWithContinuation(text, i)
+    }
+    if (/[A-Za-z]/.test(prev)) {
+        let kwStart = i
+        while (kwStart > 0 && /[A-Za-z0-9_]/.test(text[kwStart - 1])) {
+            kwStart -= 1
+        }
+        if (kwStart > 0 && text[kwStart - 1] === '.') {
+            return false
+        }
+        const word = text.slice(kwStart, i + 1)
+        if (STATEMENT_PREFIX_KEYWORDS.has(word)) {
+            return isAtStatementStart(text, kwStart)
+        }
+    }
+    return false
 }
 
 export function readCallArguments (text: string, refStartOffset: number, refEndOffset: number): ParsedCallArgs {

@@ -806,7 +806,7 @@ function findFunctionDeclarationRefsOrDefs (
                     scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex, resolveSourceIndex
                 )
             }
-        } else {
+        } else if (!(scopedId.declaredFunctionScope.functionInfo.isPublic && codeInfo.package.length > 0)) {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, functionParentScopeToFunctionContainer(scopedId.declaredFunctionScope.parentScope),
                 scopedId.id.name, FunctionlikeType.Function, false, sourceIndex, resolveSourceIndex
@@ -987,9 +987,15 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         return FunctionlikeType.Unbound
     }
     const shadowedByGlobalExplicitImport = globalImports.getOwnExactByAlias().has(id.components[0].name)
-    const declarationId: NamedRange | undefined = shadowedByGlobalExplicitImport
+    const globalFnInfo = shadowedByGlobalExplicitImport
         ? undefined
-        : currentScope.functionScopes.get(id.components[0].name)?.functionScopeInfo?.declarationNameId
+        : currentScope.functionScopes.get(id.components[0].name)
+    const declarationId: NamedRange | undefined =
+        globalFnInfo?.functionScopeInfo != null &&
+        !globalFnInfo.isMethod &&
+        !(globalFnInfo.isPublic && codeInfo.package.length > 0)
+            ? globalFnInfo.functionScopeInfo.declarationNameId
+            : undefined
 
     let sweepFunctionlikeType: FunctionlikeType
     let referencedMethodClass: MatlabClassInfo | undefined
@@ -1810,10 +1816,7 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
     if ((tp.type === FunctionlikeType.Function || tp.type === FunctionlikeType.Method) && sourceIndex != null) {
         scopeImports = getScopeImportsForSearch(sourceIndex, scope, parentImports)
         if (tp.type === FunctionlikeType.Function) {
-            if (scopeImports.hasOwnAmbiguity) {
-                return
-            }
-            if (!tp.initialCall && scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
+            if (scopeImports.hasOwnAmbiguity || scopeImports.getOwnExactByAlias().has(idFirstComponentName)) {
                 return
             }
         } else {

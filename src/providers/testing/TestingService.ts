@@ -68,20 +68,29 @@ export default class TestingService {
         let completed = false
 
         let disconnectListener: (() => void) | null = null
+        let drainTimer: ReturnType<typeof setTimeout> | null = null
         const finishRun = (error?: string): void => {
             if (completed) {
                 return
             }
             completed = true
+            if (drainTimer != null) {
+                clearTimeout(drainTimer)
+                drainTimer = null
+            }
             matlabConnection?.unsubscribe(responseSub)
             if (disconnectListener != null) {
                 this.matlabLifecycleManager.eventEmitter?.off('disconnected', disconnectListener)
                 disconnectListener = null
             }
-            NotificationService.sendNotification(Notification.TestRunComplete, {
-                runId: data.runId,
-                ...(error != null ? { error } : {})
-            })
+            try {
+                NotificationService.sendNotification(Notification.TestRunComplete, {
+                    runId: data.runId,
+                    ...(error != null ? { error } : {})
+                })
+            } catch {
+                // Ignore if LSP connection was torn down before deferred drain cleanup fired
+            }
         }
 
         const responseSub = matlabConnection.subscribe(responseChannel, (message) => {
@@ -101,6 +110,18 @@ export default class TestingService {
                 })
             }
         })
+
+        // Wait (bounded) for Faye subscription handshake so fast test suites cannot publish `complete` before active
+        const subPromise = responseSub as unknown as { then?: (onFulfilled: () => void, onRejected: () => void) => unknown }
+        if (typeof subPromise?.then === 'function') {
+            await new Promise<void>(resolve => {
+                const subTimer = setTimeout(resolve, 2000)
+                subPromise.then?.(
+                    () => { clearTimeout(subTimer); resolve() },
+                    () => { clearTimeout(subTimer); resolve() }
+                )
+            })
+        }
 
         disconnectListener = () => {
             finishRun('MATLAB disconnected during test execution')
@@ -129,6 +150,12 @@ export default class TestingService {
                 Logger.error('Error received while running tests:')
                 Logger.error(errorMsg)
                 finishRun(errorMsg)
+            } else if (!completed) {
+                // Guarantee completion & listener cleanup if a fast run's `complete` event was missed
+                drainTimer = setTimeout(() => {
+                    finishRun()
+                }, 1000)
+                drainTimer.unref?.()
             }
         } catch (err) {
             Logger.error('Error caught while running tests:')

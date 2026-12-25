@@ -97,7 +97,6 @@ import {
 import {
     analyzeFileDynamicDispatch,
     analyzeFileMetaClassReferences,
-    BUILTIN_PRIMITIVE_TYPES,
     collectFolderSymbolInventory,
     FileDynamicDispatchAnalysis,
     isPrimitiveTypeProvablyIncompatible,
@@ -1368,6 +1367,15 @@ export type LocalFunctionOrMethodBinding =
  * ambiguous `import` (e.g. dynamic `import(pkg)`, conditional `import`, or `clear import`)
  * prevents definite local/nested binding.
  */
+function isCallableLocallyInFile (
+    fnInfo: MatlabFunctionInfo | undefined,
+    codeInfo: MatlabCodeInfo
+): fnInfo is MatlabFunctionInfo & { readonly functionScopeInfo: MatlabFunctionScopeInfo } {
+    return fnInfo?.functionScopeInfo != null &&
+        !fnInfo.isMethod &&
+        !(fnInfo.isPublic && codeInfo.package.length > 0)
+}
+
 function findLocalFunctionOrMethodBinding (
     name: string,
     firstArgIdName: string | undefined,
@@ -1381,20 +1389,21 @@ function findLocalFunctionOrMethodBinding (
             return null
         }
         const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
+        const callableGlobalFn = isCallableLocallyInFile(globalFn, codeInfo) ? globalFn : undefined
         if (ctx.importTable.hasOwnAmbiguity) {
             return {
                 kind: 'ambiguous_import',
                 reason: ctx.importTable.getScopeImports().ambiguityReasons.join(' ')
             }
         }
-        if (!inheritNestedImports && ctx.importTable.getScopeImports().wildcardPrefixes.length > 0 && globalFn?.functionScopeInfo != null) {
+        if (!inheritNestedImports && ctx.importTable.getScopeImports().wildcardPrefixes.length > 0 && callableGlobalFn != null) {
             return {
                 kind: 'ambiguous_import',
                 reason: `Pre-R2019b wildcard import (${ctx.importTable.getScopeImports().wildcardPrefixes.map(p => `${p}.*`).join(', ')}) outranks local function "${name}".`
             }
         }
-        if (globalFn?.functionScopeInfo != null) {
-            return { kind: 'function', fnInfo: globalFn }
+        if (callableGlobalFn != null) {
+            return { kind: 'function', fnInfo: callableGlobalFn }
         }
         return null
     }
@@ -1412,7 +1421,8 @@ function findLocalFunctionOrMethodBinding (
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
         const fnImports = importChain[i]
-        if (fnImports.getOwnExactByAlias().has(name)) {
+        const importsApplyHere = inheritNestedImports || i === scopeChain.length - 1
+        if (importsApplyHere && fnImports.getOwnExactByAlias().has(name)) {
             if (ambiguousImportReason != null) {
                 return { kind: 'ambiguous_import', reason: ambiguousImportReason }
             }
@@ -1425,7 +1435,7 @@ function findLocalFunctionOrMethodBinding (
         if (!inheritNestedImports && i === scopeChain.length - 1 && fnImports.getScopeImports().wildcardPrefixes.length > 0 && ambiguousImportReason == null) {
             ambiguousImportReason = `Pre-R2019b wildcard import (${fnImports.getScopeImports().wildcardPrefixes.map(p => `${p}.*`).join(', ')}) outranks nested/local function "${name}".`
         }
-        if (fnImports.hasOwnAmbiguity && ambiguousImportReason == null) {
+        if (importsApplyHere && fnImports.hasOwnAmbiguity && ambiguousImportReason == null) {
             ambiguousImportReason = fnImports.getScopeImports().ambiguityReasons.join(' ')
         }
         const nested = fnScope.functionScopes.get(name)
@@ -1445,9 +1455,9 @@ function findLocalFunctionOrMethodBinding (
         }
     }
 
-    // 2. Check global scope functions (primary + local helpers in this file)
+    // 2. Check global scope functions (unpacked primary + local helpers in this file)
     const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
-    if (globalFn?.functionScopeInfo != null) {
+    if (isCallableLocallyInFile(globalFn, codeInfo)) {
         if (ambiguousImportReason != null) {
             return { kind: 'ambiguous_import', reason: ambiguousImportReason }
         }
@@ -2420,7 +2430,7 @@ function isLocallyShadowedBareName (
             return false
         }
         const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
-        if (globalFn?.functionScopeInfo != null) {
+        if (isCallableLocallyInFile(globalFn, codeInfo)) {
             const isTargetSelfPrimary = canonicalFileKey(codeInfo.uri) === targetDefKey && globalFn.isPublic && !globalFn.isMethod
             if (!isTargetSelfPrimary) {
                 return true
@@ -2450,10 +2460,11 @@ function isLocallyShadowedBareName (
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
         const fnImports = importChain[i]
+        const importsApplyHere = inheritNestedImports || i === scopeChain.length - 1
         if (scopeHasVariableBinding(fnScope)) {
             return true
         }
-        if (fnImports.getOwnExactByAlias().has(name)) {
+        if (importsApplyHere && fnImports.getOwnExactByAlias().has(name)) {
             return false
         }
         if (!inheritNestedImports && i === scopeChain.length - 1 && fnImports.getScopeImports().wildcardPrefixes.length > 0) {
@@ -2462,7 +2473,7 @@ function isLocallyShadowedBareName (
         // Record same-scope ambiguity BEFORE checking direct nested functions so
         // `import(pkg)` or `import pkgA.foo` in the same scope as `function foo()` never
         // falsely claims definite local shadowing.
-        if (fnImports.hasOwnAmbiguity) {
+        if (importsApplyHere && fnImports.hasOwnAmbiguity) {
             hasInnerAmbiguousImport = true
         }
         if (fnScope.functionScopes.has(name)) {
@@ -2494,9 +2505,10 @@ function isLocallyShadowedBareName (
     }
 
     // 2. Local helper function in globalScope shadows wildcard imports and external symbols
-    //    (Note: in target's OWN file, the primary public function is NOT shadowing itself!)
+    //    (Note: packaged primary functions and @Class methods are NOT callable by bare name,
+    //    and in target's OWN file, the primary public function is NOT shadowing itself!)
     const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
-    if (globalFn?.functionScopeInfo != null) {
+    if (isCallableLocallyInFile(globalFn, codeInfo)) {
         const isTargetSelfPrimary = canonicalFileKey(codeInfo.uri) === targetDefKey && globalFn.isPublic && !globalFn.isMethod
         if (!isTargetSelfPrimary) {
             return true
@@ -4583,15 +4595,6 @@ async function collectCandidatesForFile (
                     staticInheritance?.inheritingSubclassKeys ?? new Set()
                 )
             }
-            if (resolved.kind === 'not_found' && !propType.includes('.') && BUILTIN_PRIMITIVE_TYPES.has(propType.toLowerCase())) {
-                return isPrimitiveTypeProvablyIncompatible(
-                    propType,
-                    target.canonicalClassDefKey,
-                    target.qualifiedClassName,
-                    staticInheritance?.hierarchy ?? null,
-                    staticInheritance?.inheritingSubclassKeys ?? new Set()
-                )
-            }
             return false
         }
 
@@ -6035,8 +6038,11 @@ async function verifyAndScanEntries (
                 )
                     ? rawHandler
                     : null
+                const guardedEvalMemberName = target.kind === 'test_method'
+                    ? target.name
+                    : (isStaticMethodTarget(target) ? target.memberName : null)
                 const directCallee = handler == null && !evalEnvTainted
-                    ? (target.kind === 'test_method' && new RegExp('\\b' + target.name + '\\b', 'i').test(evalCall.expression)
+                    ? (guardedEvalMemberName != null && new RegExp('\\b' + guardedEvalMemberName + '\\b', 'i').test(evalCall.expression)
                             ? null
                             : capturedDirectCall(evalCall.expression, binding.name))
                     : null
@@ -6153,9 +6159,9 @@ async function verifyAndScanEntries (
                         capturedInvocations.set(key, group)
                         continue
                     }
-                    const matchesTestMethodName = target.kind === 'test_method' &&
-                        candidateCallee.toLowerCase() === target.name.toLowerCase()
-                    if (!matchesTestMethodName && result?.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
+                    const matchesGuardedMemberName = guardedEvalMemberName != null &&
+                        candidateCallee.toLowerCase() === guardedEvalMemberName.toLowerCase()
+                    if (!matchesGuardedMemberName && result?.status === 'resolved' && result.canonicalKey !== binding.canonicalDefKey) {
                         const fn = preparedByKey.get(result.canonicalKey)?.codeInfo.globalScopeInfo.functionScopes.get(resolvedExpr.split('.').pop() ?? resolvedExpr)
                         if (fn?.isPublic === true && !fn.isMethod) continue
                     }
@@ -6179,16 +6185,27 @@ async function verifyAndScanEntries (
             const available = target.kind === 'test_method' ||
                 isInPrivateFolder(binding.defUri) ||
                 activePathDirs?.some(dir => canonicalFileKey(path.join(dir, relative)) === binding.canonicalDefKey) === true
-            const testMethodNameLower = target.kind === 'test_method' ? target.name.toLowerCase() : null
+            const extraSensitiveNamesLower = new Set<string>()
+            if (target.kind === 'test_method') {
+                extraSensitiveNamesLower.add(target.name.toLowerCase())
+            } else if (isStaticMethodTarget(target)) {
+                extraSensitiveNamesLower.add(target.memberName.toLowerCase())
+                for (const clsDesc of staticMatchClasses) {
+                    for (const seg of clsDesc.qualifiedClassName.split('.')) {
+                        extraSensitiveNamesLower.add(seg.toLowerCase())
+                    }
+                }
+            }
             if (available && prep.fixtureRoot != null) {
                 const inventory = await collectFolderSymbolInventory(prep.fixtureRoot, folderInventoryCache)
                 if (inventory != null) {
-                    const partsClean = target.kind === 'test_method'
+                    const partsClean = target.kind === 'test_method' || isStaticMethodTarget(target)
                         ? parts.every(part => !inventory.packageNames.has(part.toLowerCase()) && !inventory.nonPackageSymbols.has(part.toLowerCase()))
                         : (!inventory.packageNames.has(parts[0].toLowerCase()) && !inventory.nonPackageSymbols.has(parts[0].toLowerCase()))
-                    if (partsClean &&
-                        (testMethodNameLower == null ||
-                            (!inventory.nonPackageSymbols.has(testMethodNameLower) && !inventory.packageNames.has(testMethodNameLower)))) {
+                    const extrasClean = Array.from(extraSensitiveNamesLower).every(
+                        name => !inventory.nonPackageSymbols.has(name) && !inventory.packageNames.has(name)
+                    )
+                    if (partsClean && extrasClean) {
                         for (const call of prep.dynamic.cdCalls) verifiedCd.add(call)
                     }
                 }
@@ -6201,8 +6218,9 @@ async function verifyAndScanEntries (
                 const inventory = await collectFolderSymbolInventory(dir, folderInventoryCache)
                 if (inventory == null || parts.some(part => inventory.nonPackageSymbols.has(part.toLowerCase()) ||
                     inventory.packageNames.has(part.toLowerCase())) ||
-                    (testMethodNameLower != null &&
-                        (inventory.nonPackageSymbols.has(testMethodNameLower) || inventory.packageNames.has(testMethodNameLower)))) continue
+                    Array.from(extraSensitiveNamesLower).some(
+                        name => inventory.nonPackageSymbols.has(name) || inventory.packageNames.has(name)
+                    )) continue
                 verifiedCd.add(visit.enter)
                 verifiedCd.add(visit.restore)
             }
@@ -7739,7 +7757,7 @@ export async function runSingleCrossFileReferencesAttempt (
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
             return { kind: 'invalidated', reason: 'Workspace changed while resolving target descriptor.' }
         }
-        return localOutcome(target, snapshot, effectiveEligibleKeys)
+        return localOutcome(target, snapshot, effectiveEligibleKeys, eligible)
     }
 
     if (target.kind === 'local_class') {

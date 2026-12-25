@@ -347,18 +347,20 @@ class CompletionSupportProvider {
         }
 
         // Parse each signature
+        let matchedActiveSignature = false
         signatureData.forEach(sigData => {
             const params: ParameterInformation[] = []
 
-            // Handle function inputs
+            // Handle function inputs (signatures without inputArguments are intentionally omitted)
             const argNames: string[] = []
             const rawInputArguments = sigData.inputArguments
-
             if (rawInputArguments == null) {
                 return
             }
 
             const inputArguments = toArray(rawInputArguments)
+            const emittedIndex = signatureHelp.signatures.length
+            let sigActiveParameter: number | undefined
 
             inputArguments.forEach((inputArg, index) => {
                 let paramDoc = ''
@@ -374,7 +376,12 @@ class CompletionSupportProvider {
 
                 argNames.push(inputArg.name)
                 if (inputArg.status === 'presenting') {
-                    signatureHelp.activeParameter = index
+                    sigActiveParameter = index
+                    if (!matchedActiveSignature) {
+                        signatureHelp.activeSignature = emittedIndex
+                        signatureHelp.activeParameter = index
+                        matchedActiveSignature = true
+                    }
                 }
             })
 
@@ -392,11 +399,15 @@ class CompletionSupportProvider {
             }
 
             const id = `${outStr}${sigData.functionName}(${argStr})`
-            signatureHelp.signatures.push(SignatureInformation.create(
+            const sigInfo = SignatureInformation.create(
                 id,
                 undefined,
                 ...params
-            ))
+            )
+            if (sigActiveParameter !== undefined) {
+                sigInfo.activeParameter = sigActiveParameter
+            }
+            signatureHelp.signatures.push(sigInfo)
         })
 
         return signatureHelp

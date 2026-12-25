@@ -2954,9 +2954,10 @@ async function buildWorkspaceFieldGraphCore (
                         })])]
                     }
                     // Harmless pure MATLAB scalar/validation builtins (e.g. `isstruct(cfg)`, `isscalar(cfg)`, `numel(x)`)
-                    if (HARMLESS_PURE_EXTERNAL_BUILTINS.has(lowerName) ||
+                    const builtinUnshadowed = !fieldCalls.isBuiltinShadowedInWorkspace(sc, lowerName) && !sc.hasWildcardImport
+                    if (builtinUnshadowed && (HARMLESS_PURE_EXTERNAL_BUILTINS.has(lowerName) ||
                         (lowerName === 'repmat' && (argVersions[0]?.size === 0 ||
-                            /^repmat\(\s*\(\s*1\s*:\s*[A-Za-z]\w*\s*\)\s*\.?'\s*,/.test(callExpr.rawText)))) {
+                            /^repmat\(\s*\(\s*1\s*:\s*[A-Za-z]\w*\s*\)\s*\.?'\s*,/.test(callExpr.rawText))))) {
                         return Array.from({ length: outCount }, () => new Set())
                     }
 
@@ -2992,8 +2993,8 @@ async function buildWorkspaceFieldGraphCore (
                     }
 
                     // Independent stateless external constructor allowlist (`jsondecode(fileread(...))`)
-                    // ONLY when NO tracked struct/unknown argument flows in!
-                    if (INDEPENDENT_STATELESS_EXTERNAL_APIS.has(lowerName) && allInputs.size === 0) {
+                    // ONLY when NO tracked struct/unknown argument flows in and not shadowed!
+                    if (builtinUnshadowed && INDEPENDENT_STATELESS_EXTERNAL_APIS.has(lowerName) && allInputs.size === 0) {
                         return Array.from({ length: outCount }, (_, outIdx) => new Set([
                             internUnknown(
                                 `indep_ext|${sc.uri}|${rangeKey(callExpr.range)}|${outIdx}|${callExpr.calleeName}`,

@@ -366,6 +366,15 @@ export async function startServer (): Promise<void> {
             }
         }
 
+        if (ClientCapabilitiesManager.hasWorkspaceFolders()) {
+            initResult.capabilities.workspace = {
+                workspaceFolders: {
+                    supported: true,
+                    changeNotifications: true
+                }
+            }
+        }
+
         if (acceptedProtocol != null) {
             initResult.capabilities.experimental = {
                 [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
@@ -394,6 +403,11 @@ export async function startServer (): Promise<void> {
         ConfigurationManager.addSettingCallback('signIn', handleSignInChanged)
         ConfigurationManager.addSettingCallback('installPath', handleInstallPathSettingChanged)
         ConfigurationManager.addSettingCallback('defaultEditor', configuration => handleDefaultEditorConfigChange(configuration, mvm))
+        ConfigurationManager.addSettingCallback('maxFileSizeForAnalysis', () => {
+            for (const textDocument of documentManager.all()) {
+                documentIndexer.indexDocument(textDocument)
+            }
+        })
 
         const configuration = await ConfigurationManager.getConfiguration()
 

@@ -37,6 +37,7 @@ export default class Licensing {
 
     data: LicensingData = null;
     error: AppError | null = null;
+    private readonly initPromise: Promise<void> = Promise.resolve();
 
     /**
      * Creates an instance of the `Licensing` class.
@@ -53,11 +54,18 @@ export default class Licensing {
         // Create the folder for storing proxy_app_config.json file
         void this.createCachedConfigDirectory()
 
-        // Initialize licensing
-        void this.initializeLicensing()
+        // Initialize licensing and retain the readiness promise for callers
+        this.initPromise = this.initializeLicensing().catch(err => {
+            Logger.error(`Licensing initialization failed: ${String(err)}`)
+        })
 
         // Update static variable to make this object a singleton instance
         Licensing.instance = this;
+    }
+
+    /** Resolves once initial licensing discovery / refresh has settled. */
+    async ready (): Promise<void> {
+        await this.initPromise
     }
 
     /**
@@ -335,9 +343,14 @@ export default class Licensing {
      */
     private setLicensingToNLM (data: any): void {  // eslint-disable-line
         const { connectionString } = data;
+        if (typeof connectionString !== 'string' || connectionString.trim().length === 0) {
+            this.error = new LicensingError('Network License Manager connection string must be non-empty.');
+            return;
+        }
+        this.error = null;
         this.data = {
             type: NLMLicenseType,
-            conn_str: connectionString
+            conn_str: connectionString.trim()
         }
 
         Logger.log('Persisting NLM info.')
@@ -349,6 +362,7 @@ export default class Licensing {
      * @private
      */
     private setLicensingToExistingLicense (): void {
+        this.error = null;
         this.data = {
             type: ExistingLicenseType
         }
@@ -361,6 +375,7 @@ export default class Licensing {
      */
     async updateUserSelectedEntitlementInfo (entitlementId: string): Promise<void> {
         if (this.isMHLMLicensing()) {
+            this.error = null
             const licensingData = this.data as MHLMLicensingData
             licensingData.entitlement_id = entitlementId
             this.data = licensingData

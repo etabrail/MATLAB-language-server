@@ -16,15 +16,8 @@ class Logger {
     private console?: RemoteConsole
 
     constructor () {
-        // Create Log Directory
-        const pid = process.pid
-        this.logDir = path.join(os.tmpdir(), `matlabls_${pid}`)
-        if (fs.existsSync(this.logDir)) {
-            let i = 1
-            while (fs.existsSync(`${this.logDir}_${i}`)) { i++ }
-            this.logDir = `${this.logDir}_${i}`
-        }
-        fs.mkdirSync(this.logDir)
+        // Create user-private Log Directory atomically (0o700, unpredictable name)
+        this.logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'matlabls_'))
 
         // Get name of log file
         this.languageServerLogFile = path.join(this.logDir, SERVER_LOG)
