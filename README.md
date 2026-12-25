@@ -1,64 +1,74 @@
 # MATLAB language server
 [![Open in MATLAB Online](https://www.mathworks.com/images/responsive/global/open-in-matlab-online.svg)](https://matlab.mathworks.com/open/github/v1?repo=mathworks/MATLAB-language-server)
 
-MATLAB&reg; language server implements the Microsoft&reg; [Language Server Protocol](https://github.com/Microsoft/language-server-protocol) for the MATLAB language.
+MATLAB&reg; language server implements the Microsoft&reg; [Language Server Protocol](https://github.com/Microsoft/language-server-protocol) (LSP 3.17) for the MATLAB language. This maintained fork extends the upstream MathWorks server with **MATLAB Analysis Protocol v55** (`experimental.matlabAnalysisProtocol`) for source-revision-verified semantic navigation, cross-file struct dataflow analysis, transactional refactoring, and static test-impact selection in paired clients such as [Serena](https://github.com/etabrail/serena).
 
 MATLAB language server requires MATLAB version R2021b or later and Node.js version 26.0.0 or later (`node >= 26.0.0`). Older Node.js releases are not supported and the server exits at startup when run on them. Run the language server only in trusted workspaces.
 
-## Features Implemented
-MATLAB language server implements several Language Server Protocol features and their related services:
-* Code diagnostics — [publishDiagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_publishDiagnostics)
-* Quick fixes — [codeActionProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_codeAction)
-* Document formatting — [documentFormattingProvider](https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_formatting)
-* Document range formatting - [documentRangeFormattingProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_rangeFormatting)
+## Standard LSP Features Implemented
+Standard LSP clients can connect without negotiating the custom analysis protocol and use the server's LSP 3.17 features:
+* Code diagnostics (pull & push) — [textDocument/diagnostic](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_pullDiagnostics), [publishDiagnostics](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_publishDiagnostics)
+* Quick fixes & code actions — [codeActionProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_codeAction)
+* Document & range formatting — [documentFormattingProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_formatting), [documentRangeFormattingProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_rangeFormatting)
+* Hover documentation — [hoverProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_hover)
 * Code completions — [completionProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_completion)
-* Function signature help — [signatureHelpProvider](https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_signatureHelp)
-* Go to definition — [definitionProvider](https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_definition)
-* Go to references — [referencesProvider](https://microsoft.github.io/language-server-protocol/specifications/specification-current/#textDocument_references)
-* Document symbols — [documentSymbolProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_documentSymbol)
-* Symbol rename - [renameProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_rename)
-* Code folding - [foldingRangeProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_foldingRange)
-* Document highlights - [highlightSymbolProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_documentHighlight)
-* Semantic tokens - [semanticTokensProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_semanticTokens)
+* Function signature help — [signatureHelpProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_signatureHelp)
+* Go to definition — [definitionProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_definition)
+* Go to implementation — [implementationProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_implementation)
+* Go to references — [referencesProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_references)
+* Type hierarchy — [typeHierarchyProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_prepareTypeHierarchy)
+* Hierarchical document symbols & workspace symbols — [documentSymbolProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_documentSymbol), [workspaceSymbolProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspace_symbol)
+* Symbol rename — [renameProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_rename) (advertised when the client supports `workspace.workspaceEdit.documentChanges`)
+* Code folding — [foldingRangeProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_foldingRange)
+* Document highlights — [documentHighlightProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_documentHighlight)
+* Semantic tokens — [semanticTokensProvider](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_semanticTokens)
+
+## MATLAB Analysis Protocol v55 (Paired Clients)
+Clients that negotiate `experimental.matlabAnalysisProtocol: { "version": 55 }` during LSP `initialize` gain access to source-revision-verified (`textUtf8Sha256` / `rawByteSha256`) custom endpoints with explicit completeness coverage:
+* **Authoritative symbol catalog (`matlab/querySymbols`):** Logical and physical symbol trees supporting `+package` and `@Class` dotted selectors, coverage diagnostics, and cooperative LSP cancellation (`$/cancelRequest`).
+* **Source-bound navigation (`matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`, `matlab/resolveOutgoingCalls`):** Reference role classification (`declaration`, `identifier`, `import`, `metaclass`, `string_dispatch`, `run_script`), `arguments (Output)` return-type inference, structured ambiguity/unresolved evidence, and verified external targets (`file`, `metadata`, `builtin`).
+* **Cross-file struct dataflow (`matlab/fieldPathUsagesWithStatus`, `matlab/structShapeWithStatus`):** Traces producers, readers, and `isfield` checks across functions, `arguments` Name-Value blocks, and persistent caches with snapshot-keyed caching.
+* **Transactional refactoring (`matlab/planMutation`, `matlab/validatePlanFreshness`, `matlab/syncAfterWorkspaceMutation`):** Plans renames (including primary-function files and `@Class` folders) and safe deletions with MATLAB shadowing/collision detection and TOCTOU resource-inventory verification.
+* **Static test-impact selection (`matlab/resolveTestImpact`):** Server-owned classification of `matlab.unittest.TestCase` / `perftest` / `uitest` classes and `functiontests` suites with bounded reverse caller/subtype traversal, without executing user tests inside the LSP MVM.
+
+See [docs/matlab-analysis-protocol.md](docs/matlab-analysis-protocol.md) for the complete protocol v55 specification.
+
+## Building & Verification
+```bash
+npm ci
+npm run package
+```
+
+`npm run package` emits the production bundle at `out/index.js` (which runs alongside this repository's `matlab/` helper directory and `node_modules/`).
+
+To run lint, type checks, unit tests, and the live bundle handshake check:
+
+```bash
+npm run lint
+npm run test-compile
+npm test
+node build/checkBundle.cjs --live
+```
+
+### Pairing with Serena
+Configure the built server entry script in Serena's global `~/.serena/serena_config.yml`:
+
+```yaml
+ls_specific_settings:
+  matlab:
+    server_script: /absolute/path/to/MATLAB-language-server/out/index.js
+    index_workspace: true
+```
+
+Both Serena and this server enforce exact protocol version matching (`v55`). Update and rebuild both checkouts together when upgrading protocol versions.
 
 ## Clients
-MATLAB language server supports these editors by installing the corresponding extension:
-* Emacs - [Emacs-MATLAB-Mode](https://github.com/mathworks/Emacs-MATLAB-Mode)
-* Neovim - [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig)
-* Visual Studio&reg; Code - [MATLAB extension for Visual Studio Code](https://github.com/mathworks/MATLAB-extension-for-vscode)
-* Zed - [MATLAB support for Zed](https://github.com/zed-extensions/matlab)
+MATLAB language server supports these editors and agent clients:
+* Serena — [etabrail/serena](https://github.com/etabrail/serena) (paired Analysis Protocol v55 client for LLM coding agents)
+* Emacs — [Emacs-MATLAB-Mode](https://github.com/mathworks/Emacs-MATLAB-Mode)
+* Neovim — [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig)
+* Visual Studio&reg; Code — [MATLAB extension for Visual Studio Code](https://github.com/mathworks/MATLAB-extension-for-vscode)
+* Zed — [MATLAB support for Zed](https://github.com/zed-extensions/matlab)
 
 ## Release Notes
-
-### 1.3.0
-Release date: 2024-12-18
-
-Notice:
-* The MATLAB language server no longer supports MATLAB R2021a. To make use of the advanced features of the extension or run and debug MATLAB code, you must have MATLAB R2021b or later installed.
-
-Added:
-* Debugging support
-* Include snippets defined within MATLAB (requires MATLAB R2025a or later)
-
-Fixed:
-* Use default values when settings are missing from configuration
-
-### 1.2.0
-Release date: 2024-03-05
-
-Added:
-* Code execution support
-
-Fixed:
-* Prevent responses from MATLAB being intercepted by the incorrect request callback
-* Fixed linting diagnostic suppression with MATLAB R2024a 
-
-### 1.1.0
-Release date: 2023-05-12
-
-* Add support for documentSymbol (outline).
-
-### 1.0.0
-Release date: 2023-04-26
-
-* Initial release.
+See [CHANGELOG.md](CHANGELOG.md) for full release notes and MATLAB Analysis Protocol version history.
