@@ -140,7 +140,6 @@ export interface TransitiveSubclassesResult {
 interface TrackedUnresolvedSuperclass {
     readonly info: UnresolvedSuperclassInfo
     readonly subclassKey: string
-    readonly kind: 'not_found' | 'error' | 'failed_file'
 }
 
 export interface ClassHierarchyDependencies {
@@ -736,7 +735,7 @@ export class ClassHierarchyIndex {
         const rootNode = this.getNode(rootKey)
         const result: UnresolvedSuperclassInfo[] = []
         for (const item of this.trackedUnresolvedSuperclasses) {
-            const isGlobalRisk = item.kind === 'error' || item.kind === 'failed_file'
+            const isGlobalRisk = item.info.cause !== 'not_found'
             const isReachableSubclass = item.subclassKey === rootKey || reachableSubclassKeys.has(item.subclassKey)
             const matchesRootName = rootNode != null && (
                 item.info.superclassName === rootNode.qualifiedName ||
@@ -1110,6 +1109,14 @@ export async function buildClassHierarchyIndex (
     const forwardEdgesByChild = new Map<string, ClassInheritanceEdge[]>()
     const reverseEdgesByParent = new Map<string, ClassInheritanceEdge[]>()
     const trackedUnresolvedSuperclasses: TrackedUnresolvedSuperclass[] = []
+    const seenUnresolvedKeys = new Set<string>()
+    const recordUnresolvedSuperclass = (subclassKey: string, info: UnresolvedSuperclassInfo): void => {
+        const dedupKey = JSON.stringify([subclassKey, canonicalFileKey(info.subclassUri), info.subclassName, info.superclassName, info.cause])
+        if (!seenUnresolvedKeys.has(dedupKey)) {
+            seenUnresolvedKeys.add(dedupKey)
+            trackedUnresolvedSuperclasses.push({ subclassKey, info })
+        }
+    }
 
     const addEdge = (edge: ClassInheritanceEdge): void => {
         let fwd = forwardEdgesByChild.get(edge.childKey)
@@ -1325,15 +1332,11 @@ export async function buildClassHierarchyIndex (
                         }
                         const ancEntry = readEntryByKey(ancPathRes.canonicalKey)
                         if (ancEntry != null && ancEntry.status !== 'ok') {
-                            trackedUnresolvedSuperclasses.push({
-                                subclassKey: curExt.canonicalKey,
-                                kind: 'failed_file',
-                                info: {
-                                    subclassUri: contextUri,
-                                    subclassName: curExt.qualifiedName,
-                                    superclassName: directParentName,
-                                    cause: 'failed_file'
-                                }
+                            recordUnresolvedSuperclass(curExt.canonicalKey, {
+                                subclassUri: contextUri,
+                                subclassName: curExt.qualifiedName,
+                                superclassName: directParentName,
+                                cause: 'failed_file'
                             })
                             continue
                         }
@@ -1376,15 +1379,11 @@ export async function buildClassHierarchyIndex (
                         legality: 'unknown',
                         reason: unresolvedReason
                     })
-                    trackedUnresolvedSuperclasses.push({
-                        subclassKey: curExt.canonicalKey,
-                        kind: parentMetaRes.status === 'error' ? 'error' : 'not_found',
-                        info: {
-                            subclassUri: contextUri,
-                            subclassName: curExt.qualifiedName,
-                            superclassName: directParentName,
-                            cause: parentMetaRes.status === 'error' ? 'metadata_error' : 'not_found'
-                        }
+                    recordUnresolvedSuperclass(curExt.canonicalKey, {
+                        subclassUri: contextUri,
+                        subclassName: curExt.qualifiedName,
+                        superclassName: directParentName,
+                        cause: parentMetaRes.status === 'error' ? 'metadata_error' : 'not_found'
                     })
                 }
             }
@@ -1419,15 +1418,11 @@ export async function buildClassHierarchyIndex (
                 // If the resolved file is in the index with non-ok status, record unresolved superclass
                 const resolvedEntry = readEntryByKey(pathRes.canonicalKey)
                 if (resolvedEntry != null && resolvedEntry.status !== 'ok') {
-                    trackedUnresolvedSuperclasses.push({
-                        subclassKey: childNode.canonicalKey,
-                        kind: 'failed_file',
-                        info: {
-                            subclassUri: childNode.defUri,
-                            subclassName: childNode.qualifiedName,
-                            superclassName: baseName,
-                            cause: 'failed_file'
-                        }
+                    recordUnresolvedSuperclass(childNode.canonicalKey, {
+                        subclassUri: childNode.defUri,
+                        subclassName: childNode.qualifiedName,
+                        superclassName: baseName,
+                        cause: 'failed_file'
                     })
                     continue
                 }
@@ -1460,26 +1455,18 @@ export async function buildClassHierarchyIndex (
                     continue
                 }
 
-                trackedUnresolvedSuperclasses.push({
-                    subclassKey: childNode.canonicalKey,
-                    kind: metaRes.status === 'error' ? 'error' : 'not_found',
-                    info: {
-                        subclassUri: childNode.defUri,
-                        subclassName: childNode.qualifiedName,
-                        superclassName: baseName,
-                        cause: metaRes.status === 'error' ? 'metadata_error' : 'not_found'
-                    }
+                recordUnresolvedSuperclass(childNode.canonicalKey, {
+                    subclassUri: childNode.defUri,
+                    subclassName: childNode.qualifiedName,
+                    superclassName: baseName,
+                    cause: metaRes.status === 'error' ? 'metadata_error' : 'not_found'
                 })
             } else {
-                trackedUnresolvedSuperclasses.push({
-                    subclassKey: childNode.canonicalKey,
-                    kind: 'error',
-                    info: {
-                        subclassUri: childNode.defUri,
-                        subclassName: childNode.qualifiedName,
-                        superclassName: baseName,
-                        cause: 'metadata_unavailable'
-                    }
+                recordUnresolvedSuperclass(childNode.canonicalKey, {
+                    subclassUri: childNode.defUri,
+                    subclassName: childNode.qualifiedName,
+                    superclassName: baseName,
+                    cause: 'metadata_unavailable'
                 })
             }
         }

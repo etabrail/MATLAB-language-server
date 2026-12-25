@@ -3943,8 +3943,7 @@ describe('FieldPathEngine (Wave 9b Struct Shape & Precision Upgrades)', () => {
     })
 
     for (const [mode, levels] of [['branches', 8], ['chain', 6]] as const) {
-        it(`keeps both produced fields through a deep graph of ${mode}`, async function () {
-            this.timeout(10000)
+        it(`keeps both produced fields through a deep graph of ${mode}`, async () => {
             const lines = [
                 'function result = transform()',
                 "state = struct('signal', 1, 'label', 2);",

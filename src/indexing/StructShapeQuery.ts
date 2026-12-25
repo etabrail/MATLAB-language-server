@@ -40,6 +40,7 @@ import {
     unknownOriginUnresolvedKind,
     popActiveNode,
     rangeSpanSize,
+    VersionPathStack,
     VersionGraph,
     RecursiveVisit,
     makeUnsupportedResult
@@ -140,152 +141,153 @@ function hasTransitiveStructProvenanceAt (
     graph: VersionGraph,
     vs: VersionSet,
     prefix: readonly string[] = [],
-    seen: Set<string> = new Set(),
-    activeNodeCounts: Map<string, number> = new Map(),
-    frame: SubstFrame | null = null
+    initialFrame: SubstFrame | null = null,
+    provenFalseMemo?: Set<string>
 ): boolean {
     if (prefix.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
         return true
     }
-    const pKey = pathToKey(prefix)
-    const frameKey = frame == null ? '' : frame.chainKey
-    for (const id of vs) {
-        const activeKey = frameKey.length === 0 ? id : `${id}|${frameKey}`
-        const visitKey = `${activeKey}|${pKey}`
-        if (seen.has(visitKey)) {
+    if (vs.size === 0) {
+        return false
+    }
+    const stack = new VersionPathStack()
+    const seen = new Set<string>()
+    stack.push(vs, prefix, false, initialFrame)
+    for (let step = stack.pop(); step != null; step = stack.pop()) {
+        if ('completedKey' in step) {
             continue
         }
-        const curStack = activeNodeCounts.get(activeKey) ?? 0
-        if (curStack >= MAX_SAME_NODE_ACTIVE_STACK) {
+        const { id, path, frame } = step
+        if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH) {
+            return true
+        }
+        const frameKey = frame == null ? '' : frame.chainKey
+        const activeKey = frameKey.length === 0 ? id : `${id}|${frameKey}`
+        const visitKey = `${activeKey}|${pathToKey(path)}`
+        if (seen.has(visitKey) || provenFalseMemo?.has(visitKey) === true) {
+            continue
+        }
+        if (!stack.enter(id, visitKey, frame)) {
             return true
         }
         seen.add(visitKey)
         const defRes = graph.resolveParamDefaultInFrame(id, frame)
         if (defRes != null) {
-            activeNodeCounts.set(activeKey, curStack + 1)
-            try {
-                if (hasTransitiveStructProvenanceAt(graph, defRes.versions, prefix, seen, activeNodeCounts, defRes.nextFrame)) {
-                    return true
-                }
-            } finally {
-                popActiveNode(activeNodeCounts, activeKey, curStack)
-            }
+            stack.push(defRes.versions, path, false, defRes.nextFrame)
             continue
         }
         const node = graph.nodes.get(id)
         if (node == null) {
             continue
         }
-        activeNodeCounts.set(activeKey, curStack + 1)
-        let found = false
-        try {
-            switch (node.kind) {
-                case 'struct_literal':
-                    if (prefix.length === 0) {
-                        found = true
-                    } else {
-                        const child = node.fields.get(prefix[0])
-                        if (child != null && child.size > 0 && hasTransitiveStructProvenanceAt(graph, child, prefix.slice(1), seen, activeNodeCounts, frame)) {
-                            found = true
-                        }
+        switch (node.kind) {
+            case 'struct_literal':
+                if (path.length === 0) {
+                    return true
+                } else {
+                    const child = node.fields.get(path[0])
+                    if (child != null && child.size > 0) {
+                        stack.push(child, path.slice(1), false, frame)
                     }
-                    break
-                case 'write':
-                    if (prefix.length === 0) {
-                        found = true
-                    } else if (pathsEqual(node.path, prefix)) {
-                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, [], seen, activeNodeCounts, frame)
-                    } else if (isPathPrefix(node.path, prefix)) {
-                        found = hasTransitiveStructProvenanceAt(graph, node.rhs, prefix.slice(node.path.length), seen, activeNodeCounts, frame)
-                    } else if (isPathPrefix(prefix, node.path)) {
-                        found = true
-                    } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts, frame)
-                    }
-                    break
-                case 'kill':
-                    if (prefix.length === 0) {
-                        found = true
-                    } else if (isPathPrefix(node.path, prefix)) {
-                        found = false
-                    } else if (isPathPrefix(prefix, node.path)) {
-                        found = true
-                    } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts, frame)
-                    }
-                    break
-                case 'merge':
-                    if (prefix.length === 0) {
-                        found = true
-                    } else {
-                        found =
-                            hasTransitiveStructProvenanceAt(graph, node.dst, prefix, seen, activeNodeCounts, frame) ||
-                            hasTransitiveStructProvenanceAt(graph, node.src, prefix, seen, activeNodeCounts, frame)
-                    }
-                    break
-                case 'dynamic_write':
-                case 'dynamic_kill':
-                    if (prefix.length === 0 || pathScopeOverlaps(node.pathScope, prefix)) {
-                        found = true
-                    } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.prev, prefix, seen, activeNodeCounts, frame)
-                    }
-                    break
-                case 'dynamic_project':
-                    found = true
-                    break
-                case 'copy':
-                    found = hasTransitiveStructProvenanceAt(graph, node.from, prefix, seen, activeNodeCounts, frame)
-                    break
-                case 'project':
-                    found = hasTransitiveStructProvenanceAt(graph, node.base, [...node.prefix, ...prefix], seen, activeNodeCounts, frame)
-                    break
-                case 'call_return':
-                    if (node.lazyBinding != null) {
-                        if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
-                            found = true
-                        } else {
-                            found = hasTransitiveStructProvenanceAt(graph, node.body, prefix, seen, activeNodeCounts, pushSubstFrame(frame, node.lazyBinding))
-                        }
-                    } else {
-                        found = hasTransitiveStructProvenanceAt(graph, node.body, prefix, seen, activeNodeCounts, frame)
-                    }
-                    break
-                case 'branch_join':
-                    found = node.branches.some(br => hasTransitiveStructProvenanceAt(graph, br, prefix, seen, activeNodeCounts, frame))
-                    break
-                case 'persistent':
-                    found = node.mode === 'mutated' || hasTransitiveStructProvenanceAt(graph, node.init, prefix, seen, activeNodeCounts, null)
-                    break
-                case 'param': {
-                    const pRes = graph.resolveParamInFrame(node, frame)
-                    if (pRes.kind === 'supplied') {
-                        found = hasTransitiveStructProvenanceAt(graph, pRes.versions, prefix, seen, activeNodeCounts, pRes.nextFrame)
-                    } else if (pRes.kind === 'omitted') {
-                        found = false
-                    } else {
-                        const incoming = graph.paramIncomingArgs.get(id)
-                        if (incoming != null && incoming.size > 0) {
-                            found = hasTransitiveStructProvenanceAt(graph, incoming, prefix, seen, activeNodeCounts, null)
-                        }
-                    }
-                    break
                 }
-                case 'unknown': {
-                    const slotRes = graph.resolveCellSlotInFrame(node, frame)
-                    if (slotRes != null) {
-                        found = hasTransitiveStructProvenanceAt(graph, slotRes.versions, prefix, seen, activeNodeCounts, slotRes.frame)
-                    } else if (node.originClass === 'aggregate_element' || node.originClass === 'dependent_external_api') {
-                        found = hasTransitiveStructProvenanceAt(graph, node.inputVersions, prefix, seen, activeNodeCounts, frame)
-                    }
-                    break
+                break
+            case 'write':
+                if (path.length === 0) {
+                    return true
+                } else if (pathsEqual(node.path, path)) {
+                    stack.push(node.rhs, [], false, frame)
+                } else if (isPathPrefix(node.path, path)) {
+                    stack.push(node.rhs, path.slice(node.path.length), false, frame)
+                } else if (isPathPrefix(path, node.path)) {
+                    return true
+                } else {
+                    stack.push(node.prev, path, false, frame)
                 }
+                break
+            case 'kill':
+                if (path.length === 0) {
+                    return true
+                } else if (isPathPrefix(node.path, path)) {
+                    break
+                } else if (isPathPrefix(path, node.path)) {
+                    return true
+                } else {
+                    stack.push(node.prev, path, false, frame)
+                }
+                break
+            case 'merge':
+                if (path.length === 0) {
+                    return true
+                } else {
+                    stack.push(node.src, path, false, frame)
+                    stack.push(node.dst, path, false, frame)
+                }
+                break
+            case 'dynamic_write':
+            case 'dynamic_kill':
+                if (path.length === 0 || pathScopeOverlaps(node.pathScope, path)) {
+                    return true
+                } else {
+                    stack.push(node.prev, path, false, frame)
+                }
+                break
+            case 'dynamic_project':
+                return true
+            case 'copy':
+                stack.push(node.from, path, false, frame)
+                break
+            case 'project':
+                stack.push(node.base, [...node.prefix, ...path], false, frame)
+                break
+            case 'call_return':
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) {
+                        return true
+                    }
+                    stack.push(node.body, path, false, pushSubstFrame(frame, node.lazyBinding))
+                } else {
+                    stack.push(node.body, path, false, frame)
+                }
+                break
+            case 'branch_join':
+                for (let i = node.branches.length - 1; i >= 0; i--) {
+                    stack.push(node.branches[i], path, false, frame)
+                }
+                break
+            case 'persistent':
+                if (node.mode === 'mutated') {
+                    return true
+                }
+                stack.push(node.init, path, false, null)
+                break
+            case 'param': {
+                const pRes = graph.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    stack.push(pRes.versions, path, false, pRes.nextFrame)
+                } else if (pRes.kind !== 'omitted') {
+                    const incoming = graph.paramIncomingArgs.get(id)
+                    if (incoming != null && incoming.size > 0) {
+                        stack.push(incoming, path, false, null)
+                    }
+                }
+                break
             }
-        } finally {
-            popActiveNode(activeNodeCounts, activeKey, curStack)
+            case 'unknown': {
+                const slotRes = graph.resolveCellSlotInFrame(node, frame)
+                if (slotRes != null) {
+                    stack.push(slotRes.versions, path, false, slotRes.frame)
+                } else if (node.originClass === 'aggregate_element' || node.originClass === 'dependent_external_api') {
+                    stack.push(node.inputVersions, path, false, frame)
+                }
+                break
+            }
         }
-        if (found) {
-            return true
+    }
+    if (provenFalseMemo != null) {
+        // Reaching the end without returning true means every visited state's
+        // reachable subgraph is closed and free of struct provenance.
+        for (const key of seen) {
+            provenFalseMemo.add(key)
         }
     }
     return false
@@ -1850,7 +1852,8 @@ export async function describeStructShapeFromGraph (
     // ========================================================================
     // Step 2: Non-Struct / Scalar-Leaf Guard (on Projected Version!)
     // ========================================================================
-    const hasStructProv = hasTransitiveStructProvenanceAt(graph, projBase, projPrefix)
+    const structProvenanceFalseMemo = new Set<string>()
+    const hasStructProv = hasTransitiveStructProvenanceAt(graph, projBase, projPrefix, null, structProvenanceFalseMemo)
     const hasProjStructTaint = selected.prefixPath.length === 0 && hasStructSpecificNodeTaint(graph, selected.versions, selected.scopeKey)
     if (!hasStructProv && !hasProjStructTaint && consumedTree.size === 0 && !sawStructTaintInForward) {
         return makeUnsupportedResult(
@@ -1879,7 +1882,7 @@ export async function describeStructShapeFromGraph (
         if (valVs.size === 0) {
             return false
         }
-        if (hasTransitiveStructProvenanceAt(graph, valVs, [], new Set(), new Map(), frame)) {
+        if (hasTransitiveStructProvenanceAt(graph, valVs, [], frame, structProvenanceFalseMemo)) {
             return true
         }
         if (hasStructSpecificNodeTaint(graph, valVs, selected.scopeKey)) {

@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import type { Range } from 'vscode-languageserver'
+import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 
 export type UsageDimension = 'producer' | 'reader' | 'existence_check'
 
@@ -63,7 +64,7 @@ export class FieldCandidates {
 
     add (candidate: FieldPathUnresolvedCandidate, origin: Entry['origin'] = 'direct'): void {
         const { uri, kind, category, range: { start, end }, expression } = candidate
-        const key = JSON.stringify([uri, kind, category, start.line, start.character, end.line, end.character, expression])
+        const key = JSON.stringify([canonicalFileKey(uri), kind, category, start.line, start.character, end.line, end.character, expression])
         this.insert(key, { candidate, origin })
     }
 

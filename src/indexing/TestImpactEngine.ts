@@ -449,7 +449,7 @@ async function runSingleTestImpactAttempt (
     const addGap = (gap: PendingGap): void => {
         const anchorKey = gap.seedIndex != null
             ? `seed:${gap.seedIndex}`
-            : (gap.entity != null ? `ent:${gap.entity.key}` : (gap.uri != null ? `uri:${toCanonicalFileUri(gap.uri)}` : 'none'))
+            : (gap.entity != null ? `ent:${gap.entity.key}` : (gap.uri != null ? `uri:${canonicalFileKey(gap.uri)}` : 'none'))
         const dedupKey = `${gap.stage}|${gap.code}|${anchorKey}`
         if (!seenGapKeys.has(dedupKey)) {
             seenGapKeys.add(dedupKey)

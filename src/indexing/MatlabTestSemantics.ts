@@ -355,7 +355,7 @@ export function collectTransitiveAncestors (
                 const scopedEdge: AncestorUnknownEdge = parentNode?.kind === 'workspace'
                     ? { uri: parentNode.defUri }
                     : (curNode?.kind === 'workspace' ? { uri: curNode.defUri } : {})
-                const edgeKey = scopedEdge.uri ?? ''
+                const edgeKey = scopedEdge.uri != null ? canonicalFileKey(scopedEdge.uri) : ''
                 if (!seenUnknownEdgeKeys.has(edgeKey)) {
                     seenUnknownEdgeKeys.add(edgeKey)
                     unknownEdges.push(scopedEdge)

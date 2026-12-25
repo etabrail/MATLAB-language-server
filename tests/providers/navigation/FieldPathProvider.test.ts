@@ -9,6 +9,7 @@ import {
     LSPErrorCodes,
     ResponseError
 } from 'vscode-languageserver'
+import { FieldCandidates } from '../../../src/indexing/FieldCandidates'
 import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 import {
     buildFunctionCodeInfo,
@@ -381,6 +382,29 @@ describe('FieldPathProvider (Wave 9a)', () => {
         assert.deepStrictEqual(new Set([first.category, second.category]), new Set(['reader', 'existence_check']))
         assert.strictEqual('reason' in first, false)
         assert.strictEqual('reason' in second, false)
+    })
+
+    it('deduplicates FieldCandidates structurally independent of prose reason and preserves direct precedence', () => {
+        const cands = new FieldCandidates()
+        const range = { start: { line: 2, character: 4 }, end: { line: 2, character: 12 } }
+        cands.add({
+            uri: 'file:///repo/build.m',
+            range,
+            expression: 'cfg.(k)',
+            category: 'reader',
+            kind: 'dynamic_field_access',
+            reason: 'Unlinked prose one.'
+        }, 'unlinked')
+        cands.add({
+            uri: 'file:///repo/build.m',
+            range,
+            expression: 'cfg.(k)',
+            category: 'reader',
+            kind: 'dynamic_field_access',
+            reason: 'Direct prose two.'
+        }, 'direct')
+        assert.strictEqual(cands.size, 1)
+        assert.deepStrictEqual(cands.breakdown(), { 'direct/reader/dynamic_field_access': 1 })
     })
 
     it('excludes a helper without committed evidence and preserves verified locations', async () => {
