@@ -2,7 +2,7 @@
 
 import * as crypto from 'crypto'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
-import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
+import type { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import MatlabNavigationSession, { NavigationSessionDependencies } from '../../src/indexing/MatlabNavigationSession'
 import { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
 import FieldPathProvider, { FieldPathProviderDependencies } from '../../src/providers/navigation/FieldPathProvider'
@@ -161,5 +161,3 @@ export function createTestFieldProvider (
     } as unknown as NavigationSessionDependencies)
     return new FieldPathProvider({ ...deps, navigation })
 }
-
-export type { FileInfoIndex }

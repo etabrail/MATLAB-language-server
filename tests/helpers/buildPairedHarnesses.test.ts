@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import { spawnSync } from 'child_process'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -61,6 +62,24 @@ describe('buildPairedHarnesses', () => {
                 false,
                 'symbols.cjs must stay isolated from other stdio harnesses'
             )
+        } finally {
+            fs.rmSync(outDir, { recursive: true, force: true })
+        }
+    })
+
+    it('supports --metafile via CLI and rejects unknown flags', () => {
+        const builder = path.resolve(__dirname, '../../build/buildPairedHarnesses.cjs')
+        const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'matlab-paired-harnesses-cli-'))
+        try {
+            const bad = spawnSync(process.execPath, [builder, outDir, '--bogus'], { encoding: 'utf8' })
+            assert.notStrictEqual(bad.status, 0)
+            assert.match(bad.stderr, /Unknown option: --bogus/)
+
+            const ok = spawnSync(process.execPath, [builder, outDir, '--metafile'], { encoding: 'utf8' })
+            assert.strictEqual(ok.status, 0, ok.stderr)
+            const summary = JSON.parse(ok.stdout) as Record<string, { outfile: string, inputs: string[] }>
+            assert.deepStrictEqual(Object.keys(summary).sort(), ['field', 'navigation', 'symbols'])
+            assert.strictEqual(fs.existsSync(summary.field.outfile), true)
         } finally {
             fs.rmSync(outDir, { recursive: true, force: true })
         }

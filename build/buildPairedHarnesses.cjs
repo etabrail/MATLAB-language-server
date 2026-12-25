@@ -50,8 +50,25 @@ async function buildPairedHarnesses (outputDir, options = {}) {
 
 if (require.main === module) {
     const args = process.argv.slice(2)
-    const metafile = args.includes('--metafile')
-    const positional = args.filter(arg => !arg.startsWith('--'))
+    let metafile = false
+    const positional = []
+    let afterDoubleDash = false
+    for (const arg of args) {
+        if (!afterDoubleDash && arg === '--') {
+            afterDoubleDash = true
+            continue
+        }
+        if (!afterDoubleDash && arg === '--metafile') {
+            metafile = true
+            continue
+        }
+        if (!afterDoubleDash && arg.startsWith('-')) {
+            console.error(`Unknown option: ${arg}`)
+            console.error('Usage: node build/buildPairedHarnesses.cjs <output-dir> [--metafile]')
+            process.exit(1)
+        }
+        positional.push(arg)
+    }
     if (positional.length !== 1) {
         console.error('Usage: node build/buildPairedHarnesses.cjs <output-dir> [--metafile]')
         process.exit(1)
