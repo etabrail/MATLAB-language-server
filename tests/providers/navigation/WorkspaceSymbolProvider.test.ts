@@ -7,6 +7,7 @@ import * as os from 'os'
 import * as path from 'path'
 import sinon from 'sinon'
 import {
+    CancellationTokenSource,
     ErrorCodes,
     LSPErrorCodes,
     ResponseError,
@@ -1291,5 +1292,33 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
             (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
         )
         assert.strictEqual(ensureWsStub.callCount, 1)
+
+        // Active cancellation while blocked on a slow/unsettled workspace indexing wait aborts immediately
+        const cts = new CancellationTokenSource()
+        let rejectSlowIndex!: (err: Error) => void
+        let markIndexStarted!: () => void
+        const indexStarted = new Promise<void>(resolve => { markIndexStarted = resolve })
+        const slowIndexPromise = new Promise<never>((_resolve, reject) => { rejectSlowIndex = reject })
+        ensureWsStub.callsFake(() => {
+            markIndexStarted()
+            return slowIndexPromise
+        })
+        const pendingQuery = provider.handleQuerySymbolsRequest({
+            scope: { kind: 'workspace' },
+            selector: { kind: 'all' },
+            view: 'logical',
+            depth: 0
+        }, documentManager, { cancellationToken: cts.token })
+        await indexStarted
+        assert.strictEqual(ensureWsStub.callCount, 2)
+        cts.cancel()
+        await assert.rejects(
+            async () => { await pendingQuery },
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        // Late rejection on the abandoned background indexing promise must not surface as unhandled
+        rejectSlowIndex(new WorkspaceIndexTimeoutError('late timeout after cancel'))
+        await new Promise<void>(resolve => setImmediate(resolve))
+        cts.dispose()
     })
 })

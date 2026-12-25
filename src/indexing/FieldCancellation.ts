@@ -36,7 +36,10 @@ export async function raceWithCancellation<T> (
     if (token == null) {
         return await promise
     }
-    throwIfTokenCancelled(token)
+    if (token.isCancellationRequested) {
+        promise.catch(() => undefined)
+        throw makeRequestCancelledError()
+    }
     let disposable: { dispose: () => void } | undefined
     const cancelPromise = new Promise<never>((_resolve, reject) => {
         disposable = token.onCancellationRequested(() => {
@@ -46,10 +49,13 @@ export async function raceWithCancellation<T> (
     // Re-check after subscribing in case cancellation flipped synchronously.
     if (token.isCancellationRequested) {
         disposable?.dispose()
+        promise.catch(() => undefined)
         throw makeRequestCancelledError()
     }
     try {
-        return await Promise.race([promise, cancelPromise])
+        const result = await Promise.race([promise, cancelPromise])
+        throwIfTokenCancelled(token)
+        return result
     } finally {
         disposable?.dispose()
     }

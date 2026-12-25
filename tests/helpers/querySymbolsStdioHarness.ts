@@ -240,12 +240,12 @@ export function startQuerySymbolsStdioHarness (options: StdioHarnessOptions): vo
         connection.console.log('MVM attach success (synthetic stdio harness peer)')
     })
 
-    connection.onRequest('matlab/querySymbols', async (rawParams: SymbolQueryParams): Promise<SymbolQueryResult> => {
+    connection.onRequest('matlab/querySymbols', async (rawParams: SymbolQueryParams, cancellationToken): Promise<SymbolQueryResult> => {
         analysisProtocol.requireAccepted('matlab/querySymbols')
         stats.queryRequestCount += 1
         writeStats()
         try {
-            const result = await provider.handleQuerySymbolsRequest(rawParams, documents)
+            const result = await provider.handleQuerySymbolsRequest(rawParams, documents, { cancellationToken })
             stats.outcomes.push({ kind: 'result', outcome: result.outcome })
             writeStats()
             return result

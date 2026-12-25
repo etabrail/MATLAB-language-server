@@ -9,6 +9,7 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
+import { raceWithCancellation, throwIfTokenCancelled } from '../../indexing/FieldCancellation'
 import FileInfoIndex from '../../indexing/FileInfoIndex'
 import Indexer from '../../indexing/Indexer'
 import MatlabSymbolCatalog, {
@@ -115,9 +116,11 @@ export default class SymbolQueryAnalysisSession {
     ) {}
 
     private throwIfCancelled (): void {
-        if (this.options?.cancellationToken?.isCancellationRequested === true) {
-            throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')
-        }
+        throwIfTokenCancelled(this.options?.cancellationToken)
+    }
+
+    private async raceCancel<T> (promise: Promise<T>): Promise<T> {
+        return await raceWithCancellation(promise, this.options?.cancellationToken)
     }
 
     async run (): Promise<SymbolQueryResult> {
@@ -151,8 +154,7 @@ export default class SymbolQueryAnalysisSession {
             classDefFolder = toCanonicalFileUri(dirnameNormalizedPath(filePath))
         }
 
-        const config = await ConfigurationManager.getConfiguration()
-        this.throwIfCancelled()
+        const config = await this.raceCancel(ConfigurationManager.getConfiguration())
         if (!config.indexWorkspace) {
             return this.unsupported('indexing_disabled')
         }
@@ -222,8 +224,7 @@ export default class SymbolQueryAnalysisSession {
         const openDoc = findOpenDocumentByCanonicalKey(this.documents, fileKey)
         let failure: 'failed' | 'skipped' | undefined
         if (openDoc != null) {
-            await this.services.documentIndexer.ensureDocumentParsed(openDoc)
-            this.throwIfCancelled()
+            await this.raceCancel(this.services.documentIndexer.ensureDocumentParsed(openDoc))
             const entry = this.services.fileInfoIndex.getEntryByCanonicalKey(fileKey)
             if (entry?.lifecycleState !== 'open' || entry.indexedOpenVersion !== openDoc.version) {
                 failure = 'failed'
@@ -233,12 +234,9 @@ export default class SymbolQueryAnalysisSession {
                 failure = 'failed'
             }
         } else {
-            await this.services.workspaceIndexer.awaitPendingMutations()
-            this.throwIfCancelled()
-            await this.services.documentIndexer.awaitCloseReindexForUris([fileUri])
-            this.throwIfCancelled()
-            const { status } = await this.services.indexer.ensureClosedFileIndexedFromDisk(fileUri)
-            this.throwIfCancelled()
+            await this.raceCancel(this.services.workspaceIndexer.awaitPendingMutations())
+            await this.raceCancel(this.services.documentIndexer.awaitCloseReindexForUris([fileUri]))
+            const { status } = await this.raceCancel(this.services.indexer.ensureClosedFileIndexedFromDisk(fileUri))
             if (status === 'stale') {
                 return 'retry'
             }
@@ -296,18 +294,19 @@ export default class SymbolQueryAnalysisSession {
             return scope.kind !== 'directory' || isPathWithinFolder(uri, scope.uri)
         }
 
-        await documentIndexer.ensureAllOpenDocumentsIndexed(this.documents.all())
-        this.throwIfCancelled()
+        await this.raceCancel(documentIndexer.ensureAllOpenDocumentsIndexed(this.documents.all()))
 
         let wsState: WorkspaceIndexState
         try {
-            wsState = await workspaceIndexer.ensureWorkspaceIndexed(this.getWorkspaceIndexTimeoutMs(config))
+            wsState = await this.raceCancel(workspaceIndexer.ensureWorkspaceIndexed(this.getWorkspaceIndexTimeoutMs(config)))
         } catch (err: unknown) {
+            if (err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled) {
+                throw err
+            }
             this.throwIfCancelled()
             const limitation = err instanceof WorkspaceIndexTimeoutError ? 'indexing_timeout' : 'indexing_failed'
             return this.query({ eligibleKeys: new Set(), failedFiles: [], skippedFiles: [] }, new Set([limitation]))
         }
-        this.throwIfCancelled()
 
         if (wsState.state === 'idle') {
             return this.unsupported('indexing_disabled')
