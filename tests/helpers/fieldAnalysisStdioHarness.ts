@@ -46,7 +46,7 @@ import {
     makeDefaultRenameEnvironmentInfo,
     makeFieldAnalysisSettings,
     makeResolvedPathResult
-} from './fieldAnalysisTestSupport'
+} from './fieldAnalysisSharedSupport'
 
 export interface FieldAnalysisScriptedRevision {
     readonly tag: string
