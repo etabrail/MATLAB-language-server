@@ -40,12 +40,19 @@ export enum ConnectionState {
     DISCONNECTED = 'disconnected'
 }
 
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000
+const GRACEFUL_SHUTDOWN_WAIT_MS = 2000
+const SHUTDOWN_POLL_INTERVAL_MS = 50
+
 /**
  * Launches and connects to a new MATLAB instance.
  *
  * @returns The MATLAB session
  */
-export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleManager): Promise<MatlabSession> {
+export async function launchNewMatlab (
+    matlabLifecycleManager: MatlabLifecycleManager,
+    onSessionCreated?: (session: MatlabSession) => void
+): Promise<MatlabSession> {
     LifecycleNotificationHelper.didMatlabLaunchFail = false
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
@@ -70,18 +77,18 @@ export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleMa
                 matlabLifecycleManager.eventEmitter.once('StartLicensedMatlab', async () => {
                 // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
                     environmentVariables = await licensing.setupEnvironmentVariables()
-                    resolve(await startMatlabSession(environmentVariables))
+                    resolve(await startMatlabSession(environmentVariables, onSessionCreated))
                 })
             })
         } else {
             // Found cached licensing, so just marshal environment variables and pass it on for MATLAB launch.
             NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
             environmentVariables = await licensing.setupEnvironmentVariables()
-            return await startMatlabSession(environmentVariables)
+            return await startMatlabSession(environmentVariables, onSessionCreated)
         }
     } else {
         // Licensing workflows are not enabled, so start MATLAB as before.
-        return await startMatlabSession(environmentVariables)
+        return await startMatlabSession(environmentVariables, onSessionCreated)
     }
 }
 
@@ -92,20 +99,38 @@ export async function launchNewMatlab (matlabLifecycleManager: MatlabLifecycleMa
  * @returns A promise that resolves to a MatlabSession object when MATLAB is successfully started and connected.
  * @throws Will reject the promise if there is an error in launching MATLAB or establishing the connection.
  */
-async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Promise<MatlabSession> {
+async function startMatlabSession (
+    environmentVariables: NodeJS.ProcessEnv,
+    onSessionCreated?: (session: MatlabSession) => void
+): Promise<MatlabSession> {
     // eslint-disable-next-line no-async-promise-executor
     return await new Promise<MatlabSession>(async (resolve, reject) => {
         // Setup file watch for MATLAB starting
         const outFile = path.join(Logger.logDir, 'matlabls_conn.json')
         const matlabSession = new LocalMatlabSession()
+        onSessionCreated?.(matlabSession as MatlabSession)
+
+        if (!matlabSession.isActive()) {
+            reject(new Error('MATLAB startup cancelled'))
+            return
+        }
 
         const watcher = chokidar.watch(outFile, {
             persistent: true,
             useFsEvents: false
         })
 
+        matlabSession.eventEmitter.once('shutdown', () => {
+            void watcher.close()
+            reject(new Error('MATLAB startup cancelled'))
+        })
+
         // This callback will be triggered when MATLAB has launched and writes the watched file.
         watcher.on('add', async () => {
+            if (!matlabSession.isActive()) {
+                void watcher.close()
+                return
+            }
             Logger.log(`Started MATLAB (session ${matlabSession.sessionId})`)
 
             // First change detected - close watcher
@@ -114,6 +139,14 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
             // Read startup info from file
             const connectionInfo = await readStartupInfo(outFile)
             const { pid, release, port, certFile, sessionKey } = connectionInfo
+
+            // If shutdown arrived while reading startup info, record the spawned MATLAB PID and abort immediately
+            if (!matlabSession.isActive()) {
+                matlabSession.recordMatlabPid(pid)
+                await matlabSession.shutdownAndWait()
+                void fsPromises.rm(outFile, { force: true })
+                return
+            }
 
             // Check if the launched MATLAB is supported. We do not abort the connection, as this may
             // be the user's desire and some functionality may work (althought it is not guaranteed).
@@ -151,6 +184,11 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
         // Launch MATLAB process
         Logger.log('Launching MATLAB...')
         const { command, args } = await getMatlabLaunchCommand(outFile, launchDirectory)
+        if (!matlabSession.isActive()) {
+            void watcher.close()
+            reject(new Error('MATLAB startup cancelled'))
+            return
+        }
         const envVars: NodeJS.ProcessEnv = {
             ...environmentVariables, // Environment variables that we want to to pass to MATLAB
             ...getProxyEnvironmentVariables() // Proxy specific environment variables.
@@ -174,6 +212,11 @@ async function startMatlabSession (environmentVariables: NodeJS.ProcessEnv): Pro
         // Initialize the new session
         const { matlabConnection, matlabProcess } = matlabProcessInfo
         matlabSession.initialize(matlabConnection, matlabProcess)
+        if (!matlabSession.isActive()) {
+            void watcher.close()
+            await matlabSession.shutdownAndWait()
+            return
+        }
 
         // Handles additional errors with launching the MATLAB process
         matlabProcess?.on('error', error => {
@@ -266,6 +309,11 @@ export default interface MatlabSession {
      * Terminates the session
      */
     shutdown: () => void
+
+    /**
+     * Terminates the session and waits (bounded by `timeoutMs`) for child processes to exit.
+     */
+    shutdownAndWait: (timeoutMs?: number) => Promise<void>
 }
 
 let sessionIdCt = 1
@@ -279,6 +327,10 @@ abstract class AbstractMatlabSession implements MatlabSession {
 
     protected isValid = true
 
+    isActive (): boolean {
+        return this.isValid
+    }
+
     getConnection (): MatlabConnection | null {
         return this.matlabConnection ?? null
     }
@@ -291,6 +343,10 @@ abstract class AbstractMatlabSession implements MatlabSession {
 
     abstract shutdown (): void
 
+    async shutdownAndWait (_timeoutMs?: number): Promise<void> {
+        this.shutdown()
+    }
+
     protected notifyConnectionStatusChange (status: ConnectionState): void {
         if (this.isValid) {
             // Only sent notifications about status changes for valid
@@ -301,18 +357,73 @@ abstract class AbstractMatlabSession implements MatlabSession {
     }
 }
 
+function isProcessAlive (pid: number): boolean {
+    if (!Number.isInteger(pid) || pid <= 0) {
+        return false
+    }
+    try {
+        process.kill(pid, 0)
+        return true
+    } catch (err: unknown) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code
+        return code === 'EPERM'
+    }
+}
+
+async function forceKillProcessTree (pid: number): Promise<void> {
+    if (!isProcessAlive(pid)) {
+        return
+    }
+    if (os.platform() === 'win32') {
+        await new Promise<void>(resolve => {
+            execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {
+                resolve()
+            })
+        })
+        return
+    }
+    try {
+        process.kill(pid, 'SIGKILL')
+    } catch {
+        // Process already exited
+    }
+}
+
 /**
  * Represents a session with a locally installed MATLAB.
  */
-class LocalMatlabSession extends AbstractMatlabSession {
+export class LocalMatlabSession extends AbstractMatlabSession {
     private matlabProcess?: ChildProcess
     private matlabPid?: number
+    private processExited = false
+    private readonly exitWaiters: Array<() => void> = []
+    private shutdownPromise: Promise<void> | null = null
 
     initialize (matlabConnection: MatlabConnection, matlabProcess: ChildProcess): void {
         this.matlabConnection = matlabConnection
         this.matlabProcess = matlabProcess
+        if (matlabProcess.exitCode !== null || matlabProcess.signalCode !== null) {
+            this.processExited = true
+        } else {
+            const markExited = (): void => {
+                if (this.processExited) {
+                    return
+                }
+                this.processExited = true
+                while (this.exitWaiters.length > 0) {
+                    const resolve = this.exitWaiters.pop()
+                    resolve?.()
+                }
+            }
+            matlabProcess.once('exit', markExited)
+            matlabProcess.once('close', markExited)
+        }
 
         this.setupListeners()
+    }
+
+    recordMatlabPid (matlabPid: number): void {
+        this.matlabPid = matlabPid
     }
 
     /**
@@ -336,21 +447,34 @@ class LocalMatlabSession extends AbstractMatlabSession {
     }
 
     shutdown (shutdownMessage?: string): void {
+        this.markDisconnectedAndCloseConnection(shutdownMessage)
+        this.terminateTrackedProcessesSync()
+    }
+
+    private markDisconnectedAndCloseConnection (shutdownMessage?: string): void {
         if (!this.isValid) {
-            // Don't attempt to shut down more than once
             return
         }
 
         Logger.log(`Shutting down MATLAB session ${this.sessionId}`)
 
-        // Report shutdown
-        this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
-        reportTelemetryAction(Actions.ShutdownMatlab, shutdownMessage)
-        this.eventEmitter.emit('shutdown')
-
+        // Report shutdown (best-effort; notification failures must never prevent terminating MATLAB)
+        try {
+            this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+        } catch {
+            // Client connection may already be closed or uninitialized
+        }
+        try {
+            reportTelemetryAction(Actions.ShutdownMatlab, shutdownMessage)
+        } catch {
+            // Telemetry failures must never prevent process cleanup
+        }
         this.isValid = false
+        this.eventEmitter.emit('shutdown')
+        this.matlabConnection?.close()
+    }
 
-        // Close the connection and kill MATLAB process
+    private terminateTrackedProcessesSync (): void {
         if (os.platform() === 'win32' && this.matlabPid != null) {
             // Need to kill MATLAB's child process which is launched on Windows
             try {
@@ -359,12 +483,121 @@ class LocalMatlabSession extends AbstractMatlabSession {
                 Logger.warn('Unable to kill MATLAB child process - child process already killed')
             }
         }
-        this.matlabConnection?.close()
         try {
             this.matlabProcess?.kill('SIGTERM')
         } catch {
             Logger.warn('Unable to kill MATLAB process - process already killed')
         }
+    }
+
+    async shutdownAndWait (timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS, shutdownMessage?: string): Promise<void> {
+        if (this.shutdownPromise != null) {
+            return await this.shutdownPromise
+        }
+        const promise = this.performShutdownAndWait(timeoutMs, shutdownMessage)
+        this.shutdownPromise = promise
+        try {
+            await promise
+        } finally {
+            if (this.shutdownPromise === promise) {
+                this.shutdownPromise = null
+            }
+        }
+    }
+
+    private getTrackedAlivePids (): number[] {
+        const pids = new Set<number>()
+        if (this.matlabPid != null && isProcessAlive(this.matlabPid)) {
+            pids.add(this.matlabPid)
+        }
+        const launcherPid = this.matlabProcess?.pid
+        if (!this.processExited && launcherPid != null && isProcessAlive(launcherPid)) {
+            pids.add(launcherPid)
+        }
+        return [...pids]
+    }
+
+    private isCompletelyExited (): boolean {
+        const launcherRunning = this.matlabProcess != null && !this.processExited
+        const childRunning = this.matlabPid != null && isProcessAlive(this.matlabPid)
+        return !launcherRunning && !childRunning
+    }
+
+    private async waitForExitUntil (deadlineMs: number): Promise<boolean> {
+        if (this.isCompletelyExited()) {
+            return true
+        }
+        const remaining = deadlineMs - Date.now()
+        if (remaining <= 0) {
+            return false
+        }
+
+        return await new Promise<boolean>(resolve => {
+            let settled = false
+            const check = (): void => {
+                if (this.isCompletelyExited()) {
+                    finish(true)
+                }
+            }
+            const finish = (exited: boolean): void => {
+                if (settled) {
+                    return
+                }
+                settled = true
+                clearTimeout(timeoutTimer)
+                clearInterval(pollTimer)
+                const idx = this.exitWaiters.indexOf(check)
+                if (idx >= 0) {
+                    this.exitWaiters.splice(idx, 1)
+                }
+                resolve(exited)
+            }
+
+            this.exitWaiters.push(check)
+            const pollTimer = setInterval(check, SHUTDOWN_POLL_INTERVAL_MS)
+            const timeoutTimer = setTimeout(() => finish(this.isCompletelyExited()), remaining)
+            pollTimer.unref?.()
+            timeoutTimer.unref?.()
+        })
+    }
+
+    private async performShutdownAndWait (timeoutMs: number, shutdownMessage?: string): Promise<void> {
+        const totalBudgetMs = Math.max(0, timeoutMs)
+        const overallDeadline = Date.now() + totalBudgetMs
+
+        this.markDisconnectedAndCloseConnection(shutdownMessage)
+
+        if (os.platform() === 'win32') {
+            // On Windows, TerminateProcess (process.kill SIGTERM) kills only a single PID and detaches child
+            // processes before taskkill /T can traverse them. Run taskkill /T /F first while the tree is intact.
+            const initialPids = this.getTrackedAlivePids()
+            if (initialPids.length > 0) {
+                await Promise.all(initialPids.map(async pid => await forceKillProcessTree(pid)))
+            }
+            if (!this.isCompletelyExited()) {
+                this.terminateTrackedProcessesSync()
+                await this.waitForExitUntil(overallDeadline)
+            }
+            return
+        }
+
+        // On POSIX, send graceful SIGTERM first, wait up to the grace window, then escalate to SIGKILL.
+        this.terminateTrackedProcessesSync()
+        if (this.isCompletelyExited()) {
+            return
+        }
+
+        const graceBudgetMs = Math.min(totalBudgetMs, GRACEFUL_SHUTDOWN_WAIT_MS)
+        if (graceBudgetMs > 0) {
+            const exitedGracefully = await this.waitForExitUntil(Date.now() + graceBudgetMs)
+            if (exitedGracefully) {
+                return
+            }
+        }
+
+        const alivePids = this.getTrackedAlivePids()
+        await Promise.all(alivePids.map(async pid => await forceKillProcessTree(pid)))
+        await this.waitForExitUntil(overallDeadline)
     }
 
     private setupListeners (): void {
@@ -414,12 +647,19 @@ class RemoteMatlabSession extends AbstractMatlabSession {
             return
         }
 
-        // Report shutdown
-        this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
-        reportTelemetryAction(Actions.ShutdownMatlab, shutdownMessage)
-        this.eventEmitter.emit('shutdown')
-
+        // Report shutdown (best-effort; notification failures must never prevent terminating MATLAB)
+        try {
+            this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+        } catch {
+            // Client connection may already be closed or uninitialized
+        }
+        try {
+            reportTelemetryAction(Actions.ShutdownMatlab, shutdownMessage)
+        } catch {
+            // Telemetry failures must never prevent process cleanup
+        }
         this.isValid = false
+        this.eventEmitter.emit('shutdown')
 
         // Close the connection
         this.matlabConnection?.close()

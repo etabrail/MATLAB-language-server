@@ -10,8 +10,10 @@ export default class MatlabLifecycleManager {
     eventEmitter = new EventEmitter()
 
     private matlabSession: MatlabSession | null = null
+    private startingSession: MatlabSession | null = null
     private connectionPromise: Promise<MatlabSession> | null = null
     private establishedSessionGeneration = 0
+    private disconnectGeneration = 0
 
     /**
      * Gets the current connection to MATLAB.
@@ -89,20 +91,43 @@ export default class MatlabLifecycleManager {
     }
 
     /**
-     * Terminate the current MATLAB session.
+     * Terminate the current MATLAB session (including any in-progress startup session).
      *
-     * Emits a 'disconnected' event.
+     * Emits a 'disconnected' event when an established session is terminated.
      */
     disconnectFromMatlab (): void {
-        if (this.matlabSession == null) {
-            return
+        const { establishedSession, startingSession } = this.detachActiveSessions()
+        startingSession?.shutdown()
+        establishedSession?.shutdown()
+    }
+
+    /**
+     * Terminate the current MATLAB session (including any in-progress startup session) and wait
+     * up to `timeoutMs` for child MATLAB processes to exit cleanly.
+     */
+    async disconnectFromMatlabAndWait (timeoutMs?: number): Promise<void> {
+        const { establishedSession, startingSession } = this.detachActiveSessions()
+        const sessions: MatlabSession[] = []
+        if (startingSession != null) {
+            sessions.push(startingSession)
         }
+        if (establishedSession != null && establishedSession !== startingSession) {
+            sessions.push(establishedSession)
+        }
+        await Promise.all(sessions.map(async session => await session.shutdownAndWait(timeoutMs)))
+    }
 
-        this.matlabSession.shutdown()
-        this.matlabSession = null
-        this.establishedSessionGeneration += 1
-
-        this.eventEmitter.emit('disconnected')
+    private detachActiveSessions (): { establishedSession: MatlabSession | null, startingSession: MatlabSession | null } {
+        this.disconnectGeneration += 1
+        const establishedSession = this.matlabSession
+        const startingSession = this.startingSession
+        this.startingSession = null
+        if (establishedSession != null) {
+            this.matlabSession = null
+            this.establishedSessionGeneration += 1
+            this.eventEmitter.emit('disconnected')
+        }
+        return { establishedSession, startingSession }
     }
 
     /**
@@ -152,22 +177,39 @@ export default class MatlabLifecycleManager {
      * @returns The new MATLAB session
      */
     private async connectToLocalMatlab (): Promise<MatlabSession> {
-        this.connectionPromise = launchNewMatlab(this)
+        const launchGen = this.disconnectGeneration
+        this.connectionPromise = launchNewMatlab(this, session => {
+            if (this.disconnectGeneration !== launchGen) {
+                // Shutdown occurred before session creation completed; cancel immediately
+                session.shutdown()
+                return
+            }
+            this.startingSession = session
+        })
 
         return await new Promise<MatlabSession>((resolve, reject) => {
             this.connectionPromise?.then(matlabSession => {
+                this.startingSession = null
+                if (this.disconnectGeneration !== launchGen) {
+                    void matlabSession.shutdownAndWait()
+                    reject(new Error('MATLAB startup cancelled'))
+                    return
+                }
                 this.matlabSession = matlabSession
                 this.establishedSessionGeneration += 1
                 this.matlabSession.eventEmitter.on('shutdown', () => {
-                    this.matlabSession = null
-                    this.establishedSessionGeneration += 1
-                    this.eventEmitter.emit('disconnected')
+                    if (this.matlabSession === matlabSession) {
+                        this.matlabSession = null
+                        this.establishedSessionGeneration += 1
+                        this.eventEmitter.emit('disconnected')
+                    }
                 })
                 this.eventEmitter.emit('connected')
                 resolve(matlabSession)
             }).catch(reason => {
                 reject(reason)
             }).finally(() => {
+                this.startingSession = null
                 this.connectionPromise = null
             })
         })
@@ -179,17 +221,25 @@ export default class MatlabLifecycleManager {
      * @returns The new MATLAB session
      */
     private async connectToRemoteMatlab (): Promise<MatlabSession> {
+        const launchGen = this.disconnectGeneration
         const url = ConfigurationManager.getArgument(Argument.MatlabUrl)
         this.connectionPromise = connectToMatlab(url)
 
         return await new Promise<MatlabSession>((resolve, reject) => {
             this.connectionPromise?.then(matlabSession => {
+                if (this.disconnectGeneration !== launchGen) {
+                    void matlabSession.shutdownAndWait()
+                    reject(new Error('MATLAB startup cancelled'))
+                    return
+                }
                 this.matlabSession = matlabSession
                 this.establishedSessionGeneration += 1
                 this.matlabSession.eventEmitter.on('shutdown', () => {
-                    this.matlabSession = null
-                    this.establishedSessionGeneration += 1
-                    this.eventEmitter.emit('disconnected')
+                    if (this.matlabSession === matlabSession) {
+                        this.matlabSession = null
+                        this.establishedSessionGeneration += 1
+                        this.eventEmitter.emit('disconnected')
+                    }
                 })
                 this.eventEmitter.emit('connected')
                 resolve(matlabSession)

@@ -464,8 +464,8 @@ export async function startServer (): Promise<void> {
         cleanReadOnlyOpens.clear()
         pendingCleanCloseExpectedText.clear()
 
-        // Shut down MATLAB
-        matlabLifecycleManager.disconnectFromMatlab()
+        // Shut down MATLAB and wait (bounded) for the child process tree to exit
+        await matlabLifecycleManager.disconnectFromMatlabAndWait()
 
         // If licensing workflows are enabled, shutdown the licensing server too.
         if ((await ConfigurationManager.getConfiguration()).signIn) {
