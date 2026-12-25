@@ -6,6 +6,7 @@ import {
     classifyCanonicalFileKey,
     dirnameNormalizedPath,
     getAssociatedClassdefUriFromClassFolder,
+    hasPrivateFolderSegment,
     isInPrivateFolder,
     isPathWithinFolder,
     joinNormalizedPath,
@@ -167,6 +168,31 @@ describe('CanonicalUriUtils', () => {
             assert.strictEqual(isInPrivateFolder('file:///C:/repo/pkg/private_dir/secret.m', 'win32'), false)
             assert.strictEqual(isInPrivateFolder('/repo/pkg/private/secret.m', 'linux'), true)
             assert.strictEqual(isInPrivateFolder('/repo/pkg/Private/secret.m', 'linux'), false)
+        })
+    })
+
+    describe('#hasPrivateFolderSegment', () => {
+        it('detects MATLAB private/ folders without false positives on macOS /private/var or ancestor folders', () => {
+            assert.strictEqual(hasPrivateFolderSegment('file:///private/var/folders/ab/repo/foo.m', 'darwin'), false)
+            assert.strictEqual(hasPrivateFolderSegment('file:///private/tmp/repo/+pkg/@MyClass/MyClass.m', 'darwin'), false)
+            assert.strictEqual(hasPrivateFolderSegment('file:///C:/private/proj/foo.m', 'win32'), false)
+            assert.strictEqual(hasPrivateFolderSegment('file:///private/var/repo/private/secret.m', 'darwin'), true)
+            assert.strictEqual(hasPrivateFolderSegment('file:///repo/private/@MyClass/MyClass.m', 'linux'), true)
+            assert.strictEqual(hasPrivateFolderSegment('file:///repo/private/+pkg/@MyClass/MyClass.m', 'linux'), true)
+            assert.strictEqual(hasPrivateFolderSegment('file:///repo/Private/secret.m', 'linux'), false)
+            assert.strictEqual(hasPrivateFolderSegment('file:///repo/Private/secret.m', 'darwin'), true)
+        })
+    })
+
+    describe('#toCanonicalFileUri trailing separators', () => {
+        it('strips trailing directory separators consistently on the host platform', () => {
+            const withSlash = process.platform === 'win32'
+                ? 'file:///C:/Users/example/'
+                : 'file:///tmp/example/'
+            const withoutSlash = process.platform === 'win32'
+                ? 'file:///C:/Users/example'
+                : 'file:///tmp/example'
+            assert.strictEqual(toCanonicalFileUri(withSlash), toCanonicalFileUri(withoutSlash))
         })
     })
 })

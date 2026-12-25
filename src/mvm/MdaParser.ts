@@ -62,7 +62,7 @@ export default function parse (obj: any): any {
     } else if (Array.isArray(obj)) {
         // Handle simple matrices
         return parseArray(obj)
-    } else if (typeof obj === 'object') {
+    } else if (obj !== null && typeof obj === 'object') {
         // Handle structs
         return parseStruct(obj)
     } else {
@@ -92,7 +92,7 @@ function parseArray (obj: any[]): any[] {
 function parseStruct (obj: {[key: string]: any}, index?: number): any {
     const parsedStruct: any = {}
     for (const key in obj) {
-        if (key in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, key)) {
             parsedStruct[key] = (index == null) ? parse(obj[key]) : parse(obj[key][index])
         }
     }

@@ -130,7 +130,9 @@ export function setupSemanticTokensRefresh (
         if (refreshTimer != null) clearTimeout(refreshTimer)
 
         refreshTimer = setTimeout(() => {
-            void connection.sendRequest('workspace/semanticTokens/refresh')
+            refreshTimer = undefined
+            void connection.sendRequest('workspace/semanticTokens/refresh').catch(() => undefined)
         }, 150)
+        refreshTimer.unref?.()
     })
 }

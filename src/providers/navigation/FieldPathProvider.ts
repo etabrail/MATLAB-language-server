@@ -226,6 +226,9 @@ class FieldPathProvider {
                         reject(new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.'))
                     })
                 })
+                // Attach a no-op rejection sink so synchronous cancellation during subscription
+                // never leaks an unhandled promise rejection before Promise.race attaches.
+                cancelPromise.catch(() => undefined)
                 if (callerToken.isCancellationRequested) {
                     releaseWaiter(true)
                     throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')

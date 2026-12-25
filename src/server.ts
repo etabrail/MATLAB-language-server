@@ -729,9 +729,9 @@ export async function startServer (): Promise<void> {
         return await testImpactProvider.handleResolveTestImpactRequest(params, documentManager, options)
     })
 
-    connection.onDocumentSymbol(async params => {
+    connection.onDocumentSymbol(async (params, cancellationToken) => {
         return await navigationSupportProvider.handleDocumentSymbol(
-            params.textDocument.uri, documentManager, RequestType.DocumentSymbol, supportsHierarchicalDocumentSymbols
+            params.textDocument.uri, documentManager, RequestType.DocumentSymbol, supportsHierarchicalDocumentSymbols, cancellationToken
         )
     })
 

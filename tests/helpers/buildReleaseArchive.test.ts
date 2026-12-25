@@ -133,6 +133,23 @@ describe('buildReleaseArchive', () => {
             const entries = listTarEntries(gzPath)
             assert.strictEqual(entries.get(longPath)?.toString('utf8'), 'hello pax')
             assert.throws(() => createDeterministicTarGz([{ archivePath: '../escape.txt', content: 'bad' }]), /Unsafe archive path/)
+            assert.throws(() => createDeterministicTarGz([{ archivePath: 'C:/evil.txt', content: 'bad' }]), /Unsafe archive path/)
+            assert.throws(() => createDeterministicTarGz([{ archivePath: 'a\nb.txt', content: 'bad' }]), /Unsafe archive path/)
+            assert.throws(() => createDeterministicTarGz([{ archivePath: './a.txt', content: 'bad' }]), /Unsafe archive path/)
+            assert.throws(() => createDeterministicTarGz([
+                { archivePath: 'Foo.txt', content: '1' },
+                { archivePath: 'foo.txt', content: '2' }
+            ]), /Case-colliding archive entry/)
+
+            const winSepGz = createDeterministicTarGz([
+                { archivePath: 'a\\b.txt', content: '1' },
+                { archivePath: 'aA.txt', content: '2' }
+            ])
+            const posixSepGz = createDeterministicTarGz([
+                { archivePath: 'a/b.txt', content: '1' },
+                { archivePath: 'aA.txt', content: '2' }
+            ])
+            assert.strictEqual(Buffer.compare(winSepGz, posixSepGz), 0, 'Tar ordering must normalize separators before sorting')
 
             fs.writeFileSync(stubEntry, 'console.log(1)\n', 'utf8')
             for (const badName of ['../evil', 'nested/name', 'win\\name', '']) {

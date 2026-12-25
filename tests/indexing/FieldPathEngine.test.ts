@@ -8749,4 +8749,17 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             assert.deepStrictEqual(shallow.fields[key].children, {})
         }
     })
+
+    it('handles deeply nested unclosed if blocks without overflowing the JS call stack', async () => {
+        const lines = ['function y = deepNested(flag)', "s = struct('a', 1);"]
+        for (let i = 0; i < 120; i++) {
+            lines.push('if flag')
+        }
+        lines.push('y = s.a;', 'end')
+        const src = lines.join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/deepNested.m', src)
+        const result = await ws.tryQueryShape(uri, findPos(src, 's', 0))
+        assert.ok(result.outcome === 'analyzed' || result.outcome === 'unsupported')
+    })
 })

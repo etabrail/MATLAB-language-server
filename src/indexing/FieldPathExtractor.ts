@@ -543,6 +543,7 @@ const MATLAB_KEYWORDS = new Set([
 ])
 
 const MAX_EXPR_DEPTH = 40
+const MAX_STMT_DEPTH = 64
 
 const irCache = new WeakMap<MatlabCodeInfo, { readonly normalizedSourceText: string, readonly inheritNestedImports: boolean, readonly ir: FileFieldPathIR }>()
 
@@ -3023,8 +3024,24 @@ function parseStatementBlock (
     startIdx: number,
     stopKeywords: ReadonlySet<string>,
     ctx: ParseContext,
-    persistentVars: ReadonlySet<string>
+    persistentVars: ReadonlySet<string>,
+    depth = 0
 ): { readonly stmts: FieldStmt[], readonly nextIdx: number, readonly stopKeyword: string | null } {
+    if (depth > MAX_STMT_DEPTH) {
+        const raw = rawStmts[startIdx] ?? rawStmts[rawStmts.length - 1]
+        if (raw != null) {
+            const range = ctx.sourceIndex.rangeFromOffsets(raw.startOffset, raw.endOffset)
+            const issue: FieldSyntaxIssue = {
+                uri: ctx.uri,
+                range,
+                expression: ctx.text.slice(raw.startOffset, raw.endOffset).slice(0, 80),
+                reason: 'Statement block nesting depth exceeded extractor limit.'
+            }
+            ctx.syntaxIssues.push(issue)
+            return { stmts: [{ kind: 'syntax_error', issue }], nextIdx: rawStmts.length, stopKeyword: null }
+        }
+        return { stmts: [], nextIdx: rawStmts.length, stopKeyword: null }
+    }
     const stmts: FieldStmt[] = []
     let idx = startIdx
     const text = ctx.text
@@ -3072,7 +3089,7 @@ function parseStatementBlock (
                 : undefined
 
             const firstBody = parseStatementBlock(
-                rawStmts, idx + 1, new Set(['elseif', 'else', 'end']), ctx, persistentVars
+                rawStmts, idx + 1, new Set(['elseif', 'else', 'end']), ctx, persistentVars, depth + 1
             )
             branches.push({ condExpr: firstCondExpr, isEmptyPersistentGuard: firstGuard, body: firstBody.stmts })
             idx = firstBody.nextIdx
@@ -3086,7 +3103,7 @@ function parseStatementBlock (
                         ? parseExpression(condSpan.startOffset, condSpan.endOffset, ctx, 0, true)
                         : undefined
                     const b = parseStatementBlock(
-                        rawStmts, idx + 1, new Set(['elseif', 'else', 'end']), ctx, persistentVars
+                        rawStmts, idx + 1, new Set(['elseif', 'else', 'end']), ctx, persistentVars, depth + 1
                     )
                     branches.push({ condExpr, body: b.stmts })
                     idx = b.nextIdx
@@ -3095,7 +3112,7 @@ function parseStatementBlock (
                 if (curLead?.name === 'else') {
                     hasElse = true
                     const b = parseStatementBlock(
-                        rawStmts, idx + 1, new Set(['end']), ctx, persistentVars
+                        rawStmts, idx + 1, new Set(['end']), ctx, persistentVars, depth + 1
                     )
                     branches.push({ body: b.stmts })
                     idx = b.nextIdx
@@ -3140,7 +3157,7 @@ function parseStatementBlock (
             let foundSwEnd = false
 
             // Advance to first `case` / `otherwise` / `end`
-            const pre = parseStatementBlock(rawStmts, idx + 1, new Set(['case', 'otherwise', 'end']), ctx, persistentVars)
+            const pre = parseStatementBlock(rawStmts, idx + 1, new Set(['case', 'otherwise', 'end']), ctx, persistentVars, depth + 1)
             idx = pre.nextIdx
 
             while (idx < rawStmts.length) {
@@ -3149,14 +3166,14 @@ function parseStatementBlock (
                 if (curLead?.name === 'case') {
                     const cSpan = trimCodeSpan(text, curLead.endOffset, curRaw.endOffset)
                     const condExpr = cSpan != null ? parseExpression(cSpan.startOffset, cSpan.endOffset, ctx, 0) : undefined
-                    const b = parseStatementBlock(rawStmts, idx + 1, new Set(['case', 'otherwise', 'end']), ctx, persistentVars)
+                    const b = parseStatementBlock(rawStmts, idx + 1, new Set(['case', 'otherwise', 'end']), ctx, persistentVars, depth + 1)
                     branches.push({ condExpr, body: b.stmts })
                     idx = b.nextIdx
                     continue
                 }
                 if (curLead?.name === 'otherwise') {
                     hasOtherwise = true
-                    const b = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars)
+                    const b = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars, depth + 1)
                     branches.push({ body: b.stmts })
                     idx = b.nextIdx
                     continue
@@ -3220,7 +3237,7 @@ function parseStatementBlock (
                 }
             }
 
-            const bodyRes = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars)
+            const bodyRes = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars, depth + 1)
             idx = bodyRes.nextIdx
             if (idx < rawStmts.length && readIdentifierAt(text, rawStmts[idx].startOffset)?.name === 'end') {
                 loopEnd = rawStmts[idx].endOffset
@@ -3249,7 +3266,7 @@ function parseStatementBlock (
         if (kw === 'try' && lead != null) {
             const tryStart = raw.startOffset
             let tryEnd = raw.endOffset
-            const tryRes = parseStatementBlock(rawStmts, idx + 1, new Set(['catch', 'end']), ctx, persistentVars)
+            const tryRes = parseStatementBlock(rawStmts, idx + 1, new Set(['catch', 'end']), ctx, persistentVars, depth + 1)
             idx = tryRes.nextIdx
             let catchVar: string | undefined
             let catchBody: FieldStmt[] = []
@@ -3266,7 +3283,7 @@ function parseStatementBlock (
                         }
                     }
                 }
-                const catchRes = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars)
+                const catchRes = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars, depth + 1)
                 catchBody = catchRes.stmts
                 idx = catchRes.nextIdx
             }
@@ -3293,7 +3310,7 @@ function parseStatementBlock (
         }
 
         if (kw === 'spmd' && lead != null) {
-            const bodyRes = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars)
+            const bodyRes = parseStatementBlock(rawStmts, idx + 1, new Set(['end']), ctx, persistentVars, depth + 1)
             idx = bodyRes.nextIdx
             if (idx < rawStmts.length && readIdentifierAt(text, rawStmts[idx].startOffset)?.name === 'end') {
                 idx += 1

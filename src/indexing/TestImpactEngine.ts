@@ -322,6 +322,9 @@ async function runSingleTestImpactAttempt (
     try {
         wsState = await workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
     } catch (err: unknown) {
+        if (err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled) {
+            throw err
+        }
         const limitation: TestImpactLimitation = err instanceof WorkspaceIndexTimeoutError
             ? 'indexing_timeout'
             : 'indexing_failed'

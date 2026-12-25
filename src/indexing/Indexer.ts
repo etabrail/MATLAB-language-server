@@ -12,6 +12,7 @@ import parse from '../mvm/MdaParser'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import {
     canonicalFileKey,
+    hasNonFileUriScheme,
     joinNormalizedPath,
     normalizeFileSystemPath,
     normalizeMatlabSourceText,
@@ -283,7 +284,7 @@ export default class Indexer {
         }
 
         const files = Array.from(discoveredByKey.values()).sort((a, b) =>
-            a.canonicalKey.localeCompare(b.canonicalKey)
+            a.canonicalKey < b.canonicalKey ? -1 : a.canonicalKey > b.canonicalKey ? 1 : 0
         )
 
         return { files, errors, skippedSymlinks }
@@ -595,6 +596,11 @@ export default class Indexer {
             return { status: 'stale' }
         }
 
+        if (hasNonFileUriScheme(uri)) {
+            const deleted = this.fileInfoIndex.deleteFileIfTokenMatches(uri, token)
+            return deleted ? { status: 'deleted' } : { status: 'stale' }
+        }
+
         const filePath = FileNameUtils.getFilePathFromUri(uri)
         let buffer: Buffer
         try {
@@ -656,10 +662,14 @@ export default class Indexer {
      * advances monotonically and re-indexes from disk.
      */
     async ensureClosedFileIndexedFromDisk (uri: string): Promise<IndexSingleResult> {
+        if (hasNonFileUriScheme(uri)) {
+            return { status: 'deleted' }
+        }
         const existing = this.fileInfoIndex.getEntry(uri)
         if (existing != null && existing.lifecycleState === 'open') {
             return { status: 'stale' }
         }
+        const expectedGeneration = existing?.generation
 
         const filePath = FileNameUtils.getFilePathFromUri(uri)
         let buffer: Buffer
@@ -687,20 +697,28 @@ export default class Indexer {
         }
 
         const diskSha256 = computeRawByteSha256(buffer)
+        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+        const current = this.fileInfoIndex.getEntry(uri)
+        if (current != null && current.lifecycleState === 'open') {
+            return { status: 'stale' }
+        }
         if (
             existing != null &&
-            existing.lifecycleState === 'closed' &&
-            existing.status === 'ok' &&
-            existing.codeInfo != null &&
-            existing.rawByteSha256 === diskSha256
+            current === existing &&
+            current.generation === expectedGeneration &&
+            current.lifecycleState === 'closed' &&
+            current.status === 'ok' &&
+            current.codeInfo != null &&
+            current.rawByteSha256 === diskSha256 &&
+            (analysisLimit === 0 || (current.normalizedSourceText?.length ?? 0) <= analysisLimit)
         ) {
             return {
                 status: 'ok',
-                classDefFolder: existing.codeInfo.classDefFolder
+                classDefFolder: current.codeInfo.classDefFolder
             }
         }
 
-        const token = existing != null
+        const token = current != null
             ? this.fileInfoIndex.invalidateForDiskMutation(uri)
             : this.fileInfoIndex.beginDiskIndex(uri)
         if (token == null) {

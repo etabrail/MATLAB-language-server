@@ -1,12 +1,12 @@
 // Copyright 2024 The MathWorks, Inc.
 
 import * as fs from 'fs/promises';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { promisify } from 'util';
 import * as path from 'path';
 import Logger from '../logging/Logger';
 
-const execPromise = promisify(exec);
+const execFilePromise = promisify(execFile);
 
 /**
  * Creates a directory if it does not exist.
@@ -66,9 +66,7 @@ export async function resolveSymlink (executablePath: string | null): Promise<st
         return '';
     }
     try {
-        const linkTarget = await fs.readlink(executablePath);
-        const absolutePath = await fs.realpath(linkTarget);
-        return absolutePath;
+        return await fs.realpath(executablePath);
     } catch (error) {
         return path.resolve(executablePath);
     }
@@ -82,8 +80,10 @@ export async function resolveSymlink (executablePath: string | null): Promise<st
  */
 export async function findExecutableOnPath (executable: string): Promise<string | null> {
     try {
-        const { stdout } = await execPromise(`which ${executable}`);
-        return stdout.trim();
+        const lookupCommand = process.platform === 'win32' ? 'where' : 'which';
+        const { stdout } = await execFilePromise(lookupCommand, [executable]);
+        const firstLine = stdout.split(/\r?\n/).map(line => line.trim()).find(line => line.length > 0);
+        return firstLine ?? null;
     } catch (err) {
         return null;
     }

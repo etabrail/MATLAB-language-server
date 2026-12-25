@@ -70,15 +70,42 @@ export async function launchNewMatlab (
             NotificationService.sendNotification(Notification.LicensingServerUrl, url)
             NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
 
-            return await new Promise<MatlabSession>((resolve) => {
+            return await new Promise<MatlabSession>((resolve, reject) => {
+                let settled = false
+                const cleanup = (): void => {
+                    matlabLifecycleManager.eventEmitter.removeListener('StartLicensedMatlab', onStartLicensed)
+                    matlabLifecycleManager.eventEmitter.removeListener('launchCancelled', onCancelled)
+                }
+                const onCancelled = (): void => {
+                    if (settled) return
+                    settled = true
+                    cleanup()
+                    reject(new Error('MATLAB startup cancelled'))
+                }
+                const onStartLicensed = (): void => {
+                    if (settled) return
+                    cleanup()
+                    void (async () => {
+                        try {
+                            // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
+                            environmentVariables = await licensing.setupEnvironmentVariables()
+                            const session = await startMatlabSession(environmentVariables, onSessionCreated)
+                            if (!settled) {
+                                settled = true
+                                resolve(session)
+                            }
+                        } catch (err: unknown) {
+                            if (!settled) {
+                                settled = true
+                                reject(err)
+                            }
+                        }
+                    })()
+                }
                 // Setup a onetime event listener for starting matlab session with licensing environment variables.
                 // The 'StartLicensedMatlab' event will be fired by the licensing server after licensing is successful.
-                // eslint-disable-next-line @typescript-eslint/no-misused-promises
-                matlabLifecycleManager.eventEmitter.once('StartLicensedMatlab', async () => {
-                // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
-                    environmentVariables = await licensing.setupEnvironmentVariables()
-                    resolve(await startMatlabSession(environmentVariables, onSessionCreated))
-                })
+                matlabLifecycleManager.eventEmitter.once('StartLicensedMatlab', onStartLicensed)
+                matlabLifecycleManager.eventEmitter.once('launchCancelled', onCancelled)
             })
         } else {
             // Found cached licensing, so just marshal environment variables and pass it on for MATLAB launch.
@@ -116,9 +143,9 @@ async function startMatlabSession (
             reject(err)
         }
 
-        // Setup file watch for MATLAB starting
-        const outFile = path.join(Logger.logDir, 'matlabls_conn.json')
+        // Setup file watch for MATLAB starting (scoped per session so reconnects never read stale files)
         const matlabSession = new LocalMatlabSession()
+        const outFile = path.join(Logger.logDir, `matlabls_conn_${matlabSession.sessionId}.json`)
         onSessionCreated?.(matlabSession as MatlabSession)
 
         if (!matlabSession.isActive()) {
@@ -133,6 +160,7 @@ async function startMatlabSession (
 
         matlabSession.eventEmitter.once('shutdown', () => {
             void watcher.close()
+            void fsPromises.rm(outFile, { force: true })
             rejectOnce(new Error('MATLAB startup cancelled'))
         })
 

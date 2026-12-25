@@ -79,7 +79,7 @@ function stripUnescapedTrailingWhitespace (line: string): string {
  * leading '/', and trailing '/') into a RegExp matching POSIX-slash relative paths
  * or basenames, preserving backslash escapes (\*, \?, \[, \ , \\).
  */
-function globToRegex (pattern: string, caseInsensitive: boolean): RegExp {
+function globToRegex (pattern: string, caseInsensitive: boolean): RegExp | null {
     let regexStr = '^'
     let i = 0
 
@@ -157,7 +157,12 @@ function globToRegex (pattern: string, caseInsensitive: boolean): RegExp {
     }
 
     regexStr += '$'
-    return new RegExp(regexStr, caseInsensitive ? 'i' : '')
+    try {
+        return new RegExp(regexStr, caseInsensitive ? 'i' : '')
+    } catch {
+        // Malformed character classes (e.g. reversed range `[z-a]`) must not crash indexing or planning.
+        return null
+    }
 }
 
 function compileIgnorePattern (rawLine: string, caseInsensitive: boolean): CompiledIgnoreRule | null {
@@ -201,12 +206,16 @@ function compileIgnorePattern (rawLine: string, caseInsensitive: boolean): Compi
         return null
     }
 
+    const regex = globToRegex(line, caseInsensitive)
+    if (regex == null) {
+        return null
+    }
     return {
         rawPattern: rawLine,
         negated,
         dirOnly,
         rooted,
-        regex: globToRegex(line, caseInsensitive)
+        regex
     }
 }
 
@@ -324,9 +333,13 @@ export default class WorkspaceIgnoreMatcher {
         const pathLib = this.platform === 'win32' ? path.win32 : path.posix
         const rel = this.getWorkspaceRelativePosixPath(fsPath)
 
-        // Check segments relative to base/workspace root when available, else full path segments
+        // Check segments relative to base/workspace root when available, else full path segments.
+        // A configured workspace root itself (`rel === ''`) is never pruned by ancestor segments above it.
+        if (rel === '') {
+            return false
+        }
         let segments: string[]
-        if (rel != null && rel.length > 0) {
+        if (rel != null) {
             segments = rel.split('/')
         } else {
             const root = pathLib.parse(fsPath).root

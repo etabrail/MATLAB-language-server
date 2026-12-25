@@ -22,6 +22,7 @@ import { referenceLocationKey } from '../indexing/ReferenceOccurrences'
 import { RenameEdit, RenameEditSet } from './RenameEditSet'
 import {
     classifyMethodAttributes,
+    classifyPropertyAttributes,
     EMPTY_SCOPE_IMPORT_TABLE,
     ExactImportStatementItem,
     extractAccessorPropertySuffixRange,
@@ -184,6 +185,7 @@ export const MATLAB_CONTEXT_SENSITIVE_KEYWORDS: ReadonlySet<string> = new Set([
 ])
 
 const SHADOWING_FILE_EXT_RE = /\.(?:m|p|mlx|slx|mdl|mex[a-z0-9]+)$/i
+const WINDOWS_RESERVED_DEVICE_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 
 function isMissingFsError (err: unknown): boolean {
     const code = (err as NodeJS.ErrnoException)?.code
@@ -412,7 +414,9 @@ function isSamePathOrDescendant (candidatePath: string, rootPath: string): boole
 }
 
 function matchesFsName (actual: string, expected: string): boolean {
-    return process.platform === 'win32' ? actual.toLowerCase() === expected.toLowerCase() : actual === expected
+    return process.platform === 'win32' || process.platform === 'darwin'
+        ? actual.toLowerCase() === expected.toLowerCase()
+        : actual === expected
 }
 
 /**
@@ -1027,7 +1031,7 @@ function collectUneditedBareReferencesInScope (
                 continue
             }
             const comps = sourceIndex != null ? splitClassRefComponents(sourceIndex, classRef) : [classRef]
-            if (comps.length !== 1 || comps[0].name !== name) {
+            if (comps.length === 0 || comps[0].name !== name || isPrecededByQuestionMark(sourceIndex, comps[0].range)) {
                 continue
             }
             if (findEnclosingValidatorScope(fileScopes, comps[0].range.start).scopeKey !== ctx.scopeKey) {
@@ -1164,6 +1168,17 @@ function isPrecededByMemberDot (sourceIndex: SourceIndex | null, range: Range): 
     return idx >= 0 && sourceIndex.text[idx] === '.' && !(idx >= 2 && sourceIndex.text.slice(idx - 2, idx + 1) === '...')
 }
 
+function isPrecededByQuestionMark (sourceIndex: SourceIndex | null, range: Range): boolean {
+    if (sourceIndex == null) {
+        return false
+    }
+    let idx = sourceIndex.positionToOffset(range.start) - 1
+    while (idx >= 0 && (sourceIndex.text[idx] === ' ' || sourceIndex.text[idx] === '\t')) {
+        idx -= 1
+    }
+    return idx >= 0 && sourceIndex.text[idx] === '?'
+}
+
 /**
  * Validates a Wave 6 cross-file or local MATLAB rename against:
  * 1. Dynamic MVM `namelengthmax` + `iskeyword` + context-sensitive keywords + no-op check
@@ -1234,6 +1249,15 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             status: 'rejected',
             reasonCode: 'context_keyword',
             reason: `"${newName}" is a context-sensitive MATLAB declaration keyword and is rejected to prevent ambiguous parsing.`
+        }
+    }
+
+    if (process.platform === 'win32' && plannedRenames.length > 0 && WINDOWS_RESERVED_DEVICE_NAME_RE.test(newName)) {
+        return {
+            ok: false,
+            status: 'rejected',
+            reasonCode: 'invalid_identifier',
+            reason: `"${newName}" is a reserved Windows device filename and cannot be used as a file or class folder name.`
         }
     }
 
@@ -1323,14 +1347,20 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         const affectedScopes: ValidatorScopeContext[] = []
         if (target.localSubtype === 'local_function') {
             affectedScopes.push(...scopes)
-        } else if (target.localSubtype === 'nested_function' && enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
-            const ownerScope = enclosingCtx.scope.parentScope instanceof MatlabFunctionScopeInfo
-                ? enclosingCtx.scope.parentScope
-                : enclosingCtx.scope
-            for (const ctx of scopes) {
-                if (ctx.scope === ownerScope || ctx.parentFunctionScopes.includes(ownerScope)) {
-                    affectedScopes.push(ctx)
+        } else if (target.localSubtype === 'nested_function') {
+            const declPos = target.localDeclarations[0]?.range.start ?? targetPosition
+            const declCtx = findEnclosingValidatorScope(scopes, declPos)
+            if (declCtx.scope instanceof MatlabFunctionScopeInfo) {
+                const ownerScope = declCtx.scope.parentScope instanceof MatlabFunctionScopeInfo
+                    ? declCtx.scope.parentScope
+                    : declCtx.scope
+                for (const ctx of scopes) {
+                    if (ctx.scope === ownerScope || ctx.parentFunctionScopes.includes(ownerScope)) {
+                        affectedScopes.push(ctx)
+                    }
                 }
+            } else {
+                affectedScopes.push(declCtx)
             }
         } else if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
             // Variable target: find owning function scope (walking up for nested_shared_var,
@@ -1444,24 +1474,17 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 emitBindingConflict('explicit_import', winningImport.uri, importRange, bindingConflictMessage('explicit_import', oldName, newName, targetUri, ctx, winningImport.qualifiedName))
             }
 
-            // Reject shadowing ANY existing bare `functionOrUnboundReference` in the affected scope!
-            const bareRefInfo = ctx.scope.functionOrUnboundReferences.get(newName)
-            if (bareRefInfo != null) {
-                for (const ref of bareRefInfo.references) {
-                    if (ref.components.length === 0 || ref.components[0].name !== newName) {
-                        continue
-                    }
-                    const refRange = ref.components[0].range
-                    if (edits.has(referenceLocationKey({ uri: targetUri, range: refRange }))) {
-                        continue
-                    }
-                    emitSiteConflict(
-                        'shadows_bare_reference',
-                        targetUri,
-                        refRange,
-                        `Renaming "${oldName}" to "${newName}" would shadow existing call/reference "${newName}" at line ${refRange.start.line + 1}.`
-                    )
-                }
+            // Reject shadowing ANY existing bare function/unbound or class reference in the affected scope!
+            const uneditedBareRanges = collectUneditedBareReferencesInScope(
+                ctx, codeInfo, targetUri, sourceIndex, newName, edits, scopes
+            )
+            for (const refRange of uneditedBareRanges) {
+                emitSiteConflict(
+                    'shadows_bare_reference',
+                    targetUri,
+                    refRange,
+                    `Renaming "${oldName}" to "${newName}" would shadow existing call/reference "${newName}" at line ${refRange.start.line + 1}.`
+                )
             }
         }
 
@@ -1627,24 +1650,37 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const classFolderFsPath = classDefFolder != null ? tryGetNormalizedFsPath(classDefFolder) : null
             if (classFolderFsPath != null) {
                 const candidateFsPath = path.join(classFolderFsPath, `${newName}.m`)
-                try {
-                    await fs.lstat(candidateFsPath)
-                    resourceConflicts.recordMove({
-                        uri: toCanonicalFileUri(candidateFsPath),
-                        cause: 'filesystem_shadowing',
-                        message: `Class "${className ?? ''}" already has an external file "${newName}.m" in "${classFolderFsPath}".`
-                    }, [])
-                } catch (err: unknown) {
-                    if (!isMissingFsError(err)) {
-                        return {
-                            ok: false,
-                            status: 'partial',
-                            reason: `Failed to inspect class member destination "${toCanonicalFileUri(candidateFsPath)}": ${String(err)}`
+                const shadowPaths = await collectShadowingEntries(classFolderFsPath, newName, {
+                    checkAtClass: false,
+                    checkPlusPkg: false
+                })
+                if (shadowPaths.length > 0) {
+                    const siblingConflicts = shadowPaths.map(shadowPath => ({
+                        uri: toCanonicalFileUri(shadowPath),
+                        cause: 'filesystem_shadowing' as const,
+                        message: `Class "${className ?? ''}" already has an external file "${path.basename(shadowPath)}" in "${classFolderFsPath}".`
+                    }))
+                    resourceConflicts.recordMove(null, siblingConflicts)
+                } else {
+                    try {
+                        await fs.lstat(candidateFsPath)
+                        resourceConflicts.recordMove({
+                            uri: toCanonicalFileUri(candidateFsPath),
+                            cause: 'filesystem_shadowing',
+                            message: `Class "${className ?? ''}" already has an external file "${newName}.m" in "${classFolderFsPath}".`
+                        }, [])
+                    } catch (err: unknown) {
+                        if (!isMissingFsError(err)) {
+                            return {
+                                ok: false,
+                                status: 'partial',
+                                reason: `Failed to inspect class member destination "${toCanonicalFileUri(candidateFsPath)}": ${String(err)}`
+                            }
                         }
-                    }
-                    expectedAbsentPath = {
-                        uri: toCanonicalFileUri(candidateFsPath),
-                        fsPath: candidateFsPath
+                        expectedAbsentPath = {
+                            uri: toCanonicalFileUri(candidateFsPath),
+                            fsPath: candidateFsPath
+                        }
                     }
                 }
             }
@@ -2059,7 +2095,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 // Check every bare edited site inside this class file (Steps 1-6, release-aware ordered wildcard)
                 for (const edit of edits.getFile(cKey)?.edits ?? []) {
                     const loc = edit.location
-                    if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass') {
+                    if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass' || edit.role === 'layout') {
                         continue
                     }
                     if (isPrecededByMemberDot(cSource, loc.range)) {
@@ -2166,7 +2202,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
 
                 for (const edit of edits.getFile(cKey)?.edits ?? []) {
                     const loc = edit.location
-                    if (edit.role === 'declaration') {
+                    if (edit.role === 'declaration' || edit.role === 'layout') {
                         continue
                     }
                     if (isPrecededByMemberDot(cSource, loc.range)) {
@@ -2644,8 +2680,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         inspectDestinationProbe(probeResults[subProbe.idx], subProbe.qualified, true)
     }
 
-    // Also check `+Class/newName.*` on disk inside workspace folders for static methods (in case `+Class` is
-    // in a sibling workspace root not yet matched by `which` or with an unsaved/case-differing name)
+    // Also check `+Class/newName.*` on disk inside workspace folders for static methods and class renames
+    // (in case `+Class` is in a sibling workspace root not yet matched by `which` or with an unsaved/case-differing name)
     if (target.kind === 'static_method' && eligibleWorkspaceKeys != null) {
         const expectedClassNamespaces = new Set<string>([
             target.qualifiedClassName,
@@ -2666,6 +2702,51 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         `Static method "${e.codeInfo.package}.${newName}" would be shadowed by namespace member in "${e.uri}".`,
                         target.classDefUri
                     )
+                }
+            }
+        }
+    } else if (target.kind === 'class' && eligibleWorkspaceKeys != null) {
+        const classEntry = fileInfoIndex.getEntryByCanonicalKey(target.canonicalDefKey)
+        const classInfo = classEntry?.status === 'ok' ? classEntry.codeInfo?.globalScopeInfo.classScope : undefined
+        const classQualifiedMembers = new Set<string>()
+        if (classInfo != null) {
+            for (const [mName, mInfo] of classInfo.functionScopes.entries()) {
+                if (mInfo.isStaticMethod) {
+                    classQualifiedMembers.add(mName)
+                }
+            }
+            for (const enumName of classInfo.enumerations.keys()) {
+                classQualifiedMembers.add(enumName)
+            }
+            const classSourceIndex = classEntry != null
+                ? SourceIndex.forEntry(classEntry, documentManager)
+                : null
+            if (classSourceIndex != null && classInfo.classdefInfo != null) {
+                for (const prop of classInfo.properties.values()) {
+                    const attrs = classifyPropertyAttributes(classSourceIndex, classInfo.classdefInfo, prop)
+                    if (attrs.isConstant === true) {
+                        classQualifiedMembers.add(prop.name)
+                    }
+                }
+            }
+        }
+        if (classQualifiedMembers.size > 0) {
+            for (const wsKey of eligibleWorkspaceKeys) {
+                const e = fileInfoIndex.getEntryByCanonicalKey(wsKey)
+                if (e?.status !== 'ok' || e.codeInfo == null || e.codeInfo.package !== postRenameQualified) {
+                    continue
+                }
+                for (const memberName of classQualifiedMembers) {
+                    const fn = e.codeInfo.globalScopeInfo.functionScopes.get(memberName)
+                    const cls = e.codeInfo.globalScopeInfo.classScope
+                    if ((fn?.isPublic === true) || (cls?.classdefInfo?.declarationNameId.name === memberName)) {
+                        emitDestinationConflict(
+                            'namespace_precedence_shadowing',
+                            e.uri,
+                            `Class member "${postRenameQualified}.${memberName}" would be shadowed by namespace member in "${e.uri}".`,
+                            targetUri
+                        )
+                    }
                 }
             }
         }
@@ -2845,8 +2926,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         // Simulate MathWorks 10-step Function Precedence Order at EVERY edited site in this caller!
         for (const edit of caller.edits) {
             const loc = edit.location
-            // Declarations, imports and meta-class expressions do not resolve via bare call precedence
-            if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass') {
+            // Declarations, imports, layout string literals, and meta-class expressions do not resolve via bare call precedence
+            if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass' || edit.role === 'layout') {
                 continue
             }
             // Classdef `baseClasses` (`classdef Sub < OldClass`) resolves via direct qualified path, not local call precedence

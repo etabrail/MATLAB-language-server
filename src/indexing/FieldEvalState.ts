@@ -379,10 +379,44 @@ function resolveExactScalarStructValue (graph: VersionGraph, versions: VersionSe
 }
 
 function containsAbsentBranch (graph: VersionGraph, versions: VersionSet): boolean {
+    const absentMemo = new Map<VersionId, boolean>()
+    for (const id of versions) {
+        if (containsAbsentBranchMemo(graph, id, absentMemo)) {
+            return true
+        }
+    }
+    return false
+}
+
+function containsAbsentBranchMemo (
+    graph: VersionGraph,
+    startId: VersionId,
+    absentMemo: Map<VersionId, boolean>
+): boolean {
+    const cached = absentMemo.get(startId)
+    if (cached != null) {
+        return cached
+    }
     const seen = new Set<VersionId>()
-    const stack = Array.from(versions)
+    const parentOf = new Map<VersionId, VersionId | null>()
+    const stack: VersionId[] = [startId]
+    parentOf.set(startId, null)
+
+    const markWitnessPathTrue = (leafId: VersionId): void => {
+        let cur: VersionId | null | undefined = leafId
+        while (cur != null) {
+            absentMemo.set(cur, true)
+            cur = parentOf.get(cur)
+        }
+    }
+
     for (let id = stack.pop(); id != null; id = stack.pop()) {
-        if (seen.has(id)) {
+        const memoVal = absentMemo.get(id)
+        if (memoVal === true) {
+            markWitnessPathTrue(id)
+            return true
+        }
+        if (memoVal === false || seen.has(id)) {
             continue
         }
         seen.add(id)
@@ -392,22 +426,35 @@ function containsAbsentBranch (graph: VersionGraph, versions: VersionSet): boole
         }
         if (node.kind === 'copy') {
             for (const parentId of node.from) {
+                if (!seen.has(parentId) && !parentOf.has(parentId)) {
+                    parentOf.set(parentId, id)
+                }
                 stack.push(parentId)
             }
         } else if (node.kind === 'write') {
             for (const parentId of node.prev) {
+                if (!seen.has(parentId) && !parentOf.has(parentId)) {
+                    parentOf.set(parentId, id)
+                }
                 stack.push(parentId)
             }
         } else if (node.kind === 'branch_join') {
             if (node.hasAbsentBranch === true) {
+                markWitnessPathTrue(id)
                 return true
             }
             for (const branch of node.branches) {
                 for (const parentId of branch) {
+                    if (!seen.has(parentId) && !parentOf.has(parentId)) {
+                        parentOf.set(parentId, id)
+                    }
                     stack.push(parentId)
                 }
             }
         }
+    }
+    for (const visitedId of seen) {
+        absentMemo.set(visitedId, false)
     }
     return false
 }
@@ -423,56 +470,87 @@ function collectNonAbsentScalarBranches (
     if (versions.size === 0) {
         return false
     }
-    const pushUnique = (vs: VersionSet): void => {
-        if (!out.some(existing => setsEqual(existing, vs))) {
-            out.push(vs)
+    const absentMemo = new Map<VersionId, boolean>()
+    const outIds = new Set<VersionId>()
+    const pushUniqueId = (id: VersionId): void => {
+        if (!outIds.has(id)) {
+            outIds.add(id)
+            out.push(new Set([id]))
         }
     }
-    for (const id of versions) {
+
+    interface BranchFrame {
+        readonly id: VersionId | null
+        readonly childSets: readonly VersionSet[]
+        setIdx: number
+        iter: Iterator<VersionId> | null
+    }
+
+    const frames: BranchFrame[] = [{ id: null, childSets: [versions], setIdx: 0, iter: null }]
+    while (frames.length > 0) {
+        const frame = frames[frames.length - 1]
+        if (frame.iter == null) {
+            if (frame.setIdx >= frame.childSets.length) {
+                frames.pop()
+                if (frame.id != null) {
+                    visiting.delete(frame.id)
+                    okIds.add(frame.id)
+                }
+                continue
+            }
+            const nextSet = frame.childSets[frame.setIdx]
+            if (nextSet.size === 0) {
+                visiting.clear()
+                return false
+            }
+            frame.iter = nextSet.values()
+        }
+
+        const step = frame.iter.next()
+        if (step.done === true) {
+            frame.iter = null
+            frame.setIdx += 1
+            continue
+        }
+
+        const id = step.value
         if (okIds.has(id)) {
             continue
         }
         if (visiting.has(id) || (graph.nodeTaints.get(id)?.length ?? 0) > 0) {
+            visiting.clear()
             return false
         }
         // Keep complete subgraphs intact so shape walks starting at a copy node retain the edge.
-        if (!containsAbsentBranch(graph, new Set([id]))) {
+        if (!containsAbsentBranchMemo(graph, id, absentMemo)) {
             if (!proveExactScalarStructNode(graph, id, proven)) {
+                visiting.clear()
                 return false
             }
             okIds.add(id)
-            pushUnique(new Set([id]))
+            pushUniqueId(id)
             continue
         }
         const node = graph.nodes.get(id)
         if (node == null) {
+            visiting.clear()
             return false
         }
         switch (node.kind) {
             case 'copy':
                 visiting.add(id)
-                if (!collectNonAbsentScalarBranches(graph, node.from, visiting, okIds, proven, out)) {
-                    visiting.delete(id)
-                    return false
-                }
-                visiting.delete(id)
-                okIds.add(id)
+                frames.push({ id, childSets: [node.from], setIdx: 0, iter: null })
                 break
             case 'branch_join':
                 if (node.branches.length === 0) {
+                    visiting.clear()
                     return false
                 }
                 visiting.add(id)
-                for (const branch of node.branches) {
-                    if (!collectNonAbsentScalarBranches(graph, branch, visiting, okIds, proven, out)) {
-                        visiting.delete(id)
-                        return false
-                    }
-                }
-                visiting.delete(id)
-                okIds.add(id)
+                frames.push({ id, childSets: node.branches, setIdx: 0, iter: null })
                 break
             default:
+                visiting.clear()
                 return false
         }
     }

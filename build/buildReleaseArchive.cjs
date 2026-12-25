@@ -83,14 +83,23 @@ function resolvePackageDir (nodeModulesRoots, packageName) {
  */
 function collectRuntimeClosure (repoRoot, externals) {
     const topNodeModules = path.join(repoRoot, 'node_modules')
+    const realTopNodeModules = fs.existsSync(topNodeModules) ? fs.realpathSync(topNodeModules) : topNodeModules
     const visitedDirs = new Map() // archivePrefix -> absDir
     const packageNames = new Set()
 
     function visit (packageName, searchRoots) {
         const pkgDir = resolvePackageDir(searchRoots, packageName)
         const relFromTop = path.relative(topNodeModules, pkgDir).split(path.sep).join('/')
-        if (relFromTop.startsWith('..') || path.isAbsolute(relFromTop)) {
+        if (relFromTop === '..' || relFromTop.startsWith('../') || path.isAbsolute(relFromTop)) {
             throw new Error(`Resolved package "${packageName}" outside node_modules: ${pkgDir}`)
+        }
+        if (fs.lstatSync(pkgDir).isSymbolicLink()) {
+            throw new Error(`Refusing to bundle symbolic link package "${packageName}": ${pkgDir}`)
+        }
+        const realPkgDir = fs.realpathSync(pkgDir)
+        const realRel = path.relative(realTopNodeModules, realPkgDir).split(path.sep).join('/')
+        if (realRel === '..' || realRel.startsWith('../') || path.isAbsolute(realRel)) {
+            throw new Error(`Resolved package "${packageName}" escapes node_modules via symlink: ${pkgDir} -> ${realPkgDir}`)
         }
         const archivePrefix = `node_modules/${relFromTop}`
         packageNames.add(packageName)
@@ -228,19 +237,39 @@ function padToBlock (buf) {
  * Produces a deterministic POSIX USTAR/PAX `.tar.gz` buffer from `{ archivePath, content, mode }[]`.
  */
 function createDeterministicTarGz (entries) {
-    const sorted = [...entries].sort((a, b) => compareCodeUnits(a.archivePath, b.archivePath))
+    const normalizedEntries = entries.map(entry => {
+        const cleanPath = String(entry.archivePath ?? '').replace(/\\/g, '/')
+        const segments = cleanPath.split('/')
+        if (
+            !cleanPath ||
+            cleanPath.startsWith('/') ||
+            cleanPath.endsWith('/') ||
+            cleanPath.includes(':') ||
+            cleanPath.includes('\0') ||
+            cleanPath.includes('\r') ||
+            cleanPath.includes('\n') ||
+            segments.some(seg => seg === '' || seg === '.' || seg === '..')
+        ) {
+            throw new Error(`Unsafe archive path: ${entry.archivePath}`)
+        }
+        return { ...entry, cleanPath }
+    })
+    const sorted = normalizedEntries.sort((a, b) => compareCodeUnits(a.cleanPath, b.cleanPath))
     const seen = new Set()
+    const seenFolded = new Set()
     const chunks = []
 
     for (const entry of sorted) {
-        const cleanPath = entry.archivePath.replace(/\\/g, '/')
-        if (!cleanPath || cleanPath.startsWith('/') || cleanPath.split('/').includes('..')) {
-            throw new Error(`Unsafe archive path: ${entry.archivePath}`)
-        }
+        const cleanPath = entry.cleanPath
         if (seen.has(cleanPath)) {
             throw new Error(`Duplicate archive entry: ${cleanPath}`)
         }
+        const folded = cleanPath.toLowerCase()
+        if (seenFolded.has(folded)) {
+            throw new Error(`Case-colliding archive entry: ${cleanPath}`)
+        }
         seen.add(cleanPath)
+        seenFolded.add(folded)
 
         const content = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(entry.content, 'utf8')
         const ustar = splitUstarPath(cleanPath)
@@ -279,8 +308,17 @@ function createDeterministicTarGz (entries) {
 
 function writeFileAtomic (filePath, content) {
     const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-    fs.writeFileSync(tmpPath, content)
-    fs.renameSync(tmpPath, filePath)
+    try {
+        fs.writeFileSync(tmpPath, content)
+        fs.renameSync(tmpPath, filePath)
+    } catch (err) {
+        try {
+            fs.unlinkSync(tmpPath)
+        } catch {
+            // Best-effort cleanup of failed atomic staging file
+        }
+        throw err
+    }
 }
 
 function buildReleaseArchive (options = {}) {

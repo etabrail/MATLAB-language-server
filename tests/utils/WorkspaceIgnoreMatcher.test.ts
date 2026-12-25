@@ -158,4 +158,15 @@ describe('WorkspaceIgnoreMatcher', () => {
         assert.strictEqual(starMatcher.isFileIgnored('/repo/deep/target.m'), true)
         assert.strictEqual(starMatcher.isFileIgnored('/repo/deep/x/y/target.m'), true)
     })
+
+    it('does not prune a configured workspace root under an ignored ancestor and tolerates malformed char classes', () => {
+        const matcher = new WorkspaceIgnoreMatcher({
+            ignoredPaths: ['[z-a]', 'ignored/**'],
+            workspaceFolderUris: ['file:///home/.cache/my_repo'],
+            platform: 'linux'
+        })
+        assert.strictEqual(matcher.shouldDescendDirectory('/home/.cache/my_repo'), true)
+        assert.strictEqual(matcher.isFileIgnored('/home/.cache/my_repo/app.m'), false)
+        assert.strictEqual(matcher.isFileIgnored('/home/.cache/my_repo/ignored/a.m'), true)
+    })
 })

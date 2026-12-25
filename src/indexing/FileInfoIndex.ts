@@ -1034,7 +1034,7 @@ class FileInfoIndex {
             if (aIsClassdef !== bIsClassdef) {
                 return aIsClassdef - bIsClassdef
             }
-            return a.canonicalKey.localeCompare(b.canonicalKey)
+            return a.canonicalKey < b.canonicalKey ? -1 : a.canonicalKey > b.canonicalKey ? 1 : 0
         })
 
         const nextClassInfo = new MatlabClassInfo()

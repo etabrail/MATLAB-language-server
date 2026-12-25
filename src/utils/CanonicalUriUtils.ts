@@ -222,7 +222,7 @@ export function toCanonicalFileUri (
             }).toString()
         }
         if (platform === process.platform) {
-            return URI.file(path.normalize(parsed.fsPath)).toString()
+            return URI.file(stripTrailingSeparator(path.normalize(parsed.fsPath), platform)).toString()
         }
         const normalizedPath = uriToNormalizedFsPathForPlatform(parsed, platform)
         return URI.from({ scheme: 'file', path: normalizedPath }).toString()
@@ -244,7 +244,7 @@ export function toCanonicalFileUri (
 
     if (isAbsoluteFsPath(uriOrFsPath, platform)) {
         if (platform === process.platform) {
-            return URI.file(path.normalize(uriOrFsPath)).toString()
+            return URI.file(stripTrailingSeparator(path.normalize(uriOrFsPath), platform)).toString()
         }
         const pathLib = platform === 'win32' ? path.win32 : path.posix
         const normalized = stripTrailingSeparator(pathLib.normalize(uriOrFsPath), platform)
@@ -417,8 +417,55 @@ export function isInPrivateFolder (
     return platform === 'win32' ? parentName.toLowerCase() === 'private' : parentName === 'private'
 }
 
-/** Returns true when any path segment is a case-insensitive `private` folder name. */
-export function hasPrivateFolderSegment (uri: string): boolean {
-    const normalized = uri.replace(/\\/g, '/')
-    return /(?:^|\/)private\//i.test(normalized)
+/**
+ * Returns true when `uri` resides in a MATLAB `private/` folder (either directly inside
+ * `private/` or inside `@Class`/`+pkg` namespace directories directly nested under `private/`).
+ *
+ * Avoids false positives on non-MATLAB ancestor segments such as macOS `/private/var/...`,
+ * `/private/tmp/...`, or user directories named `private` above a workspace root.
+ */
+export function hasPrivateFolderSegment (
+    uri: string,
+    platform: NodeJS.Platform = process.platform
+): boolean {
+    const isPrivateName = (segment: string): boolean => (
+        platform === 'win32' || platform === 'darwin'
+            ? segment.toLowerCase() === 'private'
+            : segment === 'private'
+    )
+    const isMatlabContainerSegment = (segment: string): boolean => (
+        (segment.startsWith('@') || segment.startsWith('+')) && segment.length > 1
+    )
+
+    const pathLib = platform === 'win32' ? path.win32 : path.posix
+    const normalizedFsPath = tryGetNormalizedFsPath(uri, platform)
+    if (normalizedFsPath != null) {
+        let currentDir = dirnameNormalizedPath(normalizedFsPath, platform)
+        while (true) {
+            const segment = pathLib.basename(currentDir)
+            if (isPrivateName(segment)) {
+                return true
+            }
+            if (!isMatlabContainerSegment(segment)) {
+                return false
+            }
+            const parentDir = dirnameNormalizedPath(currentDir, platform)
+            if (parentDir === currentDir) {
+                return false
+            }
+            currentDir = parentDir
+        }
+    }
+
+    const segments = uri.replace(/\\/g, '/').split('/').filter(s => s.length > 0)
+    for (let i = segments.length - 2; i >= 0; i--) {
+        const segment = segments[i]
+        if (isPrivateName(segment)) {
+            return true
+        }
+        if (!isMatlabContainerSegment(segment)) {
+            return false
+        }
+    }
+    return false
 }

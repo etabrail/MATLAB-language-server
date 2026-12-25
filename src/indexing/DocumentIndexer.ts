@@ -3,7 +3,7 @@
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import Indexer, { IndexSingleResult } from './Indexer'
 import FileInfoIndex, { FileIndexEntry, IndexWriteToken } from './FileInfoIndex'
-import { canonicalFileKey, isFileUri } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, hasNonFileUriScheme, isFileUri } from '../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../utils/FileNameUtils'
 import Logger from '../logging/Logger'
 
@@ -129,7 +129,7 @@ export default class DocumentIndexer {
         // WorkspaceIndexer.pendingMutations from transitively awaiting an open task that
         // joined activeIndexPromise.
         const runDiskReindex = async (): Promise<IndexSingleResult> => {
-            if (isFileUri(uri) && !FileNameUtils.isMFile(uri)) {
+            if (hasNonFileUriScheme(uri) || (isFileUri(uri) && !FileNameUtils.isMFile(uri))) {
                 const deleted = this.fileInfoIndex.deleteFileIfTokenMatches(uri, closedToken)
                 return deleted ? { status: 'deleted' } : { status: 'stale' }
             }

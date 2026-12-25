@@ -1880,21 +1880,22 @@ function sweepAndAccumulateFunctionlikeReferencesClass (
         // we only want to consider method scopes in that same file in
         // that case
         if (tp.type === FunctionlikeType.Method || methodFunctionScopeInfo.parentScope instanceof MatlabClassdefInfo) {
-            if (tp.type === FunctionlikeType.Function) {
-                tp.initialCall = false
+            const methodTp: FunctionlikeTypeParams = { ...tp }
+            if (methodTp.type === FunctionlikeType.Function) {
+                methodTp.initialCall = false
             }
 
-            if (tp.type === FunctionlikeType.Method) {
+            if (methodTp.type === FunctionlikeType.Method) {
                 const potentialShadowingLocalFunction: MatlabFunctionInfo | undefined =
                     getGlobalScopeOf(methodFunctionScopeInfo).functionScopes.get(idFirstComponentName)
 
                 if ((potentialShadowingLocalFunction != null) && !potentialShadowingLocalFunction.isMethod) {
-                    tp.skipFunctionSyntaxReferences = true
+                    methodTp.skipFunctionSyntaxReferences = true
                 }
             }
 
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
-                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, { ...tp }, sourceIndex
+                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, methodTp, sourceIndex
             )
         }
     }
@@ -2126,9 +2127,13 @@ async function findDefinitionUriOnPath (
 
     if (resolved.status === 'resolved') {
         // Ensure URI is not a directory. This can occur with some packages.
-        const fileStats = await fs.stat(resolved.fsPath)
-        if (!fileStats.isDirectory()) {
-            return resolved.uri
+        try {
+            const fileStats = await fs.stat(resolved.fsPath)
+            if (!fileStats.isDirectory()) {
+                return resolved.uri
+            }
+        } catch {
+            return null
         }
     }
 

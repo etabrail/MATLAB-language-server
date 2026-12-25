@@ -5406,7 +5406,8 @@ async function verifyAndScanEntries (
             : deps.fileInfoIndex.getEntryByCanonicalKey(key)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
             if (!skippedKeys.has(key)) {
-                extraFailedFiles.push(entry?.uri ?? key)
+                const failedUri = entry?.uri ?? (key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : toCanonicalFileUri(key))
+                extraFailedFiles.push(failedUri)
             }
             continue
         }
@@ -7110,7 +7111,15 @@ async function analyzePrivateStaticMethodReferences (
         deps.trackedView
     )
     const scan = await verifyAndScanEntries(keysToScan, target, deps, skippedKeySet, privateStaticContext)
-    const failedFiles = Array.from(new Set([...diag.failedFiles, ...scan.extraFailedFiles])).sort()
+    const failedByKey = new Map<string, string>()
+    for (const uri of [...diag.failedFiles, ...scan.extraFailedFiles]) {
+        const canonical = toCanonicalFileUri(uri)
+        const key = canonicalFileKey(canonical)
+        if (!failedByKey.has(key)) {
+            failedByKey.set(key, canonical)
+        }
+    }
+    const failedFiles = Array.from(failedByKey.values()).sort()
     const skippedFiles = [...diag.skippedFiles].sort()
     return {
         occurrences: scan.occurrences,

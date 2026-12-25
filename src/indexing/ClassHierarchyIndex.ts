@@ -790,40 +790,60 @@ export class ClassHierarchyIndex {
         const activeSet = new Set<string>([rootKey])
         const visited = new Set<string>()
 
-        const dfs = (curKey: string): void => {
-            const childEdges = this.reverseEdgesByParent.get(curKey) ?? []
-            for (const edge of childEdges) {
-                const childKey = edge.childKey
-                if (activeSet.has(childKey)) {
-                    const startIdx = activeStack.indexOf(childKey)
-                    const cycleKeys = [...activeStack.slice(startIdx), childKey]
-                    const sig = cycleKeys.join('->')
-                    if (!seenSigs.has(sig)) {
-                        seenSigs.add(sig)
-                        const classes = cycleKeys.map(k => this.getNode(k)?.qualifiedName ?? k)
-                        const uris = cycleKeys
-                            .map(k => {
-                                const n = this.getNode(k)
-                                return n?.kind === 'workspace' ? n.defUri : ''
-                            })
-                            .filter(u => u.length > 0)
-                        cycles.push({ classes, uris })
-                    }
-                    continue
-                }
-                if (visited.has(childKey)) {
-                    continue
-                }
-                activeStack.push(childKey)
-                activeSet.add(childKey)
-                dfs(childKey)
-                activeSet.delete(childKey)
-                activeStack.pop()
-                visited.add(childKey)
-            }
+        interface RawDfsFrame {
+            readonly edges: readonly ClassInheritanceEdge[]
+            edgeIdx: number
+            readonly pushedKey: string | null
         }
 
-        dfs(rootKey)
+        const frames: RawDfsFrame[] = [{
+            edges: this.reverseEdgesByParent.get(rootKey) ?? [],
+            edgeIdx: 0,
+            pushedKey: null
+        }]
+
+        while (frames.length > 0) {
+            const frame = frames[frames.length - 1]
+            if (frame.edgeIdx >= frame.edges.length) {
+                frames.pop()
+                if (frame.pushedKey != null) {
+                    activeSet.delete(frame.pushedKey)
+                    activeStack.pop()
+                    visited.add(frame.pushedKey)
+                }
+                continue
+            }
+            const edge = frame.edges[frame.edgeIdx++]
+            const childKey = edge.childKey
+            if (activeSet.has(childKey)) {
+                const startIdx = activeStack.indexOf(childKey)
+                const cycleKeys = [...activeStack.slice(startIdx), childKey]
+                const sig = cycleKeys.join('->')
+                if (!seenSigs.has(sig)) {
+                    seenSigs.add(sig)
+                    const classes = cycleKeys.map(k => this.getNode(k)?.qualifiedName ?? k)
+                    const uris = cycleKeys
+                        .map(k => {
+                            const n = this.getNode(k)
+                            return n?.kind === 'workspace' ? n.defUri : ''
+                        })
+                        .filter(u => u.length > 0)
+                    cycles.push({ classes, uris })
+                }
+                continue
+            }
+            if (visited.has(childKey)) {
+                continue
+            }
+            activeStack.push(childKey)
+            activeSet.add(childKey)
+            frames.push({
+                edges: this.reverseEdgesByParent.get(childKey) ?? [],
+                edgeIdx: 0,
+                pushedKey: childKey
+            })
+        }
+
         return cycles
     }
 
@@ -999,81 +1019,102 @@ export class ClassHierarchyIndex {
             }
         }
 
-        const dfs = (
-            parentKey: string,
-            pathNamesBelowRoot: readonly string[],
-            pathKeysBelowRoot: readonly string[]
-        ): void => {
-            const childEdges = this.reverseEdgesByParent.get(parentKey) ?? []
-            for (const edge of childEdges) {
-                const childKey = edge.childKey
-                if (activeSet.has(childKey)) {
-                    const cycleStart = activeStack.indexOf(childKey)
-                    const cycleKeys = [...activeStack.slice(cycleStart), childKey]
-                    const classes = cycleKeys.map(k => this.getNode(k)?.qualifiedName ?? k)
-                    const uris = cycleKeys
-                        .map(k => {
-                            const n = this.getNode(k)
-                            return n?.kind === 'workspace' ? n.defUri : ''
-                        })
-                        .filter(u => u.length > 0)
-                    const cycleObj: HierarchyCycleInfo = { classes, uris }
-                    const sig = cycleSignature(cycleObj)
-                    if (!seenCycleSignatures.has(sig)) {
-                        seenCycleSignatures.add(sig)
-                        cycles.push(cycleObj)
-                    }
-                    continue
-                }
-
-                if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
-                    continue
-                }
-                if (edge.legality === 'unknown') {
-                    pushUnknownReason(edge.reason ?? `Undetermined inheritance legality for "${edge.rawBaseName}".`)
-                }
-
-                const childNode = this.getNode(childKey)
-                if (childNode == null) {
-                    continue
-                }
-
-                // Multiple inheritance check: validate ALL direct parent edges of `childNode`
-                const allParentsCheck = this.evaluateAllParentEdges(childKey)
-                if (!allParentsCheck.valid) {
-                    continue
-                }
-                for (const unknownReason of allParentsCheck.unknownReasons) {
-                    pushUnknownReason(unknownReason)
-                }
-
-                const nextPathNames = [...pathNamesBelowRoot, childNode.qualifiedName]
-                const nextPathKeys = [...pathKeysBelowRoot, childKey]
-                if (childNode.kind === 'workspace') {
-                    subclassesByKey.set(childKey, childNode)
-                    recordAncestors(childKey, nextPathNames, nextPathKeys)
-                }
-
-                if (fullyExplored.has(childKey)) {
-                    // Diamond path: propagate new ancestor names & keys without re-walking cycles
-                    propagateAncestorsToDescendants(childKey, nextPathNames, nextPathKeys)
-                    continue
-                }
-
-                if (childNode.kind === 'workspace' && childNode.attributes.isEffectivelySealed === 'unknown') {
-                    pushUnknownReason(`Subclass "${childNode.qualifiedName}" has undetermined Sealed/AllowedSubclasses attributes.`)
-                }
-
-                activeStack.push(childKey)
-                activeSet.add(childKey)
-                dfs(childKey, nextPathNames, nextPathKeys)
-                activeSet.delete(childKey)
-                activeStack.pop()
-                fullyExplored.add(childKey)
-            }
+        interface SubclassDfsFrame {
+            readonly edges: readonly ClassInheritanceEdge[]
+            edgeIdx: number
+            readonly pushedKey: string | null
+            readonly pathNamesBelowRoot: readonly string[]
+            readonly pathKeysBelowRoot: readonly string[]
         }
 
-        dfs(rootKey, [], [])
+        const frames: SubclassDfsFrame[] = [{
+            edges: this.reverseEdgesByParent.get(rootKey) ?? [],
+            edgeIdx: 0,
+            pushedKey: null,
+            pathNamesBelowRoot: [],
+            pathKeysBelowRoot: []
+        }]
+
+        while (frames.length > 0) {
+            const frame = frames[frames.length - 1]
+            if (frame.edgeIdx >= frame.edges.length) {
+                frames.pop()
+                if (frame.pushedKey != null) {
+                    activeSet.delete(frame.pushedKey)
+                    activeStack.pop()
+                    fullyExplored.add(frame.pushedKey)
+                }
+                continue
+            }
+            const edge = frame.edges[frame.edgeIdx++]
+            const childKey = edge.childKey
+            if (activeSet.has(childKey)) {
+                const cycleStart = activeStack.indexOf(childKey)
+                const cycleKeys = [...activeStack.slice(cycleStart), childKey]
+                const classes = cycleKeys.map(k => this.getNode(k)?.qualifiedName ?? k)
+                const uris = cycleKeys
+                    .map(k => {
+                        const n = this.getNode(k)
+                        return n?.kind === 'workspace' ? n.defUri : ''
+                    })
+                    .filter(u => u.length > 0)
+                const cycleObj: HierarchyCycleInfo = { classes, uris }
+                const sig = cycleSignature(cycleObj)
+                if (!seenCycleSignatures.has(sig)) {
+                    seenCycleSignatures.add(sig)
+                    cycles.push(cycleObj)
+                }
+                continue
+            }
+
+            if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
+                continue
+            }
+            if (edge.legality === 'unknown') {
+                pushUnknownReason(edge.reason ?? `Undetermined inheritance legality for "${edge.rawBaseName}".`)
+            }
+
+            const childNode = this.getNode(childKey)
+            if (childNode == null) {
+                continue
+            }
+
+            // Multiple inheritance check: validate ALL direct parent edges of `childNode`
+            const allParentsCheck = this.evaluateAllParentEdges(childKey)
+            if (!allParentsCheck.valid) {
+                continue
+            }
+            for (const unknownReason of allParentsCheck.unknownReasons) {
+                pushUnknownReason(unknownReason)
+            }
+
+            const nextPathNames = [...frame.pathNamesBelowRoot, childNode.qualifiedName]
+            const nextPathKeys = [...frame.pathKeysBelowRoot, childKey]
+            if (childNode.kind === 'workspace') {
+                subclassesByKey.set(childKey, childNode)
+                recordAncestors(childKey, nextPathNames, nextPathKeys)
+            }
+
+            if (fullyExplored.has(childKey)) {
+                // Diamond path: propagate new ancestor names & keys without re-walking cycles
+                propagateAncestorsToDescendants(childKey, nextPathNames, nextPathKeys)
+                continue
+            }
+
+            if (childNode.kind === 'workspace' && childNode.attributes.isEffectivelySealed === 'unknown') {
+                pushUnknownReason(`Subclass "${childNode.qualifiedName}" has undetermined Sealed/AllowedSubclasses attributes.`)
+            }
+
+            activeStack.push(childKey)
+            activeSet.add(childKey)
+            frames.push({
+                edges: this.reverseEdgesByParent.get(childKey) ?? [],
+                edgeIdx: 0,
+                pushedKey: childKey,
+                pathNamesBelowRoot: nextPathNames,
+                pathKeysBelowRoot: nextPathKeys
+            })
+        }
 
         const sortedSubclasses = Array.from(subclassesByKey.values()).sort((a, b) =>
             a.defUri < b.defUri ? -1 : (a.defUri > b.defUri ? 1 : 0)

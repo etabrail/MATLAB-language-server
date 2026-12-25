@@ -1,6 +1,7 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import * as fs from 'fs/promises'
+import * as path from 'path'
 import {
     DidChangeWatchedFilesParams,
     FileChangeType,
@@ -185,21 +186,73 @@ export default class WorkspaceIndexer {
         const workspaceRootKeys = new Set<string>(
             this.cachedWorkspaceFolderUris.map(folderUri => canonicalFileKey(toCanonicalFileUri(folderUri)))
         )
+        const workspaceRootFsPaths = this.cachedWorkspaceFolderUris
+            .map(folderUri => tryGetNormalizedFsPath(toCanonicalFileUri(folderUri)))
+            .filter((p): p is string => p != null)
+            .sort((a, b) => b.length - a.length)
+        const dirEntryCasingCache = new Map<string, Map<string, string>>()
+        const resolveExactOnDiskPath = async (targetFsPath: string): Promise<string | null> => {
+            if (process.platform !== 'win32' && process.platform !== 'darwin') {
+                return targetFsPath
+            }
+            const lowerTarget = targetFsPath.toLowerCase()
+            let baseDir = path.dirname(targetFsPath)
+            let relSegments: string[] = [path.basename(targetFsPath)]
+            for (const rootFs of workspaceRootFsPaths) {
+                const lowerRoot = rootFs.toLowerCase()
+                const rootPrefix = lowerRoot.endsWith(path.sep) ? lowerRoot : `${lowerRoot}${path.sep}`
+                if (lowerTarget === lowerRoot) {
+                    return rootFs
+                }
+                if (lowerTarget.startsWith(rootPrefix)) {
+                    baseDir = rootFs
+                    relSegments = targetFsPath.slice(rootPrefix.length).split(path.sep).filter(s => s.length > 0)
+                    break
+                }
+            }
+            let cur = baseDir
+            for (const seg of relSegments) {
+                const cacheKey = process.platform === 'win32' ? cur.toLowerCase() : cur
+                let entriesMap = dirEntryCasingCache.get(cacheKey)
+                if (entriesMap == null) {
+                    let names: string[]
+                    try {
+                        names = await fs.readdir(cur)
+                    } catch {
+                        return null
+                    }
+                    entriesMap = new Map<string, string>()
+                    for (const name of names) {
+                        const lower = name.toLowerCase()
+                        if (!entriesMap.has(lower)) {
+                            entriesMap.set(lower, name)
+                        }
+                    }
+                    dirEntryCasingCache.set(cacheKey, entriesMap)
+                }
+                const exactName = entriesMap.get(seg.toLowerCase())
+                if (exactName == null) {
+                    return null
+                }
+                cur = path.join(cur, exactName)
+            }
+            return cur
+        }
         const changedFolderKeys = changedUris.map(rawUri => prepareCanonicalFolderKey(toCanonicalFileUri(rawUri)))
         const getChangedDescendants = this.fileInfoIndex.createFolderEntryLookup(changedFolderKeys, false)
 
         try {
             for (let changedIndex = 0; changedIndex < changedUris.length; changedIndex++) {
                 const rawUri = changedUris[changedIndex]
-                const canonicalUri = toCanonicalFileUri(rawUri)
-                const canonicalKey = canonicalFileKey(canonicalUri)
+                let canonicalUri = toCanonicalFileUri(rawUri)
+                let canonicalKey = canonicalFileKey(canonicalUri)
                 if (seenKeys.has(canonicalKey)) {
                     continue
                 }
                 seenKeys.add(canonicalKey)
                 const canonicalFolderKey = changedFolderKeys[changedIndex]
 
-                const fsPath = tryGetNormalizedFsPath(canonicalUri)
+                let fsPath = tryGetNormalizedFsPath(canonicalUri)
                 if (fsPath == null) {
                     throw new Error(`Cannot reconcile non-file or invalid URI "${rawUri}" against disk.`)
                 }
@@ -218,6 +271,7 @@ export default class WorkspaceIndexer {
 
                 const isWorkspaceRoot = workspaceRootKeys.has(canonicalKey)
                 let stat: Awaited<ReturnType<typeof fs.stat>> | null = null
+                let caseRenamedActualUri: string | null = null
                 try {
                     const lstat = await this.lstatPath(fsPath)
                     if (lstat.isSymbolicLink()) {
@@ -228,6 +282,25 @@ export default class WorkspaceIndexer {
                         stat = await fs.stat(fsPath)
                     } else {
                         stat = lstat
+                        if (!isWorkspaceRoot && (process.platform === 'win32' || process.platform === 'darwin')) {
+                            const exactFsPath = await resolveExactOnDiskPath(fsPath)
+                            if (exactFsPath == null) {
+                                stat = null
+                            } else if (exactFsPath !== fsPath) {
+                                const exactUri = toCanonicalFileUri(exactFsPath)
+                                if (process.platform === 'darwin') {
+                                    // On case-insensitive APFS with case-sensitive canonical keys, the old casing is gone.
+                                    stat = null
+                                } else {
+                                    // On Windows, switch reconciliation to the true on-disk casing so stale Deleted-first
+                                    // URIs cannot re-index under pre-rename casing.
+                                    caseRenamedActualUri = exactUri
+                                    fsPath = exactFsPath
+                                    canonicalUri = exactUri
+                                    canonicalKey = canonicalFileKey(exactUri)
+                                }
+                            }
+                        }
                     }
                 } catch (err: unknown) {
                     const code = (err as NodeJS.ErrnoException)?.code
@@ -289,9 +362,13 @@ export default class WorkspaceIndexer {
                             }
                             throw new Error(`Failed to read "${file.fsPath}" during disk reconciliation: ${String(err)}`)
                         }
+                        if (entry != null && entry.uri !== file.uri) {
+                            events.push({ uri: entry.uri, type: FileChangeType.Deleted })
+                        }
                         if (
                             entry == null ||
                         entry.status !== 'ok' ||
+                        entry.uri !== file.uri ||
                         entry.rawByteSha256 !== diskHash ||
                         (isEligible && !this.eligibleFileKeys.has(file.canonicalKey))
                         ) {
@@ -347,9 +424,15 @@ export default class WorkspaceIndexer {
                     }
                     throw new Error(`Failed to read "${fsPath}" during disk reconciliation: ${String(err)}`)
                 }
+                const uriCasingChanged = entry != null && entry.uri !== canonicalUri
+                if (uriCasingChanged) {
+                    events.push({ uri: entry.uri, type: FileChangeType.Deleted })
+                }
                 if (
                     entry == null ||
                 entry.status !== 'ok' ||
+                uriCasingChanged ||
+                caseRenamedActualUri != null ||
                 entry.rawByteSha256 !== diskHash ||
                 (isEligible && !this.eligibleFileKeys.has(canonicalKey))
                 ) {
@@ -1060,12 +1143,16 @@ export default class WorkspaceIndexer {
         // 3. Bump closed-file generations for every watched create/change immediately.
         this.mutationEpoch++
         const preInvalidatedTokens = new Map<string, ReturnType<FileInfoIndex['invalidateForDiskMutation']>>()
+        const preInvalidatedUris = new Map<string, string>()
+        const deletedEvents: Array<{ idx: number, uri: string, key: string }> = []
         let hadDeletion = false
-        for (const change of params.changes) {
+        for (let idx = 0; idx < params.changes.length; idx++) {
+            const change = params.changes[idx]
             const canonicalUri = toCanonicalFileUri(change.uri)
             if (change.type === FileChangeType.Deleted) {
                 hadDeletion = true
                 const canonicalKey = canonicalFileKey(canonicalUri)
+                deletedEvents.push({ idx, uri: canonicalUri, key: canonicalKey })
                 // Always run clearFolder so directories (even named foo.m/) evict all closed descendants,
                 // as well as matching an exact closed file URI.
                 const removedKeys = this.fileInfoIndex.clearFolder(canonicalUri, { preserveOpen: true })
@@ -1073,10 +1160,20 @@ export default class WorkspaceIndexer {
                     this.eligibleFileKeys.delete(key)
                     this.failedFilesByKey.delete(key)
                     this.skippedFilesByKey.delete(key)
+                    preInvalidatedTokens.delete(key)
+                    preInvalidatedUris.delete(key)
                 }
                 this.eligibleFileKeys.delete(canonicalKey)
                 this.failedFilesByKey.delete(canonicalKey)
                 this.skippedFilesByKey.delete(canonicalKey)
+                preInvalidatedTokens.delete(canonicalKey)
+                preInvalidatedUris.delete(canonicalKey)
+                for (const [pendingKey, pendingUri] of Array.from(preInvalidatedUris.entries())) {
+                    if (isPathWithinFolder(pendingUri, canonicalUri)) {
+                        preInvalidatedTokens.delete(pendingKey)
+                        preInvalidatedUris.delete(pendingKey)
+                    }
+                }
                 for (const [fKey, fErr] of Array.from(this.classFolderErrorsByKey.entries())) {
                     if (fKey === canonicalKey || isPathWithinFolder(fErr.folderUri, canonicalUri)) {
                         this.clearStoredClassFolderError(fKey, fErr)
@@ -1086,8 +1183,12 @@ export default class WorkspaceIndexer {
                 this.epoch++
             } else if (FileNameUtils.isMFile(canonicalUri)) {
                 const canonicalKey = canonicalFileKey(canonicalUri)
-                // Open buffers stay authoritative (invalidateForDiskMutation returns null for open files)
-                preInvalidatedTokens.set(canonicalKey, this.fileInfoIndex.invalidateForDiskMutation(canonicalUri))
+                // Only invalidate entries that already exist in FileInfoIndex during Phase A so ignored
+                // or out-of-workspace files never leak blank entries before Phase B checks eligibility.
+                if (this.fileInfoIndex.getEntry(canonicalUri) != null) {
+                    preInvalidatedTokens.set(canonicalKey, this.fileInfoIndex.invalidateForDiskMutation(canonicalUri))
+                    preInvalidatedUris.set(canonicalKey, canonicalUri)
+                }
             }
         }
 
@@ -1116,7 +1217,8 @@ export default class WorkspaceIndexer {
             workspaceFolderUris: this.cachedWorkspaceFolderUris
         })
 
-        for (const change of params.changes) {
+        for (let idx = 0; idx < params.changes.length; idx++) {
+            const change = params.changes[idx]
             if (change.type === FileChangeType.Deleted) {
                 if (this.currentState === 'complete' || this.currentState === 'partial') {
                     this.recomputeSettledStatus()
@@ -1130,6 +1232,15 @@ export default class WorkspaceIndexer {
 
             const canonicalUri = toCanonicalFileUri(change.uri)
             const canonicalKey = canonicalFileKey(canonicalUri)
+
+            // Skip create/change events superseded by a later deletion in the same watched-file batch
+            // so deleted files are never re-added to eligibleFileKeys.
+            const supersededByLaterDelete = deletedEvents.some(
+                del => del.idx > idx && (del.key === canonicalKey || isPathWithinFolder(canonicalUri, del.uri))
+            )
+            if (supersededByLaterDelete) {
+                continue
+            }
 
             const isInWorkspace = this.cachedWorkspaceFolderUris.some(folderUri =>
                 isPathWithinFolder(canonicalUri, folderUri)

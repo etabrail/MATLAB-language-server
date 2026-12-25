@@ -1528,15 +1528,34 @@ class DefinitionProvider {
             startClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>,
             memberName: string,
             visited: Set<string> = new Set(),
-            instanceDispatchOnly: boolean = false
+            instanceDispatchOnly: boolean = false,
+            memo: Map<string, ResolvedMemberOutcome> = new Map(),
+            cycleState?: { hitCycle: boolean }
         ): Promise<ResolvedMemberOutcome> => {
             const visitKey = startClass.kind === 'workspace_class'
                 ? startClass.canonicalKey
                 : `ext:${startClass.qualifiedName}`
             if (visited.has(visitKey)) {
+                if (cycleState != null) {
+                    cycleState.hitCycle = true
+                }
                 return { kind: 'not_found' }
             }
+            const memoKey = `${visitKey}|${memberName}|${instanceDispatchOnly ? '1' : '0'}`
+            const cachedOutcome = memo.get(memoKey)
+            if (cachedOutcome != null) {
+                return cachedOutcome
+            }
             visited.add(visitKey)
+            const localCycleState = { hitCycle: false }
+            const finish = (outcome: ResolvedMemberOutcome): ResolvedMemberOutcome => {
+                if (!localCycleState.hitCycle) {
+                    memo.set(memoKey, outcome)
+                } else if (cycleState != null) {
+                    cycleState.hitCycle = true
+                }
+                return outcome
+            }
 
             if (startClass.kind === 'external_class') {
                 const meta = startClass.metadata
@@ -1560,7 +1579,9 @@ class DefinitionProvider {
                                 wsDefiningClass,
                                 memberName,
                                 new Set(visited),
-                                instanceDispatchOnly
+                                instanceDispatchOnly,
+                                memo,
+                                localCycleState
                             )
                         }
                         return { kind: 'not_found' }
@@ -1599,28 +1620,28 @@ class DefinitionProvider {
                     if (instanceDispatchOnly) {
                         const definingShort = defining.split('.').pop()
                         if (extMethod.isStatic || extMethod.name === definingShort) {
-                            return { kind: 'not_found' }
+                            return finish({ kind: 'not_found' })
                         }
                         if (!(await isAccessAllowedFromCaller(extMethod.access, null, defining))) {
-                            return { kind: 'not_found' }
+                            return finish({ kind: 'not_found' })
                         }
                     }
-                    return await buildExternalMemberOutcome(defining, 'method')
+                    return finish(await buildExternalMemberOutcome(defining, 'method'))
                 }
                 if (!instanceDispatchOnly) {
                     const extProp = meta.properties.find(p => p.name === memberName)
                     if (extProp != null) {
                         const defining = extProp.definingClass.length > 0 ? extProp.definingClass : meta.name
-                        return await buildExternalMemberOutcome(defining, 'property')
+                        return finish(await buildExternalMemberOutcome(defining, 'property'))
                     }
                 }
-                return { kind: 'not_found' }
+                return finish({ kind: 'not_found' })
             }
 
             // Check defining class first (overrides win over superclasses)
             const directLoc = await findDirectMemberInWorkspaceClass(startClass, memberName, instanceDispatchOnly)
             if (directLoc != null) {
-                return { kind: 'workspace', locations: [directLoc] }
+                return finish({ kind: 'workspace', locations: [directLoc] })
             }
 
             // Walk upward through direct superclasses
@@ -1646,7 +1667,9 @@ class DefinitionProvider {
                     resolvedBase,
                     memberName,
                     new Set(visited),
-                    instanceDispatchOnly
+                    instanceDispatchOnly,
+                    memo,
+                    localCycleState
                 )
                 if (subRes.kind === 'workspace') {
                     for (const loc of subRes.locations) {
@@ -1685,24 +1708,24 @@ class DefinitionProvider {
                 ambiguousCodes.add('inherited_member')
             }
             if (ambiguousCodes.size > 0) {
-                return {
+                return finish({
                     kind: 'ambiguous',
                     ambiguityCodes: normalizeAmbiguityCodes([...ambiguousCodes]),
                     candidates: [...ambiguousCandidates, ...directCandidates]
-                }
+                })
             }
 
             if (wsValues.length === 1) {
-                return { kind: 'workspace', locations: [wsValues[0].loc] }
+                return finish({ kind: 'workspace', locations: [wsValues[0].loc] })
             }
             if (extValues.length === 1) {
-                return extValues[0]
+                return finish(extValues[0])
             }
             if (firstUnsupported != null) {
-                return firstUnsupported
+                return finish(firstUnsupported)
             }
 
-            return { kind: 'not_found' }
+            return finish({ kind: 'not_found' })
         }
 
         // =====================================================================
@@ -1711,27 +1734,46 @@ class DefinitionProvider {
         const resolveTypedPropertyClass = async (
             ownerClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>,
             propName: string,
-            visited: Set<string> = new Set()
+            visited: Set<string> = new Set(),
+            memo: Map<string, ResolvedClassHandle> = new Map(),
+            cycleState?: { hitCycle: boolean }
         ): Promise<ResolvedClassHandle> => {
             if (ownerClass.kind !== 'workspace_class') {
                 return { kind: 'not_found' }
             }
             if (visited.has(ownerClass.canonicalKey)) {
+                if (cycleState != null) {
+                    cycleState.hitCycle = true
+                }
                 return { kind: 'not_found' }
             }
+            const memoKey = `${ownerClass.canonicalKey}|${propName}`
+            const cachedHit = memo.get(memoKey)
+            if (cachedHit != null) {
+                return cachedHit
+            }
             visited.add(ownerClass.canonicalKey)
+            const localCycleState = { hitCycle: false }
+            const finish = (outcome: ResolvedClassHandle): ResolvedClassHandle => {
+                if (!localCycleState.hitCycle) {
+                    memo.set(memoKey, outcome)
+                } else if (cycleState != null) {
+                    cycleState.hitCycle = true
+                }
+                return outcome
+            }
 
             if (ownerClass.sourceIndex != null) {
                 const typedProps = parseTypedProperties(ownerClass.sourceIndex, ownerClass.classInfo)
                 const declaredType = typedProps.get(propName)
                 if (declaredType != null) {
-                    return await resolveClassByName(declaredType, ownerClass.uri, undefined)
+                    return finish(await resolveClassByName(declaredType, ownerClass.uri, undefined))
                 }
             }
 
             // If this class declares the property untyped, do not walk past it
             if (ownerClass.classInfo.properties.has(propName)) {
-                return { kind: 'not_found' }
+                return finish({ kind: 'not_found' })
             }
 
             const resolvedHits = new Map<string, Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>>()
@@ -1750,7 +1792,7 @@ class DefinitionProvider {
                 if (resolvedBase.kind !== 'workspace_class') {
                     continue
                 }
-                const hit = await resolveTypedPropertyClass(resolvedBase, propName, new Set(visited))
+                const hit = await resolveTypedPropertyClass(resolvedBase, propName, new Set(visited), memo, localCycleState)
                 if (hit.kind === 'workspace_class') {
                     if (!resolvedHits.has(hit.canonicalKey)) {
                         resolvedHits.set(hit.canonicalKey, hit)
@@ -1793,16 +1835,16 @@ class DefinitionProvider {
                 ambiguousCodes.add('inherited_property_type')
             }
             if (ambiguousCodes.size > 0) {
-                return {
+                return finish({
                     kind: 'ambiguous',
                     ambiguityCodes: normalizeAmbiguityCodes([...ambiguousCodes]),
                     candidates: [...ambiguousCandidates, ...directCandidates]
-                }
+                })
             }
             if (distinctHits.length === 1) {
-                return distinctHits[0]
+                return finish(distinctHits[0])
             }
-            return { kind: 'not_found' }
+            return finish({ kind: 'not_found' })
         }
 
         // =====================================================================

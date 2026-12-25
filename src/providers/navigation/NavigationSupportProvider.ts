@@ -1,6 +1,7 @@
 // Copyright 2022 - 2025 The MathWorks, Inc.
 
 import {
+    CancellationToken,
     DefinitionParams,
     DocumentSymbol,
     ErrorCodes,
@@ -37,7 +38,7 @@ import PathResolver from './PathResolver'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
-import { parseEventDeclarations, SourceIndex } from '../../indexing/MatlabSourceRecovery'
+import { findOpenDocumentByUri, parseEventDeclarations, SourceIndex } from '../../indexing/MatlabSourceRecovery'
 import { createHierarchicalDocumentSymbols } from '../../indexing/MatlabSymbolTree'
 import { canonicalFileKey, normalizeMatlabSourceText } from '../../utils/CanonicalUriUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
@@ -248,12 +249,19 @@ class NavigationSupportProvider {
     handleDocumentSymbol (uri: DocumentUri, documentManager: TextDocuments<TextDocument>, requestType: RequestType): Promise<SymbolInformation[]>
     handleDocumentSymbol (
         uri: DocumentUri, documentManager: TextDocuments<TextDocument>, requestType: RequestType,
-        hierarchicalDocumentSymbolSupport: boolean
+        hierarchicalDocumentSymbolSupport: boolean,
+        cancellationToken?: CancellationToken
     ): Promise<SymbolInformation[] | DocumentSymbol[]>
     async handleDocumentSymbol (
         uri: DocumentUri, documentManager: TextDocuments<TextDocument>, requestType: RequestType,
-        hierarchicalDocumentSymbolSupport = false
+        hierarchicalDocumentSymbolSupport = false,
+        cancellationToken?: CancellationToken
     ): Promise<SymbolInformation[] | DocumentSymbol[]> {
+        const isCancelled = (): boolean => cancellationToken?.isCancellationRequested === true
+        if (isCancelled()) {
+            return []
+        }
+
         // Get or wait for the MATLAB connection to handle files opened before MATLAB is ready.
         // We do not want to trigger MATLAB to launch due to the frequency of this callback.
         // However, simply returning [] in this case could cause a delay between MATLAB started
@@ -263,8 +271,13 @@ class NavigationSupportProvider {
             matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
         } else {
             matlabConnection = await new Promise<MatlabConnection | null>(resolve => {
+                let settled = false
+                let cancelDisposable: { dispose: () => void } | undefined
                 const finish = (connection: MatlabConnection | null): void => {
+                    if (settled) return
+                    settled = true
                     clearTimeout(timer)
+                    cancelDisposable?.dispose()
                     this.matlabLifecycleManager.eventEmitter.removeListener('connected', resolveCurrentConnection)
                     this.matlabLifecycleManager.eventEmitter.removeListener('disconnected', onDisconnected)
                     resolve(connection)
@@ -277,6 +290,17 @@ class NavigationSupportProvider {
                     Logger.warn(`Timed out waiting for MATLAB to compute document symbols for ${uri}`)
                     finish(null)
                 }, NavigationSupportProvider.DOCUMENT_SYMBOL_MATLAB_WAIT_MS)
+                timer.unref?.()
+
+                if (cancellationToken != null) {
+                    cancelDisposable = cancellationToken.onCancellationRequested(() => {
+                        finish(null)
+                    })
+                    if (isCancelled()) {
+                        finish(null)
+                        return
+                    }
+                }
 
                 this.matlabLifecycleManager.eventEmitter.once('connected', resolveCurrentConnection)
                 this.matlabLifecycleManager.eventEmitter.once('disconnected', onDisconnected)
@@ -287,12 +311,16 @@ class NavigationSupportProvider {
             })
         }
 
+        if (isCancelled()) {
+            return []
+        }
+
         if (matlabConnection == null) {
             reportTelemetry(requestType, ActionErrorConditions.MatlabUnavailable)
             return []
         }
 
-        const textDocument = documentManager.get(uri)
+        const textDocument = findOpenDocumentByUri(documentManager, uri)
 
         if (textDocument == null) {
             reportTelemetry(requestType, 'No document')

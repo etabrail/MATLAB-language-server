@@ -22,7 +22,7 @@ import {
 } from '../providers/navigation/MatlabNavigationProtocol'
 import type RenameSymbolProvider from '../providers/rename/RenameSymbolProvider'
 import type SafeDeleteProvider from '../providers/refactoring/SafeDeleteProvider'
-import { canonicalFileKey } from '../utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
 import {
     analyzeMutation,
@@ -103,6 +103,20 @@ type StagedResult = RenameRefusal | SafeDeleteRefusal | {
     readonly plan: PreparedMutationPlan
 }
 
+function canonicalizeWireUriList (uris: readonly string[]): string[] {
+    const byKey = new Map<string, string>()
+    for (const uri of uris) {
+        const normalized = uri.startsWith('file:') && !uri.startsWith('file://')
+            ? toCanonicalFileUri(uri.slice(5))
+            : toCanonicalFileUri(uri)
+        const key = canonicalFileKey(normalized)
+        if (!byKey.has(key)) {
+            byKey.set(key, normalized)
+        }
+    }
+    return Array.from(byKey.values()).sort()
+}
+
 // Project only structured evidence. Standard LSP error text can include other files.
 function encodeRefusal (
     failure: InternalRenameRefusal | InternalSafeDeleteRefusal,
@@ -113,8 +127,8 @@ function encodeRefusal (
         code: failure.code,
         reasonCode: failure.reasonCode,
         scan,
-        failedFiles: failure.failedFiles,
-        skippedFiles: failure.skippedFiles,
+        failedFiles: canonicalizeWireUriList(failure.failedFiles),
+        skippedFiles: canonicalizeWireUriList(failure.skippedFiles),
         unresolvedCandidates: encodeReferenceCandidates(failure.unresolvedCandidates),
         blockingSites: failure.blockingSites.map((site): WireBlockingSite => ({
             uri: site.location.uri,

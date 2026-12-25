@@ -121,8 +121,12 @@ export default class MatlabLifecycleManager {
         this.disconnectGeneration += 1
         const establishedSession = this.matlabSession
         const startingSession = this.startingSession
+        const hadPendingConnection = this.connectionPromise != null
         this.startingSession = null
         this.connectionPromise = null
+        if (hadPendingConnection) {
+            this.eventEmitter.emit('launchCancelled')
+        }
         if (establishedSession != null) {
             this.matlabSession = null
             this.establishedSessionGeneration += 1
@@ -180,7 +184,7 @@ export default class MatlabLifecycleManager {
     private async connectToLocalMatlab (): Promise<MatlabSession> {
         const launchGen = this.disconnectGeneration
         let createdSession: MatlabSession | null = null
-        const promise = launchNewMatlab(this, session => {
+        const rawPromise = launchNewMatlab(this, session => {
             createdSession = session
             if (this.disconnectGeneration !== launchGen) {
                 // Shutdown occurred before session creation completed; tear down full process tree
@@ -189,10 +193,9 @@ export default class MatlabLifecycleManager {
             }
             this.startingSession = session
         })
-        this.connectionPromise = promise
 
-        return await new Promise<MatlabSession>((resolve, reject) => {
-            promise.then(matlabSession => {
+        const managedPromise = new Promise<MatlabSession>((resolve, reject) => {
+            rawPromise.then(matlabSession => {
                 if (this.startingSession === createdSession) {
                     this.startingSession = null
                 }
@@ -218,11 +221,13 @@ export default class MatlabLifecycleManager {
                 if (this.startingSession === createdSession) {
                     this.startingSession = null
                 }
-                if (this.connectionPromise === promise) {
+                if (this.connectionPromise === managedPromise) {
                     this.connectionPromise = null
                 }
             })
         })
+        this.connectionPromise = managedPromise
+        return await managedPromise
     }
 
     /**
@@ -233,11 +238,10 @@ export default class MatlabLifecycleManager {
     private async connectToRemoteMatlab (): Promise<MatlabSession> {
         const launchGen = this.disconnectGeneration
         const url = ConfigurationManager.getArgument(Argument.MatlabUrl)
-        const promise = connectToMatlab(url)
-        this.connectionPromise = promise
+        const rawPromise = connectToMatlab(url)
 
-        return await new Promise<MatlabSession>((resolve, reject) => {
-            promise.then(matlabSession => {
+        const managedPromise = new Promise<MatlabSession>((resolve, reject) => {
+            rawPromise.then(matlabSession => {
                 if (this.disconnectGeneration !== launchGen) {
                     void matlabSession.shutdownAndWait()
                     reject(new Error('MATLAB startup cancelled'))
@@ -257,11 +261,13 @@ export default class MatlabLifecycleManager {
             }).catch(reason => {
                 reject(reason)
             }).finally(() => {
-                if (this.connectionPromise === promise) {
+                if (this.connectionPromise === managedPromise) {
                     this.connectionPromise = null
                 }
             })
         })
+        this.connectionPromise = managedPromise
+        return await managedPromise
     }
 }
 

@@ -433,23 +433,29 @@ async function buildWorkspaceFieldGraphCore (
         outIds: Set<VersionId>,
         seenJoins: Set<VersionId> = new Set()
     ): boolean => {
-        let hasAbsent = joinNode.hasAbsentBranch === true
+        let hasAbsent = false
+        const stack: Array<Extract<ValueVersionNode, { kind: 'branch_join' }>> = [joinNode]
         seenJoins.add(joinNode.id)
-        for (const br of joinNode.branches) {
-            if (br.size === 0) {
+        while (stack.length > 0) {
+            const cur = stack.pop() as Extract<ValueVersionNode, { kind: 'branch_join' }>
+            if (cur.hasAbsentBranch === true) {
                 hasAbsent = true
-                continue
             }
-            for (const bid of br) {
-                const bNode = g.nodes.get(bid)
-                if (bNode?.kind === 'branch_join') {
-                    if (!seenJoins.has(bid)) {
-                        if (collectFlattenedBranchJoinIds(g, bNode, outIds, seenJoins)) {
-                            hasAbsent = true
+            for (const br of cur.branches) {
+                if (br.size === 0) {
+                    hasAbsent = true
+                    continue
+                }
+                for (const bid of br) {
+                    const bNode = g.nodes.get(bid)
+                    if (bNode?.kind === 'branch_join') {
+                        if (!seenJoins.has(bid)) {
+                            seenJoins.add(bid)
+                            stack.push(bNode)
                         }
+                    } else {
+                        outIds.add(bid)
                     }
-                } else {
-                    outIds.add(bid)
                 }
             }
         }
