@@ -69,6 +69,7 @@ interface MockLspConnection {
     triggerInitialize: (capabilities: ClientCapabilities) => InitializeResult
     triggerInitialized: () => Promise<void>
     triggerShutdown: () => Promise<void>
+    triggerExit: () => void
     openDocument: (uri: string, text: string, version?: number) => void
     changeDocument: (uri: string, text: string, version: number) => void
     saveDocument: (uri: string) => void
@@ -98,6 +99,7 @@ function createMockLspConnection (): MockLspConnection {
     let onInitializeHandler: ((params: InitializeParams) => InitializeResult) | undefined
     let onInitializedHandler: (() => Promise<void> | void) | undefined
     let onShutdownHandler: (() => Promise<void> | void) | undefined
+    let onExitHandler: (() => void) | undefined
     let onCodeActionHandler: ((params: CodeActionParams) => CodeAction[]) | undefined
     let onPullDiagnosticHandler: ((params: DocumentDiagnosticParams) => Promise<DocumentDiagnosticReport>) | undefined
     let onDidOpenHandler: ((params: DidOpenTextDocumentParams) => void) | undefined
@@ -129,6 +131,9 @@ function createMockLspConnection (): MockLspConnection {
         },
         onShutdown: (handler: () => Promise<void> | void) => {
             onShutdownHandler = handler
+        },
+        onExit: (handler: () => void) => {
+            onExitHandler = handler
         },
         onExecuteCommand: (handler: (params: ExecuteCommandParams) => Promise<void> | void) => {
             onExecuteCommandHandler = handler
@@ -216,6 +221,10 @@ function createMockLspConnection (): MockLspConnection {
         triggerShutdown: async () => {
             assert.ok(onShutdownHandler != null)
             await onShutdownHandler()
+        },
+        triggerExit: () => {
+            assert.ok(onExitHandler != null)
+            onExitHandler()
         },
         openDocument: (uri: string, text: string, version = 1) => {
             assert.ok(onDidOpenHandler != null)
@@ -1269,6 +1278,24 @@ describe('server lifecycle and diagnostics orchestration', () => {
         await assertAllCustomRejected(lsp)
         resolveConfig(createSettings())
         await shutdownPromise
+        await assertAllCustomRejected(lsp)
+
+        // 6. onShutdown completes cleanly even if getConfiguration() rejects on a closing client, and onExit tears down MATLAB
+        lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true },
+            experimental: analysisCapabilities
+        })
+        ;(ConfigurationManager.getConfiguration as sinon.SinonStub).rejects(new Error('client closed'))
+        await lsp.triggerShutdown()
+        await assertAllCustomRejected(lsp)
+
+        const disconnectSpy = sinon.spy(MatlabLifecycleManager.prototype, 'disconnectFromMatlab')
+        lsp.triggerInitialize({
+            workspace: { workspaceFolders: true, configuration: true },
+            experimental: analysisCapabilities
+        })
+        lsp.triggerExit()
+        assert.strictEqual(disconnectSpy.callCount, 1)
         await assertAllCustomRejected(lsp)
     })
 

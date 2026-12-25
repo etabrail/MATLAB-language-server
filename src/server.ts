@@ -468,9 +468,21 @@ export async function startServer (): Promise<void> {
         await matlabLifecycleManager.disconnectFromMatlabAndWait()
 
         // If licensing workflows are enabled, shutdown the licensing server too.
-        if ((await ConfigurationManager.getConfiguration()).signIn) {
-            stopLicensingServer();
+        try {
+            if ((await ConfigurationManager.getConfiguration()).signIn) {
+                stopLicensingServer()
+            }
+        } catch {
+            // Client connection may already be closing during shutdown
         }
+    })
+
+    // Ensure MATLAB child processes are also torn down if the client exits without completing shutdown
+    connection.onExit(() => {
+        analysisProtocol.reset()
+        cleanReadOnlyOpens.clear()
+        pendingCleanCloseExpectedText.clear()
+        matlabLifecycleManager.disconnectFromMatlab()
     })
 
     interface MatlabConnectionStatusParam {
