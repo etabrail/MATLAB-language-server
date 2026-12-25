@@ -33,7 +33,7 @@ Clients that negotiate `experimental.matlabAnalysisProtocol: { "version": 55 }` 
 
 See [docs/matlab-analysis-protocol.md](docs/matlab-analysis-protocol.md) for the complete protocol v55 specification.
 
-## Building & Verification
+## Building, Packaging & Verification
 ```bash
 npm ci
 npm run package
@@ -41,22 +41,32 @@ npm run package
 
 `npm run package` emits the production bundle at `out/index.js` (which runs alongside this repository's `matlab/` helper directory and `node_modules/`).
 
-To run lint, type checks, unit tests, and the live bundle handshake check:
+To build a deterministic, cross-platform, self-contained v55 release archive (`dist/matlab-language-server-v55-<version>.tar.gz`, `.sha256`, and `.manifest.json`) bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS transitive dependencies:
+
+```bash
+npm run package-release
+```
+
+To run lint, type checks, unit tests, and the live bundle handshake check (against either the workspace build or an extracted standalone archive):
 
 ```bash
 npm run lint
 npm run test-compile
 npm test
 node build/checkBundle.cjs --live
+node build/checkBundle.cjs --entry /path/to/extracted/out/index.js --live
 ```
 
 ### Pairing with Serena
-Configure the built server entry script in Serena's global `~/.serena/serena_config.yml`:
+Configure either the built entry script or a SHA-256-verified self-contained release archive in Serena's global `~/.serena/serena_config.yml`:
 
 ```yaml
 ls_specific_settings:
   matlab:
     server_script: /absolute/path/to/MATLAB-language-server/out/index.js
+    # Or use a verified self-contained release archive instead of server_script:
+    # server_archive: /absolute/path/to/matlab-language-server-v55-1.3.17.tar.gz
+    # server_archive_sha256: <64-char-hex-sha256>
     index_workspace: true
 ```
 

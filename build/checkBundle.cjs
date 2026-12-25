@@ -2,17 +2,36 @@
 'use strict'
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
-const { join } = require('node:path')
+const { join, resolve } = require('node:path')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const { createMessageConnection, StreamMessageReader, StreamMessageWriter } = require('vscode-languageserver/node')
 const { protocolVersion: version } = require('../tests/fixtures/matlab-navigation.json')
 
-async function check (live) {
+function parseArgs (argv) {
+    let live = false
+    let entryScript = join(__dirname, '..', 'out', 'index.js')
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i]
+        if (arg === '--live') {
+            live = true
+        } else if (arg === '--entry') {
+            if (i + 1 >= argv.length) {
+                throw new Error('--entry requires a path to out/index.js')
+            }
+            entryScript = resolve(argv[++i])
+        } else {
+            throw new Error(`Unknown option: ${arg}`)
+        }
+    }
+    return { live, entryScript }
+}
+
+async function check ({ live, entryScript }) {
     const root = join(__dirname, 'probe')
     const file = join(root, 'bundleProbe.m')
     const rootUri = pathToFileURL(root).href
     const folders = [{ uri: rootUri, name: 'bundle' }]
-    const child = spawn(process.execPath, [join(__dirname, '..', 'out', 'index.js'), '--stdio'],
+    const child = spawn(process.execPath, [entryScript, '--stdio'],
         { cwd: root, stdio: ['pipe', 'pipe', 'inherit'] })
     const rpc = createMessageConnection(new StreamMessageReader(child.stdout), new StreamMessageWriter(child.stdin))
     const ready = Promise.withResolvers()
@@ -67,7 +86,7 @@ async function check (live) {
     }
 }
 
-check(process.argv.includes('--live')).catch(error => {
+check(parseArgs(process.argv.slice(2))).catch(error => {
     console.error(error)
     process.exitCode = 1
 })
