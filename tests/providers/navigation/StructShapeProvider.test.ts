@@ -960,6 +960,59 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
             assert.strictEqual(nestedRes.fields.other.truncatedByDepth, undefined)
             sinon.restore()
         }
+
+        // Guarded optional visit on a definitely absent field through a helper remains complete,
+        // whereas an unguarded visit on a missing field reports partial consumption.
+        const guardedAbsentSrc = [
+            'function y = consumer()',
+            "s = struct('other', 1);",
+            'y = runVisitor(s);',
+            'end',
+            'function y = runVisitor(v)',
+            "y = '';",
+            "if isfield(v, 'box')",
+            '    y = encode(v.box);',
+            'end',
+            'end',
+            ...visitor
+        ].join('\n')
+        const hGuarded = createFieldAnalysisProviderHarness()
+        const guardedUri = hGuarded.addFile('/repo/guardedAbsent.m', guardedAbsentSrc)
+        const guardedRes = await hGuarded.provider.handleStructShapeWithStatusRequest(
+            { target: hGuarded.target(guardedUri, 1, 0), maxDepth: 1, siteMode: 'counts' },
+            hGuarded.documentManager
+        )
+        assert.ok(guardedRes.outcome === 'analyzed')
+        assert.deepStrictEqual(guardedRes.coverageCauses, [])
+        assert.strictEqual(guardedRes.unresolvedCandidateCount, 0)
+        assert.strictEqual(guardedRes.fields.box.status, undefined)
+        assert.strictEqual(guardedRes.fields.box.hasExistenceCheck, true)
+        assert.strictEqual(guardedRes.fields.box.consumed, 'optional')
+        sinon.restore()
+
+        const unguardedAbsentSrc = [
+            'function y = consumer()',
+            "s = struct('other', 1);",
+            'y = runVisitor(s);',
+            'end',
+            'function y = runVisitor(v)',
+            'y = encode(v.box);',
+            'end',
+            ...visitor
+        ].join('\n')
+        const hUnguarded = createFieldAnalysisProviderHarness()
+        const unguardedUri = hUnguarded.addFile('/repo/unguardedAbsent.m', unguardedAbsentSrc)
+        const unguardedRes = await hUnguarded.provider.handleStructShapeWithStatusRequest(
+            { target: hUnguarded.target(unguardedUri, 1, 0), maxDepth: 1, siteMode: 'counts' },
+            hUnguarded.documentManager
+        )
+        assert.ok(unguardedRes.outcome === 'analyzed')
+        assert.strictEqual(unguardedRes.unresolvedCandidateCount, 2)
+        assert.deepStrictEqual(unguardedRes.coverageCauses, [
+            { kind: 'unresolved_candidates', affects: ['consumed'] }
+        ])
+        assert.strictEqual(unguardedRes.fields.box.status, 'partial')
+        assert.strictEqual(unguardedRes.fields.other.status, undefined)
     })
 
     it('propagates partial status to parents when field_limit omits nested children', async () => {

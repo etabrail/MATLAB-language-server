@@ -71,21 +71,30 @@ describe('StructShapeProjection', () => {
         assert.strictEqual(cleanProjected.fields.root.truncatedByDepth, true)
 
         // Cycle with a partial branch after the back-edge:
-        // nodeA -> { nodeB, bad } and nodeB -> { nodeA }.
-        // Evaluating rootB first hits nodeA -> nodeB (back-edge) -> bad (partial),
-        // and rootA must also see partial rather than a stale false memo.
+        // cycA -> { b: cycB, bad } and cycB -> { a: cycA }.
+        // Verify both evaluation orders so visiting cycB through a back-edge
+        // never caches a stale false memo for either root.
         const cycA = new Map<string, ConsumedShapeField>()
         const cycB = new Map<string, ConsumedShapeField>()
         cycA.set('b', makeConsumed({ children: cycB }))
         cycA.set('bad', makeConsumed({ hasUnresolved: true }))
         cycB.set('a', makeConsumed({ children: cycA }))
-        const cyclicConsumed = new Map<string, ConsumedShapeField>([
+
+        const aFirst = new Map<string, ConsumedShapeField>([
             ['rootA', makeConsumed({ children: cycA })],
             ['rootB', makeConsumed({ children: cycB })]
         ])
-        const cyclicProjected = StructShapeProjection.project(new Map(), cyclicConsumed, 1, 'counts')
-        assert.strictEqual(cyclicProjected.fields.rootA.status, 'partial')
-        assert.strictEqual(cyclicProjected.fields.rootB.status, 'partial')
+        const projectedAFirst = StructShapeProjection.project(new Map(), aFirst, 1, 'counts')
+        assert.strictEqual(projectedAFirst.fields.rootA.status, 'partial')
+        assert.strictEqual(projectedAFirst.fields.rootB.status, 'partial')
+
+        const bFirst = new Map<string, ConsumedShapeField>([
+            ['firstB', makeConsumed({ children: cycB })],
+            ['secondA', makeConsumed({ children: cycA })]
+        ])
+        const projectedBFirst = StructShapeProjection.project(new Map(), bFirst, 1, 'counts')
+        assert.strictEqual(projectedBFirst.fields.firstB.status, 'partial')
+        assert.strictEqual(projectedBFirst.fields.secondA.status, 'partial')
     })
 
     it('summarizes a 10-way depth-12 shared DAG at depth 1 in bounded time via memoization', () => {
