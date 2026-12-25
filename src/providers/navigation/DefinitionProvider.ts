@@ -2299,7 +2299,7 @@ class DefinitionProvider {
             selectedIdx: number,
             activeImports: ActiveImportsSnapshot | null,
             allowPrivate: boolean,
-            options?: { readonly wildcardOnly?: boolean }
+            options?: { readonly wildcardOnly?: boolean, readonly allowBuiltin?: boolean }
         ): Promise<DefinitionWithStatusResult> => {
             const wildcardOnly = options?.wildcardOnly === true
             const selectedSlice = allComponents.slice(0, selectedIdx + 1).map(c => c.name)
@@ -2401,7 +2401,7 @@ class DefinitionProvider {
             }
 
             // 3. Direct resolution (with optional private/ lookup for bare names)
-            const allowBuiltin = selectedIdx === allComponents.length - 1
+            const allowBuiltin = options?.allowBuiltin === true && selectedIdx === allComponents.length - 1
             const directHit = await resolveSingleQualifiedExpression(
                 rawJoined,
                 selectedName,
@@ -2629,7 +2629,7 @@ class DefinitionProvider {
                 }
 
                 // Steps 8–10: Class / path / external fallback
-                return await resolveWithImportsAndPackageCheck(components, 0, null, false)
+                return await resolveWithImportsAndPackageCheck(components, 0, null, false, { allowBuiltin: true })
             }
 
             // Multi-component dotted reference
@@ -3034,29 +3034,27 @@ class DefinitionProvider {
             // =====================================================================
             for (const classRefInfo of codeInfo.classReferences.values()) {
                 for (const classRef of classRefInfo.references) {
-                    if (sourceIndex != null) {
-                        const recovered = recoverClassRefMember(sourceIndex, classRef)
-                        if (recovered.trailingComponents.length > 0) {
-                            const trailingIdx = recovered.trailingComponents.findIndex(c => isPositionWithinRange(position, c.range))
-                            if (trailingIdx >= 0) {
-                                if (recovered.hasDynamicMemberAccess) {
-                                    return {
-                                        locations: [],
-                                        status: 'unsupported',
-                                        reason: `Cannot statically resolve dynamic member access on "${classRef.name}".`
-                                    }
+                    const recovered = sourceIndex != null ? recoverClassRefMember(sourceIndex, classRef) : undefined
+                    if (sourceIndex != null && recovered != null && recovered.trailingComponents.length > 0) {
+                        const trailingIdx = recovered.trailingComponents.findIndex(c => isPositionWithinRange(position, c.range))
+                        if (trailingIdx >= 0) {
+                            if (recovered.hasDynamicMemberAccess) {
+                                return {
+                                    locations: [],
+                                    status: 'unsupported',
+                                    reason: `Cannot statically resolve dynamic member access on "${classRef.name}".`
                                 }
-                                const prefixComponents = splitClassRefComponents(sourceIndex, classRef)
-                                const allComponents = [...prefixComponents, ...recovered.trailingComponents]
-                                const selectedIdx = prefixComponents.length + trailingIdx
-                                const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
-                                return await resolveWithImportsAndPackageCheck(
-                                    allComponents,
-                                    selectedIdx,
-                                    refCtx.importTable.getScopeImports(),
-                                    false
-                                )
                             }
+                            const prefixComponents = splitClassRefComponents(sourceIndex, classRef)
+                            const allComponents = [...prefixComponents, ...recovered.trailingComponents]
+                            const selectedIdx = prefixComponents.length + trailingIdx
+                            const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
+                            return await resolveWithImportsAndPackageCheck(
+                                allComponents,
+                                selectedIdx,
+                                refCtx.importTable.getScopeImports(),
+                                false
+                            )
                         }
                     }
 
@@ -3071,16 +3069,33 @@ class DefinitionProvider {
                             return { locations: [getClassdefDeclarationLocation(classdefInfo)], status: 'resolved' }
                         }
                         const prefixComponents = sourceIndex != null ? splitClassRefComponents(sourceIndex, classRef) : [classRef]
+                        const allComponents = recovered != null && recovered.trailingComponents.length > 0
+                            ? [...prefixComponents, ...recovered.trailingComponents]
+                            : prefixComponents
                         let selectedIdx = prefixComponents.findIndex(c => isPositionWithinRange(position, c.range))
                         if (selectedIdx < 0) {
                             selectedIdx = prefixComponents.length - 1
                         }
                         const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
+                        const isBareCallOrHandle =
+                            allComponents.length === 1 &&
+                            selectedIdx === 0 &&
+                            sourceIndex != null &&
+                            (
+                                recovered?.isFunctionHandle === true ||
+                                sourceIndex.text[
+                                    skipHorizontalWhitespaceAndContinuations(
+                                        sourceIndex.text,
+                                        sourceIndex.positionToOffset(classRef.range.end)
+                                    ).offset
+                                ] === '('
+                            )
                         return await resolveWithImportsAndPackageCheck(
-                            prefixComponents,
+                            allComponents,
                             selectedIdx,
                             refCtx.importTable.getScopeImports(),
-                            prefixComponents.length === 1
+                            prefixComponents.length === 1,
+                            { allowBuiltin: isBareCallOrHandle }
                         )
                     }
                 }

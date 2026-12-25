@@ -401,4 +401,23 @@ describe('DocumentIndexer', () => {
             assert.strictEqual(parsedTexts.length, 1)
         }
     })
+
+    it('evicts closed non-.m file:// entries without calling indexFileFromDisk', async () => {
+        const mlxUri = 'file:///C:/workspace/notebook.mlx'
+        const indexDocStub = sinon.stub(indexer, 'indexDocument').callsFake(async (doc, token) => {
+            fileInfoIndex.markFileFailed(doc.uri, 'Binary .mlx file failed parse', token)
+        })
+        const indexDiskStub = sinon.stub(indexer, 'indexFileFromDisk').resolves({ status: 'error' })
+
+        const mlxDoc = TextDocument.create(mlxUri, 'matlab', 1, 'PK\u0003\u0004binary')
+        documentIndexer.handleDocumentOpened(mlxDoc)
+        await documentIndexer.ensureDocumentParsed(mlxDoc)
+        assert.strictEqual(indexDocStub.callCount, 1)
+        assert.strictEqual(fileInfoIndex.getEntry(mlxUri)?.status, 'error')
+
+        const closeResult = await documentIndexer.handleDocumentClosed(mlxUri)
+        assert.deepStrictEqual(closeResult, { status: 'deleted' })
+        assert.strictEqual(indexDiskStub.callCount, 0)
+        assert.strictEqual(fileInfoIndex.getEntry(mlxUri), undefined)
+    })
 })

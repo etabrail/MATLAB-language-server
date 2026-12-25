@@ -4240,5 +4240,111 @@ describe('DefinitionProvider (Wave 7)', () => {
 
             assert.strictEqual(h.checkBuiltinsStub.callCount, 0)
         })
+
+        it('does not apply built-in function fallback to classReferences type annotations or dotted prefixes while still resolving bare call/handle syntax', async () => {
+            const wsDir = path.join(tempDir, 'builtin_classref_guard_ws')
+            await fs.mkdir(wsDir, { recursive: true })
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                builtins: ['sin', 'double'],
+                externalMetadata: {
+                    double: {
+                        name: 'double',
+                        isAbstract: false,
+                        isSealed: false,
+                        restrictsSubclassing: false,
+                        directSuperclasses: [],
+                        transitiveSuperclasses: [],
+                        abstractMethods: [],
+                        abstractProperties: [],
+                        methods: [],
+                        properties: []
+                    }
+                }
+            })
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = [
+                'function caller(x, obj)',
+                '    arguments',
+                '        x (1,1) double',
+                '        obj (1,1) sin',
+                '    end',
+                '    s = sin.foo(x);',
+                '    y = sin(x);',
+                '    f = @sin;',
+                'end'
+            ].join('\n')
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                classReferences: [
+                    { name: 'double', range: [2, 16, 2, 22] },
+                    { name: 'sin', range: [3, 18, 3, 21] },
+                    { name: 'sin', range: [5, 8, 5, 11] },
+                    { name: 'sin', range: [6, 8, 6, 11] },
+                    { name: 'sin', range: [7, 9, 7, 12] }
+                ],
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 9, 0, 15], [0, 0, 8, 3], {
+                            inputArgs: ['x', 'obj']
+                        })
+                    ]
+                }
+            }))
+
+            // Real built-in class metadata (`double`) in classReferences still resolves as metadata class
+            const doubleTypeRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(2, 18) },
+                h.documentManager
+            )
+            assert.strictEqual(doubleTypeRes.status, 'external')
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(doubleTypeRes.externalTarget)), {
+                origin: 'metadata',
+                qualifiedName: 'double',
+                kind: 'class'
+            })
+
+            // Built-in function (`sin`) in arguments type annotation MUST NOT resolve as a built-in
+            const sinTypeRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(3, 19) },
+                h.documentManager
+            )
+            assert.strictEqual(sinTypeRes.status, 'not_found')
+
+            // Dotted classRef prefix (`sin` in `sin.foo(x)`) MUST NOT resolve as bare built-in `sin`
+            const sinPrefixRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(5, 9) },
+                h.documentManager
+            )
+            assert.strictEqual(sinPrefixRes.status, 'not_found')
+            assert.strictEqual(h.checkBuiltinsStub.callCount, 0)
+
+            // Bare call `sin(x)` and handle `@sin` recorded in classReferences still resolve as built-in `sin`
+            const sinCallRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(6, 9) },
+                h.documentManager
+            )
+            assert.strictEqual(sinCallRes.status, 'external')
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(sinCallRes.externalTarget)), {
+                origin: 'builtin',
+                qualifiedName: 'sin',
+                kind: 'builtin'
+            })
+
+            const sinHandleRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(7, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(sinHandleRes.status, 'external')
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(sinHandleRes.externalTarget)), {
+                origin: 'builtin',
+                qualifiedName: 'sin',
+                kind: 'builtin'
+            })
+            assert.strictEqual(h.checkBuiltinsStub.callCount, 2)
+        })
     })
 })
