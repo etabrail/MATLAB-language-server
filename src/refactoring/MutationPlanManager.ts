@@ -445,12 +445,14 @@ export default class MutationPlanManager {
             })
         }
 
-        // Capture closed file hashes for every closed scanned file; fail closed if any hash is missing.
+        // Capture closed file hashes for every closed eligible workspace file; fail closed if any
+        // eligible file hash is missing, while ignoring unrelated non-eligible index entries.
         const closedFileHashes = new Map<string, string>()
-        for (const [key, hash] of snapshot.closedFileHashes.entries()) {
+        for (const key of eligibleWorkspaceKeys) {
             if (openFileRecords.has(key)) {
                 continue
             }
+            const hash = snapshot.closedFileHashes.get(key)
             if (hash == null || hash.length !== 64) {
                 return null
             }

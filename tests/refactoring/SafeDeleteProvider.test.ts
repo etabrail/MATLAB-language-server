@@ -2842,4 +2842,103 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.cleanup()
         }
     })
+
+    it('ignores unrelated non-eligible failed index entries during mutation planning while still failing closed on missing eligible hashes', async () => {
+        const h = await createDiskHarness()
+        try {
+            const targetSrc = 'function unusedFn()\n    localHelper();\nend\nfunction localHelper()\nend\n'
+            const targetUri = await h.addDiskFile('unusedFn.m', targetSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('unusedFn', [0, 9, 0, 17], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [makeRef(1, 4, 'localHelper')]
+                        }),
+                        makeFn('localHelper', [3, 9, 3, 20], [3, 0, 4, 3], { isPublic: false })
+                    ]
+                }
+            }))
+            const helperSrc = 'function other()\nend\n'
+            const helperUri = await h.addDiskFile('other.m', helperSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('other', [0, 9, 0, 14], [0, 0, 1, 3])]
+                }
+            }))
+
+            // Seed a non-eligible failed closed .mlx entry (rawByteSha256 === undefined) in FileInfoIndex
+            const mlxUri = toCanonicalFileUri(path.join(h.rootDir, 'notebook.mlx'))
+            h.fileInfoIndex.markFileFailed(mlxUri, 'Binary .mlx file failed parse')
+            assert.strictEqual(h.fileInfoIndex.getEntry(mlxUri)?.rawByteSha256, undefined)
+
+            // 1. Workspace-level safe delete MUST succeed despite the unrelated failed .mlx entry
+            const wsRes = await h.planSafeDelete(helperUri, [0, 9])
+            assert.strictEqual(wsRes.outcome, 'planned', `Expected planned, got ${JSON.stringify(wsRes)}`)
+            const wsSeal = await h.mutationPlanManager.validatePlanFreshness({
+                planId: wsRes.planToken.planId,
+                editDigest: wsRes.planToken.editDigest
+            })
+            assert.strictEqual(wsSeal.outcome, 'fresh')
+
+            // 2. Local-file mutation (where scannedFileKeys is omitted) MUST ALSO succeed despite the failed .mlx entry
+            const localUnusedSrc = 'function keepMe()\nend\nfunction deadLocal()\nend\n'
+            const localUnusedUri = await h.addDiskFile('keepMe.m', localUnusedSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        makeFn('keepMe', [0, 9, 0, 15], [0, 0, 1, 3]),
+                        makeFn('deadLocal', [2, 9, 2, 18], [2, 0, 3, 3], { isPublic: false })
+                    ]
+                }
+            }))
+            const localRes = await h.planSafeDelete(localUnusedUri, [2, 9])
+            assert.strictEqual(localRes.outcome, 'planned', `Expected local planned, got ${JSON.stringify(localRes)}`)
+            const localSeal = await h.mutationPlanManager.validatePlanFreshness({
+                planId: localRes.planToken.planId,
+                editDigest: localRes.planToken.editDigest
+            })
+            assert.strictEqual(localSeal.outcome, 'fresh')
+
+            // 3. Clearing the rawByteSha256 of an ELIGIBLE closed .m file MUST still fail closed (`preparePlan` returns null)
+            const snap = captureWorkspaceAnalysisSnapshot(
+                {
+                    workspaceIndexer: h.workspaceIndexer,
+                    fileInfoIndex: h.fileInfoIndex,
+                    pathSynchronizer: h.pathSynchronizer,
+                    pathResolver: (h.mutationPlanManager as any).deps.pathResolver,
+                    documentManager: h.documentManager
+                },
+                { includeContentHashes: true, scannedFileKeys: h.eligibleFileKeys }
+            )
+            const tamperedHashes = new Map(snap.closedFileHashes)
+            tamperedHashes.set(canonicalFileKey(targetUri), undefined)
+            const unverified = await h.mutationPlanManager.preparePlan({
+                operation: 'safe_delete',
+                target: {
+                    kind: 'position',
+                    source: {
+                        uri: helperUri,
+                        lifecycleState: 'closed',
+                        rawByteSha256: computeRawByteSha256(Buffer.from(helperSrc, 'utf8'))
+                    },
+                    position: Position.create(0, 9)
+                },
+                workspaceEdit: { documentChanges: [{ kind: 'delete', uri: helperUri }] },
+                snapshot: { ...snap, closedFileHashes: tamperedHashes },
+                eligibleWorkspaceKeys: h.eligibleFileKeys
+            })
+            assert.strictEqual(unverified, null)
+        } finally {
+            await h.cleanup()
+        }
+    })
 })

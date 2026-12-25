@@ -59,6 +59,7 @@ import {
     splitClassRefComponents
 } from '../../indexing/MatlabSourceRecovery'
 import {
+    createBuiltinExternalTarget,
     createFileExternalTarget,
     createMetadataExternalTarget,
     ExternalFileTargetKind,
@@ -1019,6 +1020,7 @@ class DefinitionProvider {
     ): Promise<PreparedDefinitionSession> {
         const canonicalUri = toCanonicalFileUri(targetUri)
         const trackedView: TrackedFileInfoView | undefined = options.trackedView
+        const skipBuiltinFallback = options.skipBuiltinFallback === true
         const readEntry = (uri: string): Readonly<FileIndexEntry> | undefined =>
             trackedView != null ? trackedView.getEntry(uri) : this.deps.fileInfoIndex.getEntry(uri)
 
@@ -2001,7 +2003,8 @@ class DefinitionProvider {
             selectedName: string,
             contextUri: string,
             allowPrivateForBareName: boolean,
-            privateOnly: boolean = false
+            privateOnly: boolean = false,
+            allowBuiltin: boolean = false
         ): Promise<DefinitionWithStatusResult | 'directory' | 'not_found'> => {
             const inspectResolvedFile = async (
                 fileUri: string,
@@ -2266,6 +2269,25 @@ class DefinitionProvider {
                 }
             }
 
+            // 4b. Confirmed MATLAB C++ built-in fallback (e.g. `sin`, `zeros`, `nargin`)
+            if (
+                allowBuiltin &&
+                !skipBuiltinFallback &&
+                !expr.includes('.') &&
+                /^[A-Za-z][A-Za-z0-9_]*$/.test(expr) &&
+                typeof this.deps.pathResolver.checkBuiltins === 'function'
+            ) {
+                const confirmed = await this.deps.pathResolver.checkBuiltins([expr])
+                if (confirmed.has(expr)) {
+                    return {
+                        locations: [],
+                        status: 'external',
+                        externalTarget: createBuiltinExternalTarget(expr),
+                        reason: `Built-in MATLAB function "${expr}" has no workspace source declaration.`
+                    }
+                }
+            }
+
             return 'not_found'
         }
 
@@ -2379,7 +2401,15 @@ class DefinitionProvider {
             }
 
             // 3. Direct resolution (with optional private/ lookup for bare names)
-            const directHit = await resolveSingleQualifiedExpression(rawJoined, selectedName, canonicalUri, allowPrivate)
+            const allowBuiltin = selectedIdx === allComponents.length - 1
+            const directHit = await resolveSingleQualifiedExpression(
+                rawJoined,
+                selectedName,
+                canonicalUri,
+                allowPrivate,
+                false,
+                allowBuiltin
+            )
             if (directHit === 'directory') {
                 sawDirectory = true
             } else if (directHit !== 'not_found') {

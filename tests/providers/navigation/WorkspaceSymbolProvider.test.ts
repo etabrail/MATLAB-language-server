@@ -1193,4 +1193,35 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.deepStrictEqual(allSymbols(resB).map(s => s.name), ['betaCurrent'])
         assert.deepStrictEqual(resB.files.map(f => f.revision), [{ uri: uriB, lifecycleState: 'closed', rawByteSha256: digestB }])
     })
+
+    it('rejects non-.m file-scoped queries (.mlx and .mlapp) as not_indexed without disk indexing or polluting FileInfoIndex', async () => {
+        const ensureClosedStub = indexer.ensureClosedFileIndexedFromDisk as sinon.SinonStub
+        const ensureWsStub = workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub
+        ensureClosedStub.resetHistory()
+        ensureWsStub.resetHistory()
+
+        for (const nonMUri of [
+            'file:///repo/matlab/src/notebook.mlx',
+            'file:///repo/matlab/src/appDesigner.mlapp'
+        ]) {
+            for (const view of ['physical', 'logical'] as const) {
+                const res = await provider.handleQuerySymbolsRequest({
+                    scope: { kind: 'file', uri: nonMUri },
+                    selector: { kind: 'all' },
+                    view,
+                    depth: 1
+                }, documentManager)
+                assert.deepStrictEqual(res, {
+                    outcome: 'unsupported',
+                    scopeKind: 'file',
+                    view,
+                    code: 'not_indexed'
+                })
+                assert.strictEqual(fileInfoIndex.getEntry(nonMUri), undefined)
+            }
+        }
+
+        assert.strictEqual(ensureClosedStub.callCount, 0)
+        assert.strictEqual(ensureWsStub.callCount, 0)
+    })
 })

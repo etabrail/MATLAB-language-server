@@ -515,4 +515,42 @@ describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
             await fs.rm(tmpDir, { recursive: true, force: true })
         }
     })
+
+    it('excludes closed entries outside scannedFileKeys from closedFileHashes when scannedFileKeys is provided', () => {
+        const fileInfoIndex = new FileInfoIndex()
+        const eligibleUri = toCanonicalFileUri('file:///repo/eligible.m')
+        const nonEligibleUri = toCanonicalFileUri('file:///repo/notebook.mlx')
+        const eligibleSrc = 'function eligible()\nend\n'
+        const eligibleHash = computeRawByteSha256(Buffer.from(eligibleSrc, 'utf8'))
+
+        const tok = fileInfoIndex.beginDiskIndex(eligibleUri)
+        assert.ok(tok != null)
+        fileInfoIndex.commitCodeInfo(eligibleUri, makeEmptyCodeInfo(), tok, eligibleSrc, eligibleHash)
+        fileInfoIndex.markFileFailed(nonEligibleUri, 'Unable to parse binary .mlx file')
+        assert.strictEqual(fileInfoIndex.getEntry(nonEligibleUri)?.rawByteSha256, undefined)
+
+        const deps = {
+            workspaceIndexer: {
+                getStatus: () => ({ state: 'complete' as const, epoch: 1, mutationEpoch: 1 }),
+                getMutationEpoch: () => 1
+            },
+            pathSynchronizer: { getPathEpoch: () => 1 },
+            pathResolver: { getCacheEpoch: () => 1 },
+            fileInfoIndex,
+            documentManager: { all: () => [], get: () => undefined } as unknown as TextDocuments<TextDocument>
+        }
+
+        const eligibleKey = canonicalFileKey(eligibleUri)
+        const nonEligibleKey = canonicalFileKey(nonEligibleUri)
+        const scopedSnap = captureWorkspaceAnalysisSnapshot(deps, {
+            includeContentHashes: true,
+            scannedFileKeys: new Set([eligibleKey])
+        })
+        assert.strictEqual(scopedSnap.closedFileHashes?.get(eligibleKey), eligibleHash)
+        assert.strictEqual(scopedSnap.closedFileHashes?.has(nonEligibleKey), false)
+
+        const unscopedSnap = captureWorkspaceAnalysisSnapshot(deps, { includeContentHashes: true })
+        assert.strictEqual(unscopedSnap.closedFileHashes?.get(eligibleKey), eligibleHash)
+        assert.strictEqual(unscopedSnap.closedFileHashes?.has(nonEligibleKey), true)
+    })
 })

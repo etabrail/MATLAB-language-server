@@ -84,6 +84,7 @@ function createCodeInfo (overrides: Partial<CodeInfo> = {}): CodeInfo {
 function makeTestHarness (options: {
     workspaceRoots?: string[]
     pathMap?: Record<string, string>
+    builtins?: readonly string[]
     externalMetadata?: Record<string, any>
     envInfo?: RenameEnvironmentInfo | null
 } = {}) {
@@ -125,8 +126,19 @@ function makeTestHarness (options: {
     } as unknown as PathSynchronizer
 
     const pathMap = options.pathMap ?? {}
+    const builtinSet = new Set(options.builtins ?? [])
+    const checkBuiltinsStub = sinon.stub().callsFake(async (names: readonly string[]): Promise<ReadonlySet<string>> => {
+        const matched = new Set<string>()
+        for (const name of names) {
+            if (builtinSet.has(name)) {
+                matched.add(name)
+            }
+        }
+        return matched
+    })
     const pathResolver = {
         getCacheEpoch: () => 1,
+        checkBuiltins: checkBuiltinsStub,
         resolvePath: sinon.stub().callsFake(async (expr: string): Promise<PathResolutionResult> => {
             const target = pathMap[expr]
             if (target == null) {
@@ -199,6 +211,7 @@ function makeTestHarness (options: {
         ensureWorkspaceIndexedStub,
         indexer,
         pathResolver,
+        checkBuiltinsStub,
         provider,
         registerFile
     }
@@ -3984,6 +3997,248 @@ describe('DefinitionProvider (Wave 7)', () => {
                     /canonical file:\/\/ URI/
                 )
             }
+        })
+    })
+
+    describe('built-in fallback resolution', () => {
+        it('resolves bare built-in calls and function handles to external builtin targets while keeping LSP definition locations empty', async () => {
+            const wsDir = path.join(tempDir, 'builtin_basic_ws')
+            await fs.mkdir(wsDir, { recursive: true })
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                builtins: ['sin']
+            })
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = 'function y = caller(x)\n    y = sin(x);\n    f = @sin;\nend\n'
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 13, 0, 19], [0, 0, 3, 3], {
+                            inputArgs: ['x'],
+                            outputArgs: ['y'],
+                            variableDefinitions: [
+                                { name: 'x', range: [0, 20, 0, 21], components: [{ name: 'x', range: [0, 20, 0, 21] }] },
+                                { name: 'y', range: [1, 4, 1, 5], components: [{ name: 'y', range: [1, 4, 1, 5] }] },
+                                { name: 'f', range: [2, 4, 2, 5], components: [{ name: 'f', range: [2, 4, 2, 5] }] }
+                            ],
+                            functionOrUnboundReferences: [
+                                { name: 'sin', range: [1, 8, 1, 11], components: [{ name: 'sin', range: [1, 8, 1, 11] }] },
+                                { name: 'sin', range: [2, 9, 2, 12], components: [{ name: 'sin', range: [2, 9, 2, 12] }] }
+                            ]
+                        })
+                    ]
+                }
+            }))
+
+            const callRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 9) },
+                h.documentManager
+            )
+            assert.strictEqual(callRes.status, 'external')
+            assert.deepStrictEqual(callRes.locations, [])
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(callRes.externalTarget)), {
+                origin: 'builtin',
+                qualifiedName: 'sin',
+                kind: 'builtin'
+            })
+
+            const handleRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(2, 10) },
+                h.documentManager
+            )
+            assert.strictEqual(handleRes.status, 'external')
+            assert.deepStrictEqual(handleRes.locations, [])
+            assert.deepStrictEqual(JSON.parse(JSON.stringify(handleRes.externalTarget)), {
+                origin: 'builtin',
+                qualifiedName: 'sin',
+                kind: 'builtin'
+            })
+
+            const lspLocs = await h.provider.handleDefinitionRequest(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 9) },
+                h.documentManager
+            )
+            assert.deepStrictEqual(lspLocs, [])
+            assert.strictEqual(h.checkBuiltinsStub.callCount, 3)
+        })
+
+        it('preserves workspace, binary, local, and private shadowing precedence without invoking checkBuiltins', async () => {
+            const wsDir = path.join(tempDir, 'builtin_shadow_ws')
+            const privDir = path.join(wsDir, 'private')
+            await fs.mkdir(privDir, { recursive: true })
+            const wsSinPath = path.join(wsDir, 'sin.m')
+            const wsMexPath = path.join(wsDir, 'cos.mexw64')
+            const privTanPath = path.join(privDir, 'tan.m')
+            await fs.writeFile(wsMexPath, '')
+
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                pathMap: {
+                    sin: wsSinPath,
+                    cos: wsMexPath,
+                    [path.join(privDir, 'tan')]: privTanPath
+                },
+                builtins: ['sin', 'cos', 'tan', 'exp']
+            })
+            const wsSinUri = h.registerFile(wsSinPath, 'function y = sin(x)\n    y = x;\nend\n', createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [createRawFunction('sin', [0, 13, 0, 16], [0, 0, 2, 3])]
+                }
+            }), false)
+            const privTanUri = h.registerFile(privTanPath, 'function y = tan(x)\n    y = x;\nend\n', createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [createRawFunction('tan', [0, 13, 0, 16], [0, 0, 2, 3])]
+                }
+            }), false)
+            await fs.writeFile(privTanPath, 'function y = tan(x)\n    y = x;\nend\n', 'utf8')
+
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = [
+                'function y = caller(x)',
+                '    y = sin(x) + cos(x) + tan(x) + exp(x);',
+                'end',
+                'function y = exp(x)',
+                '    y = x;',
+                'end'
+            ].join('\n')
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 13, 0, 19], [0, 0, 2, 3], {
+                            functionOrUnboundReferences: [
+                                { name: 'sin', range: [1, 8, 1, 11], components: [{ name: 'sin', range: [1, 8, 1, 11] }] },
+                                { name: 'cos', range: [1, 17, 1, 20], components: [{ name: 'cos', range: [1, 17, 1, 20] }] },
+                                { name: 'tan', range: [1, 26, 1, 29], components: [{ name: 'tan', range: [1, 26, 1, 29] }] },
+                                { name: 'exp', range: [1, 35, 1, 38], components: [{ name: 'exp', range: [1, 35, 1, 38] }] }
+                            ]
+                        }),
+                        createRawFunction('exp', [3, 13, 3, 16], [3, 0, 5, 3], { isPublic: false })
+                    ]
+                }
+            }))
+
+            const wsRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 9) },
+                h.documentManager
+            )
+            assert.strictEqual(wsRes.status, 'resolved')
+            assert.strictEqual(canonicalFileKey(wsRes.locations[0].uri), canonicalFileKey(wsSinUri))
+
+            const mexRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 18) },
+                h.documentManager
+            )
+            assert.strictEqual(mexRes.status, 'unsupported')
+            assert.strictEqual(mexRes.unsupportedCause, 'unverified_target')
+
+            const privRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 27) },
+                h.documentManager
+            )
+            assert.strictEqual(privRes.status, 'resolved')
+            assert.strictEqual(canonicalFileKey(privRes.locations[0].uri), canonicalFileKey(privTanUri))
+
+            const localRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 36) },
+                h.documentManager
+            )
+            assert.strictEqual(localRes.status, 'resolved')
+            assert.strictEqual(canonicalFileKey(localRes.locations[0].uri), canonicalFileKey(callerUri))
+            assert.strictEqual(localRes.locations[0].range.start.line, 3)
+
+            assert.strictEqual(h.checkBuiltinsStub.callCount, 0)
+        })
+
+        it('does not apply built-in fallback to dotted prefixes, qualified names, or sessions with skipBuiltinFallback', async () => {
+            const wsDir = path.join(tempDir, 'builtin_guards_ws')
+            await fs.mkdir(wsDir, { recursive: true })
+            const h = makeTestHarness({
+                workspaceRoots: [toCanonicalFileUri(wsDir)],
+                builtins: ['sin']
+            })
+            const callerPath = path.join(wsDir, 'caller.m')
+            const callerSrc = [
+                'function caller(x)',
+                '    sin.foo(x);',
+                '    pkg.sin(x);',
+                '    sin(x);',
+                'end'
+            ].join('\n')
+            const callerUri = h.registerFile(callerPath, callerSrc, createCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [
+                        createRawFunction('caller', [0, 9, 0, 15], [0, 0, 4, 3], {
+                            functionOrUnboundReferences: [
+                                {
+                                    name: 'sin.foo',
+                                    range: [1, 4, 1, 11],
+                                    components: [
+                                        { name: 'sin', range: [1, 4, 1, 7] },
+                                        { name: 'foo', range: [1, 8, 1, 11] }
+                                    ]
+                                },
+                                {
+                                    name: 'pkg.sin',
+                                    range: [2, 4, 2, 11],
+                                    components: [
+                                        { name: 'pkg', range: [2, 4, 2, 7] },
+                                        { name: 'sin', range: [2, 8, 2, 11] }
+                                    ]
+                                },
+                                {
+                                    name: 'sin',
+                                    range: [3, 4, 3, 7],
+                                    components: [{ name: 'sin', range: [3, 4, 3, 7] }]
+                                }
+                            ]
+                        })
+                    ]
+                }
+            }))
+
+            // Cursor on `sin` in `sin.foo` (intermediate prefix) -> must NOT match bare built-in `sin`
+            const prefixRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(1, 5) },
+                h.documentManager
+            )
+            assert.strictEqual(prefixRes.status, 'not_found')
+
+            // Cursor on `sin` in `pkg.sin` (qualified name) -> must NOT match bare built-in `sin`
+            const qualRes = await h.provider.resolveDefinitionStatusForDocument(
+                { textDocument: { uri: callerUri }, position: Position.create(2, 9) },
+                h.documentManager
+            )
+            assert.strictEqual(qualRes.status, 'not_found')
+
+            // Session with skipBuiltinFallback=true -> skips built-in check on bare `sin(x)`
+            const doc = h.documentManager.get(callerUri) ?? null
+            const session = await h.provider.prepareTargetSession(callerUri, doc, h.documentManager, {
+                skipBuiltinFallback: true
+            })
+            const skippedRes = await session.resolveAtPosition(Position.create(3, 5))
+            assert.strictEqual(skippedRes.status, 'not_found')
+
+            assert.strictEqual(h.checkBuiltinsStub.callCount, 0)
         })
     })
 })

@@ -2138,7 +2138,8 @@ export default class MatlabNavigationSession {
             {
                 trackedView: tracker,
                 skipInitialTargetPreparation: true,
-                preSyncedClassFolders: extraSyncedFolders
+                preSyncedClassFolders: extraSyncedFolders,
+                skipBuiltinFallback: true
             }
         )
 

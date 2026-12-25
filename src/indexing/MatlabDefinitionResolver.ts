@@ -36,6 +36,7 @@ export interface PrepareDefinitionSessionOptions {
     readonly trackedView?: TrackedFileInfoView
     readonly skipInitialTargetPreparation?: boolean
     readonly preSyncedClassFolders?: readonly string[]
+    readonly skipBuiltinFallback?: boolean
 }
 
 export interface SemanticDefinitionSite {

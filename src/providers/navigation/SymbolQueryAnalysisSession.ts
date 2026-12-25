@@ -40,6 +40,7 @@ import {
     toCanonicalFileUri,
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
+import * as FileNameUtils from '../../utils/FileNameUtils'
 import PathResolver from './PathResolver'
 
 export type SymbolQueryDocumentIndexer = Pick<
@@ -115,6 +116,9 @@ export default class SymbolQueryAnalysisSession {
         const { scope, view, depth } = this.params
         let classDefFolder: string | undefined
         if (scope.kind === 'file') {
+            if (!FileNameUtils.isMFile(scope.uri)) {
+                return this.unsupported('not_indexed')
+            }
             const ctx = parseMatlabPathContext(scope.uri)
             if (view !== 'logical' || ctx.isPrivate || !ctx.isClassdefFile || depth === 0) {
                 const key = canonicalFileKey(scope.uri)

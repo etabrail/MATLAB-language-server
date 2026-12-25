@@ -607,5 +607,52 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
             assert.strictEqual(fevalStub.getCall(2).args[2][1], '')
             assert.strictEqual(fevalStub.getCall(3).args[2][1], '')
         })
+
+        it('renders external help markdown for built-in definition targets via HoverProvider', async () => {
+            const fevalStub = sinon.stub().resolves({
+                result: [makeMdaStruct({
+                    status: 'ok',
+                    name: 'sin',
+                    helpText: 'sin    Sine of argument in radians.',
+                    resolvedPath: '',
+                    whichDescription: 'built-in (C:/MATLAB/toolbox/matlab/elfun/@double/sin)',
+                    truncated: false
+                })]
+            })
+            const extProvider = new MvmExternalHelpProvider(
+                { isReady: () => true, feval: fevalStub },
+                undefined,
+                undefined,
+                0
+            )
+            const navStub = {
+                resolveDefinitionForHover: sinon.stub().resolves({
+                    status: 'external',
+                    locations: [],
+                    externalTarget: { origin: 'builtin', qualifiedName: 'sin', kind: 'builtin' },
+                    reason: 'Built-in MATLAB function "sin" has no workspace source declaration.'
+                } satisfies DefinitionWithStatusResult)
+            } as unknown as NavigationSupportProvider
+
+            const provider = new HoverProvider({
+                matlabLifecycleManager: lifecycleManager,
+                mvm: { isReady: () => true },
+                fileInfoIndex,
+                navigationSupportProvider: navStub,
+                externalHelpProvider: extProvider
+            })
+
+            const hover = await provider.handleHoverRequest(
+                { textDocument: { uri: CALLER_URI }, position: Position.create(0, 4) },
+                documentManager
+            )
+            assert.ok(hover != null)
+            const contents = hover.contents as MarkupContent
+            assert.strictEqual(contents.kind, MarkupKind.Markdown)
+            assert.ok(contents.value.includes('% external builtin — sin'), contents.value)
+            assert.ok(contents.value.includes('Sine of argument in radians.'), contents.value)
+            assert.strictEqual(fevalStub.callCount, 1)
+            assert.deepStrictEqual(fevalStub.getCall(0).args[2], ['sin', '', 'builtin'])
+        })
     })
 })

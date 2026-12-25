@@ -199,7 +199,11 @@ export function captureWorkspaceAnalysisSnapshot (
     const closedFileHashes = includeContentHashes ? new Map<string, string | undefined>() : undefined
     if (closedFileHashes != null) {
         for (const entry of deps.fileInfoIndex.getAllEntries()) {
-            if (entry.lifecycleState === 'closed' && !openFiles.has(entry.canonicalKey)) {
+            if (
+                entry.lifecycleState === 'closed' &&
+                !openFiles.has(entry.canonicalKey) &&
+                (options.scannedFileKeys == null || options.scannedFileKeys.has(entry.canonicalKey))
+            ) {
                 closedFileHashes.set(entry.canonicalKey, entry.rawByteSha256)
             }
         }

@@ -2716,16 +2716,20 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                                 position: Position.create(2, 8)
                             }
                         }, h.documentManager)
-                        if (evidence === 'metadata' || evidence === 'external_mex') {
+                        if (evidence === 'metadata' || evidence === 'external_mex' || evidence === 'builtin') {
                             if (res.status !== 'external') {
                                 throw new Error('Expected res.status=external, got ' + res.status)
                             }
-                            assert.deepStrictEqual(JSON.parse(JSON.stringify(res.externalTarget)), evidence === 'metadata' ? metadata : file)
+                            const expectedTarget = evidence === 'metadata'
+                                ? metadata
+                                : (evidence === 'external_mex' ? file : builtin)
+                            assert.deepStrictEqual(JSON.parse(JSON.stringify(res.externalTarget)), expectedTarget)
                         } else {
                             assert.strictEqual(res.status, localBinary ? 'unsupported' : 'not_found')
                             assert.ok(!('externalTarget' in res))
                         }
-                        assert.strictEqual(h.getCheckBuiltinsCalls(), 0)
+                        const expectedBuiltinCalls = (evidence === 'builtin' || evidence === 'missing') ? 1 : 0
+                        assert.strictEqual(h.getCheckBuiltinsCalls(), expectedBuiltinCalls)
                     })
 
                     it('outgoing ' + label, async () => {
