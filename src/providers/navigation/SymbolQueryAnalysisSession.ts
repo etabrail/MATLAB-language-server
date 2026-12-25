@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import {
+    CancellationToken,
     ErrorCodes,
     LSPErrorCodes,
     ResponseError,
@@ -71,6 +72,10 @@ export interface SymbolQueryAnalysisServices {
     readonly workspaceIndexTimeoutMs?: number
 }
 
+export interface SymbolQueryOptions {
+    readonly cancellationToken?: CancellationToken
+}
+
 type AttemptOutcome = SymbolQueryResult | 'retry'
 
 function findOpenDocumentByCanonicalKey (
@@ -105,10 +110,18 @@ export default class SymbolQueryAnalysisSession {
     constructor (
         private readonly services: SymbolQueryAnalysisServices,
         private readonly params: SymbolQueryParams,
-        private readonly documents: TextDocuments<TextDocument>
+        private readonly documents: TextDocuments<TextDocument>,
+        private readonly options?: SymbolQueryOptions
     ) {}
 
+    private throwIfCancelled (): void {
+        if (this.options?.cancellationToken?.isCancellationRequested === true) {
+            throw new ResponseError(LSPErrorCodes.RequestCancelled, 'MATLAB analysis cancelled.')
+        }
+    }
+
     async run (): Promise<SymbolQueryResult> {
+        this.throwIfCancelled()
         if (!this.services.matlabLifecycleManager.isMatlabConnected()) {
             return this.unsupported('matlab_unavailable')
         }
@@ -139,6 +152,7 @@ export default class SymbolQueryAnalysisSession {
         }
 
         const config = await ConfigurationManager.getConfiguration()
+        this.throwIfCancelled()
         if (!config.indexWorkspace) {
             return this.unsupported('indexing_disabled')
         }
@@ -176,10 +190,12 @@ export default class SymbolQueryAnalysisSession {
         exhaustedMessage: string
     ): Promise<SymbolQueryResult> {
         for (let attempt = 0; attempt < SymbolQueryAnalysisSession.MAX_ATTEMPTS; attempt++) {
+            this.throwIfCancelled()
             if (!this.services.matlabLifecycleManager.isMatlabConnected()) {
                 return this.unsupported('matlab_unavailable')
             }
             const outcome = await runAttempt()
+            this.throwIfCancelled()
             if (outcome !== 'retry') {
                 return outcome
             }
@@ -207,6 +223,7 @@ export default class SymbolQueryAnalysisSession {
         let failure: 'failed' | 'skipped' | undefined
         if (openDoc != null) {
             await this.services.documentIndexer.ensureDocumentParsed(openDoc)
+            this.throwIfCancelled()
             const entry = this.services.fileInfoIndex.getEntryByCanonicalKey(fileKey)
             if (entry?.lifecycleState !== 'open' || entry.indexedOpenVersion !== openDoc.version) {
                 failure = 'failed'
@@ -217,8 +234,11 @@ export default class SymbolQueryAnalysisSession {
             }
         } else {
             await this.services.workspaceIndexer.awaitPendingMutations()
+            this.throwIfCancelled()
             await this.services.documentIndexer.awaitCloseReindexForUris([fileUri])
+            this.throwIfCancelled()
             const { status } = await this.services.indexer.ensureClosedFileIndexedFromDisk(fileUri)
+            this.throwIfCancelled()
             if (status === 'stale') {
                 return 'retry'
             }
@@ -277,14 +297,17 @@ export default class SymbolQueryAnalysisSession {
         }
 
         await documentIndexer.ensureAllOpenDocumentsIndexed(this.documents.all())
+        this.throwIfCancelled()
 
         let wsState: WorkspaceIndexState
         try {
             wsState = await workspaceIndexer.ensureWorkspaceIndexed(this.getWorkspaceIndexTimeoutMs(config))
         } catch (err: unknown) {
+            this.throwIfCancelled()
             const limitation = err instanceof WorkspaceIndexTimeoutError ? 'indexing_timeout' : 'indexing_failed'
             return this.query({ eligibleKeys: new Set(), failedFiles: [], skippedFiles: [] }, new Set([limitation]))
         }
+        this.throwIfCancelled()
 
         if (wsState.state === 'idle') {
             return this.unsupported('indexing_disabled')

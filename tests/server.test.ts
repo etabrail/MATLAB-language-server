@@ -1051,14 +1051,16 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const customReqCall = lsp.connection.onRequest.getCalls()
             .find((call: any) => call.args[0] === 'matlab/querySymbols')
         assert.ok(customReqCall != null, 'Expected matlab/querySymbols handler to be registered')
+        const cancellationToken = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: () => {} }) }
         const customRes = await customReqCall.args[1]({
             scope: { kind: 'workspace' },
             selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'exact' },
             view: 'logical',
             depth: 0
-        })
+        }, cancellationToken)
         assert.deepStrictEqual(customRes, mockQueryRes)
         assert.strictEqual(queryStub.calledOnce, true)
+        assert.strictEqual(queryStub.firstCall.args[2]?.cancellationToken, cancellationToken)
     })
 
     const source = { uri: 'file:///C:/repo/caller.m', lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }

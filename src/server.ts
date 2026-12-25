@@ -727,8 +727,8 @@ export async function startServer (): Promise<void> {
         return await workspaceSymbolProvider.handleWorkspaceSymbolRequest(params, documentManager)
     })
 
-    registerAnalysisRequest('matlab/querySymbols', async (params: unknown) => {
-        return await workspaceSymbolProvider.handleQuerySymbolsRequest(params, documentManager)
+    registerAnalysisRequest('matlab/querySymbols', async (params: unknown, options) => {
+        return await workspaceSymbolProvider.handleQuerySymbolsRequest(params, documentManager, options)
     })
 
     // Start listening to open/change/close text document events

@@ -1224,4 +1224,72 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual(ensureClosedStub.callCount, 0)
         assert.strictEqual(ensureWsStub.callCount, 0)
     })
+
+    it('cancels cooperatively with RequestCancelled before or during file and workspace queries', async () => {
+        const ensureClosedStub = indexer.ensureClosedFileIndexedFromDisk as sinon.SinonStub
+        const ensureWsStub = workspaceIndexer.ensureWorkspaceIndexed as sinon.SinonStub
+        ensureClosedStub.resetHistory()
+        ensureWsStub.resetHistory()
+
+        const preCancelled = { isCancellationRequested: true, onCancellationRequested: () => ({ dispose: () => {} }) }
+        await assert.rejects(
+            async () => {
+                await provider.handleQuerySymbolsRequest({
+                    scope: { kind: 'workspace' },
+                    selector: { kind: 'all' },
+                    view: 'logical',
+                    depth: 0
+                }, documentManager, { cancellationToken: preCancelled })
+            },
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        assert.strictEqual(ensureClosedStub.callCount, 0)
+        assert.strictEqual(ensureWsStub.callCount, 0)
+
+        // Mid-flight cancellation during closed-file indexing aborts before retrying or querying
+        let fileCancelled = false
+        const fileToken = {
+            get isCancellationRequested () { return fileCancelled },
+            onCancellationRequested: () => ({ dispose: () => {} })
+        }
+        ensureClosedStub.callsFake(async () => {
+            fileCancelled = true
+            return { status: 'stale' }
+        })
+        await assert.rejects(
+            async () => {
+                await provider.handleQuerySymbolsRequest({
+                    scope: { kind: 'file', uri: COMPILE_URI },
+                    selector: { kind: 'all' },
+                    view: 'physical',
+                    depth: 0
+                }, documentManager, { cancellationToken: fileToken })
+            },
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        assert.strictEqual(ensureClosedStub.callCount, 1)
+
+        // Mid-flight cancellation during workspace indexing aborts before catalog execution
+        let wsCancelled = false
+        const wsToken = {
+            get isCancellationRequested () { return wsCancelled },
+            onCancellationRequested: () => ({ dispose: () => {} })
+        }
+        ensureWsStub.callsFake(async () => {
+            wsCancelled = true
+            throw new WorkspaceIndexTimeoutError('timed out during cancel')
+        })
+        await assert.rejects(
+            async () => {
+                await provider.handleQuerySymbolsRequest({
+                    scope: { kind: 'workspace' },
+                    selector: { kind: 'all' },
+                    view: 'logical',
+                    depth: 0
+                }, documentManager, { cancellationToken: wsToken })
+            },
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        assert.strictEqual(ensureWsStub.callCount, 1)
+    })
 })

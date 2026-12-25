@@ -6,7 +6,10 @@ import MatlabSymbolCatalog, { SymbolQueryResult } from '../../indexing/MatlabSym
 import { collectEligibleWorkspaceKeys } from '../../indexing/WorkspaceAnalysisSnapshot'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import { parseSymbolQueryParams } from './MatlabNavigationProtocol'
-import SymbolQueryAnalysisSession, { SymbolQueryAnalysisServices } from './SymbolQueryAnalysisSession'
+import SymbolQueryAnalysisSession, {
+    SymbolQueryAnalysisServices,
+    SymbolQueryOptions
+} from './SymbolQueryAnalysisSession'
 
 class WorkspaceSymbolProvider {
     constructor (private readonly services: SymbolQueryAnalysisServices) {}
@@ -59,10 +62,11 @@ class WorkspaceSymbolProvider {
      */
     async handleQuerySymbolsRequest (
         rawParams: unknown,
-        documentManager: TextDocuments<TextDocument>
+        documentManager: TextDocuments<TextDocument>,
+        options?: SymbolQueryOptions
     ): Promise<SymbolQueryResult> {
         const params = parseSymbolQueryParams(rawParams)
-        const session = new SymbolQueryAnalysisSession(this.services, params, documentManager)
+        const session = new SymbolQueryAnalysisSession(this.services, params, documentManager, options)
         return await session.run()
     }
 }
