@@ -159,7 +159,7 @@ export default class WorkspaceIndexer {
     private activeIndexPromise: Promise<WorkspaceIndexState> | null = null
     private activeBarrierToken: BarrierCancellationToken | null = null
     private cachedWorkspaceFolderUris: string[] = []
-    private readonly pendingMutations = new Set<Promise<void>>()
+    private pendingMutations = new Set<Promise<void>>()
     private readonly activeSiblingFolderTasks = new Map<string, ActiveSiblingTaskEntry>()
     private readonly failedFilesByKey = new Map<string, string>()
     private readonly skippedFilesByKey = new Map<string, string>()
@@ -637,6 +637,8 @@ export default class WorkspaceIndexer {
         }
         this.activeBarrierToken = null
         this.activeIndexPromise = null
+        this.pendingMutations = new Set()
+        this.activeSiblingFolderTasks.clear()
     }
 
     /**
@@ -1228,7 +1230,18 @@ export default class WorkspaceIndexer {
         }
 
         // If a full workspace index run is mid-flight, invalidate its epoch so it converges on post-mutation state.
+        // Evict any pre-invalidated closed entries outside the workspace folders immediately since the
+        // workspace scan only discovers files inside cachedWorkspaceFolderUris.
         if (this.currentState === 'indexing') {
+            for (const [key, uri] of preInvalidatedUris.entries()) {
+                const preToken = preInvalidatedTokens.get(key)
+                const isInWorkspace = this.cachedWorkspaceFolderUris.some(folderUri =>
+                    isPathWithinFolder(uri, folderUri)
+                )
+                if (preToken != null && !isInWorkspace) {
+                    this.fileInfoIndex.deleteFileIfTokenMatches(uri, preToken)
+                }
+            }
             if (!hadDeletion) {
                 this.epoch++
             }
@@ -1342,13 +1355,18 @@ export default class WorkspaceIndexer {
                 this.reconcileEligibleOpenEntries()
                 this.recomputeSettledStatus()
             } else {
+                this.fileInfoIndex.deleteFileIfTokenMatches(canonicalUri, diskToken)
                 this.needsReindex = true
             }
         }
     }
 
     private trackPendingMutation (mutation: Promise<void>): Promise<void> {
+        const mutationSet = this.pendingMutations
         const tracked = mutation.catch((err: unknown) => {
+            if (this.pendingMutations !== mutationSet) {
+                return
+            }
             const msg = err instanceof Error ? err.message : String(err)
             this.epoch++
             this.mutationEpoch++
@@ -1357,9 +1375,9 @@ export default class WorkspaceIndexer {
             this.currentState = 'failed'
             this.currentError = msg
         })
-        this.pendingMutations.add(tracked)
+        mutationSet.add(tracked)
         const cleanup = (): void => {
-            this.pendingMutations.delete(tracked)
+            mutationSet.delete(tracked)
         }
         void tracked.then(cleanup, cleanup)
         return tracked

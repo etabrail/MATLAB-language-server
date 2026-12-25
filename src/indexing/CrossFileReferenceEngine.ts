@@ -46,6 +46,7 @@ import { resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     canonicalFileKey,
     dirnameNormalizedPath,
+    hasPrivateFolderSegment,
     isInPrivateFolder,
     prepareCanonicalFolderKey,
     toCanonicalFileUri,
@@ -476,7 +477,7 @@ function buildClassTarget (
     }
 
     const declarations = collectClassDeclarations(classdefCodeInfo, classInfo)
-    if (isInPrivateFolder(classdefCodeInfo.uri)) {
+    if (hasPrivateFolderSegment(classdefCodeInfo.uri)) {
         return {
             kind: 'unsupported',
             symbolScope: 'class',
@@ -513,7 +514,7 @@ function buildPrimaryFunctionTarget (
     localDeclarations: Location[] = []
 ): TargetDescriptor {
     const declLoc = Location.create(defCodeInfo.uri, fnScope.declarationNameId.range)
-    const privateHelper = isInPrivateFolder(defCodeInfo.uri)
+    const privateHelper = hasPrivateFolderSegment(defCodeInfo.uri)
     if (privateHelper && requestType !== RequestType.References) {
         return {
             kind: 'unsupported',
@@ -618,7 +619,7 @@ function classifyMethodTarget (
         : false
 
     if (methodInfo.isStaticMethod) {
-        if (isInPrivateFolder(classdefCodeInfo.uri)) {
+        if (hasPrivateFolderSegment(classdefCodeInfo.uri)) {
             return {
                 kind: 'unsupported',
                 symbolScope: 'class',
@@ -691,7 +692,7 @@ function classifyMethodTarget (
         requestType === RequestType.References &&
         strictlyPrivateStatus !== 'unknown' &&
         !methodInfo.hasPrototypeInfo &&
-        !isInPrivateFolder(classdefCodeInfo.uri) &&
+        !hasPrivateFolderSegment(classdefCodeInfo.uri) &&
         fnScope != null &&
         classdefSourceIndex != null &&
         testClass(classdefSourceIndex, fnScope) === classdefInfo &&

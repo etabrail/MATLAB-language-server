@@ -7,9 +7,14 @@ function p = qualifiedNameToPath(baseFolder, qualifiedName)
     p = fullfile(baseFolder, folders{:}, [parts{end} '.m']);
 
     if ~isfile(p)
-        resolved = which(qualifiedName);
-        if ~isempty(resolved) && isfile(resolved)
-            p = resolved;
+        classFolderPath = fullfile(baseFolder, folders{:}, ['@' parts{end}], [parts{end} '.m']);
+        if isfile(classFolderPath)
+            p = classFolderPath;
+        else
+            resolved = which(qualifiedName);
+            if ~isempty(resolved) && isfile(resolved)
+                p = resolved;
+            end
         end
     end
 end

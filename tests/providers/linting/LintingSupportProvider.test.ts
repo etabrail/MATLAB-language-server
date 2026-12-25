@@ -1021,4 +1021,20 @@ describe('LintingSupportProvider', () => {
             assert.strictEqual(ClientCapabilitiesManager.hasDiagnosticRefresh(), false)
         })
     })
+
+    describe('UTF-8 BOM handling in linting', () => {
+        it('strips a leading UTF-8 BOM before invoking checkcode so line 1 diagnostics remain aligned', async () => {
+            const bomDoc = TextDocument.create(uri, 'matlab', 1, '\uFEFFx = 1;\n')
+            const documentManager = new TextDocuments(TextDocument)
+            sinon.stub(documentManager, 'get').withArgs(uri).returns(bomDoc)
+            mockMvm.feval.resolves({ result: [makeMdaStringArray([])] })
+
+            const report = await provider.handleDocumentDiagnosticRequest({ textDocument: { uri } }, documentManager)
+            assert.strictEqual(report.kind, 'full')
+            assert.deepStrictEqual(report.items, [])
+            assert.strictEqual(mockMvm.feval.calledOnce, true)
+            const sentCode = mockMvm.feval.firstCall.args[2][0] as string
+            assert.strictEqual(sentCode, 'x = 1;\n')
+        })
+    })
 })

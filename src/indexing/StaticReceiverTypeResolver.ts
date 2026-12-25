@@ -955,20 +955,27 @@ async function resolveMonomorphicCallReturnClass (
     // In R2019b+, walk enclosing frames innermost-first so a direct nested function inside an
     // inner frame outranks an exact `import` inherited from an enclosing outer frame.
     if (inheritNestedImports && !rawExpr.includes('.') && ownerScope instanceof MatlabFunctionScopeInfo) {
-        const ownExact = ownerCtx.importTable.getOwnExactByAlias().get(rawParts[0])
-        if (ownExact != null) {
-            return await resolveQualifiedSymbolExpr(ownExact)
-        }
-        const directNested = ownerScope.functionScopes.get(rawExpr)
-        if (directNested?.functionScopeInfo != null) {
-            const nestedCtx = ownedScopes.find(s => s.scope === directNested.functionScopeInfo)
-            return await resolveOutputTypeOfFn(
-                directNested.functionScopeInfo,
-                canonicalUri,
-                codeInfo,
-                sourceIndex,
-                nestedCtx?.importTable.getScopeImports()
-            )
+        const frameScopes: MatlabFunctionScopeInfo[] = [
+            ownerScope,
+            ...[...ownerCtx.parentFunctionScopes].reverse()
+        ]
+        for (const frameScope of frameScopes) {
+            const frameCtx = ownedScopes.find(s => s.scope === frameScope)
+            const frameExact = frameCtx?.importTable.getOwnExactByAlias().get(rawParts[0])
+            if (frameExact != null) {
+                return await resolveQualifiedSymbolExpr(frameExact)
+            }
+            const directNested = frameScope.functionScopes.get(rawExpr)
+            if (directNested?.functionScopeInfo != null) {
+                const nestedCtx = ownedScopes.find(s => s.scope === directNested.functionScopeInfo)
+                return await resolveOutputTypeOfFn(
+                    directNested.functionScopeInfo,
+                    canonicalUri,
+                    codeInfo,
+                    sourceIndex,
+                    nestedCtx?.importTable.getScopeImports()
+                )
+            }
         }
     }
 

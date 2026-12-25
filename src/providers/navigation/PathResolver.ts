@@ -3,9 +3,8 @@
 import MVM from '../../mvm/impl/MVM'
 import Logger from '../../logging/Logger'
 import parse from '../../mvm/MdaParser'
-import * as FileNameUtils from '../../utils/FileNameUtils'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
-import { canonicalFileKey, normalizeFileSystemPath, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
+import { canonicalFileKey, normalizeFileSystemPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../utils/CanonicalUriUtils'
 
 export type PathResolutionResult =
     | { status: 'resolved', uri: string, canonicalKey: string, fsPath: string }
@@ -89,16 +88,24 @@ class PathResolver {
         }
 
         const contextFile = contextFileUri.length > 0
-            ? FileNameUtils.getFilePathFromUri(contextFileUri)
+            ? (tryGetNormalizedFsPath(contextFileUri) ?? '')
             : ''
 
         const executeResolve = async (): Promise<PathResolutionResult> => {
             try {
+                const syncErr = this.pathSynchronizer?.getLastPathSyncError?.()
+                if (syncErr != null) {
+                    return { status: 'error', message: syncErr.message }
+                }
                 const response = await this.mvm.feval(
                     'matlabls.handlers.navigation.resolveNameToPath',
                     1,
                     [identifier, contextFile]
                 )
+                const postSyncErr = this.pathSynchronizer?.getLastPathSyncError?.()
+                if (postSyncErr != null) {
+                    return { status: 'error', message: postSyncErr.message }
+                }
 
                 if (response == null || 'error' in response) {
                     const message = response?.error?.msg != null
@@ -191,7 +198,7 @@ class PathResolver {
             } else {
                 pendingKeyToIndices.set(cacheKey, [i])
                 const contextFile = req.contextFileUri.length > 0
-                    ? FileNameUtils.getFilePathFromUri(req.contextFileUri)
+                    ? (tryGetNormalizedFsPath(req.contextFileUri) ?? '')
                     : ''
                 pendingPayloads.push({ cacheKey, name: req.identifier, contextFile })
             }
@@ -200,12 +207,20 @@ class PathResolver {
         if (pendingPayloads.length > 0) {
             const executeBatch = async (): Promise<PathResolutionResult[]> => {
                 try {
+                    const syncErr = this.pathSynchronizer?.getLastPathSyncError?.()
+                    if (syncErr != null) {
+                        return pendingPayloads.map(() => ({ status: 'error', message: syncErr.message }))
+                    }
                     const wire = pendingPayloads.map(p => ({ name: p.name, contextFile: p.contextFile }))
                     const response = await this.mvm.feval(
                         'matlabls.handlers.navigation.resolveNamesToPaths',
                         1,
                         [JSON.stringify(wire)]
                     )
+                    const postSyncErr = this.pathSynchronizer?.getLastPathSyncError?.()
+                    if (postSyncErr != null) {
+                        return pendingPayloads.map(() => ({ status: 'error', message: postSyncErr.message }))
+                    }
                     if (response == null || 'error' in response) {
                         const message = response?.error?.msg != null
                             ? String(response.error.msg)

@@ -151,6 +151,7 @@ export async function setupLicensingNotificationListenersAndUpdateClient (matlab
         )
     }
 
+    await licensing.ready()
     NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
 }
 

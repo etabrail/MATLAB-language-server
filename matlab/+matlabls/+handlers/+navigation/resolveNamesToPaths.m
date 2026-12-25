@@ -68,12 +68,14 @@ function resultJson = resolveNamesToPaths(requestsJson)
             paths{idx} = resolved;
         elseif ~isempty(cf)
             targetDir = computePackageRootDir(cf);
-            if isKey(pendingByDir, targetDir)
-                list = pendingByDir(targetDir);
-                list(end + 1) = idx; %#ok<AGROW>
-                pendingByDir(targetDir) = list;
-            else
-                pendingByDir(targetDir) = idx;
+            if ~isempty(targetDir) && isfolder(targetDir)
+                if isKey(pendingByDir, targetDir)
+                    list = pendingByDir(targetDir);
+                    list(end + 1) = idx; %#ok<AGROW>
+                    pendingByDir(targetDir) = list;
+                else
+                    pendingByDir(targetDir) = idx;
+                end
             end
         end
     end
@@ -135,6 +137,10 @@ end
 
 function targetDir = computePackageRootDir(filePath)
     parentDir = fileparts(char(string(filePath)));
+    if isempty(parentDir)
+        targetDir = '';
+        return;
+    end
     splitDirs = strsplit(parentDir, filesep, 'CollapseDelimiters', false);
 
     lastInd = numel(splitDirs);

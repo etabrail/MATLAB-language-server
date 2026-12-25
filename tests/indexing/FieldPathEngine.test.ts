@@ -9156,4 +9156,496 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             assert.strictEqual(abUsage.existenceChecks.length, 0, "multiline ['a'\\n'b'] must not concatenate into literal 'ab'")
         }
     })
+
+    it('preserves soundness across struct-array concat, unmodeled branches, direct eval/load, sibling readers, whitespace calls, cell unwrap, CSL args, non-converged loops, and try/if throws', async () => {
+        // C1: `[s1, s2]` struct-array concatenation must not drop downstream `arr(1).a` consumption
+        {
+            const src = [
+                'function x = demo()',
+                "s1 = struct('a', 1);",
+                "s2 = struct('a', 2);",
+                'arr = [s1, s2];',
+                'x = arr(1).a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/concatDemo.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's1', 0))
+            assert.ok(shape.coverageCauses.some(c => c.affects.includes('consumed')), 'concat [s1, s2] read via arr(1).a must not report complete/never-consumed')
+            const usage = await ws.query(uri, findPos(src, "a', 1", 0))
+            assert.ok(usage.coverageCauses.length > 0, 'findFieldPathUsages on s1.a must not silently exclude arr(1).a')
+        }
+
+        // C2: `branch_join.unmodeledAlternative` must not report complete or drop unmodeled loop branch fields
+        {
+            const src = [
+                'function out = demo(cond)',
+                "arr = repmat(struct('b', 2), 1, 2);",
+                'if cond',
+                "    out = struct('a', 1);",
+                'else',
+                '    for x = arr',
+                '        out = x;',
+                '    end',
+                'end',
+                'v = out.b;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/branchUnmodeled.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out.b', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'branch_join with unmodeledAlternative must stay partial in describeStructShape')
+            const usage = await ws.query(uri, findPos(src, 'b;', 0))
+            assert.ok(usage.coverageCauses.length > 0, 'branch_join with unmodeledAlternative must stay partial in findFieldPathUsages')
+        }
+
+        // C3: Direct `eval` invalidates numeric facts, switch/key-param specialization, struct guards, and `load` clears empty primitives
+        {
+            const evalNumericSrc = [
+                'function s = demo()',
+                'x = 1;',
+                "eval('x = {1, 2};');",
+                "s = struct('a', x);",
+                'end'
+            ].join('\n')
+            const ws1 = makeWorkspace()
+            const uri1 = ws1.addFile('/repo/evalNum.m', evalNumericSrc)
+            const shape1 = await ws1.queryShape(uri1, findPos(evalNumericSrc, 's =', 0))
+            assert.ok(shape1.coverageCauses.length > 0, 'eval mutating numeric var before struct() must not prove scalar/complete')
+
+            const evalSwitchSrc = [
+                'function s = main()',
+                "s = makeByMode('a');",
+                'end',
+                'function s = makeByMode(mode)',
+                "eval('mode = ''b'';');",
+                'switch mode',
+                "    case 'a', s = struct('fromA', 1);",
+                "    case 'b', s = struct('fromB', 2);",
+                'end',
+                'end'
+            ].join('\n')
+            const ws2 = makeWorkspace()
+            const uri2 = ws2.addFile('/repo/evalSwitch.m', evalSwitchSrc)
+            const shape2 = await ws2.queryShape(uri2, findPos(evalSwitchSrc, 's =', 0))
+            assert.ok('fromB' in shape2.fields || shape2.coverageCauses.length > 0, 'eval mutating switch param must prevent unsound switch specialization')
+
+            const evalKeySrc = [
+                'function main()',
+                "readKey('a');",
+                'end',
+                'function x = readKey(k)',
+                "eval('k = ''b'';');",
+                "s = struct('a', 1, 'b', 2);",
+                'x = s.(k);',
+                'end'
+            ].join('\n')
+            const ws3 = makeWorkspace()
+            const uri3 = ws3.addFile('/repo/evalKey.m', evalKeySrc)
+            const shape3 = await ws3.queryShape(uri3, findPos(evalKeySrc, 's =', 0))
+            assert.ok(shape3.coverageCauses.length > 0, 'eval mutating key param must disable static key specialization')
+
+            const loadPrimSrc = [
+                'function s = demo(cond)',
+                'if cond',
+                '    x = 1;',
+                'end',
+                "load('data.mat');",
+                "s = struct('a', x);",
+                'end'
+            ].join('\n')
+            const ws4 = makeWorkspace()
+            const uri4 = ws4.addFile('/repo/loadPrim.m', loadPrimSrc)
+            const shape4 = await ws4.queryShape(uri4, findPos(loadPrimSrc, 's =', 0))
+            assert.ok(shape4.coverageCauses.length > 0, 'bare load after conditional primitive must not keep x as proven non-cell')
+        }
+
+        // C4: Sibling readers discovered from descendant writes and unbound params
+        {
+            const descSrc = [
+                'function [x, y] = demoDesc()',
+                's.a.b = 1;',
+                't = s;',
+                's.c = 2;',
+                'x = s.a;',
+                'y = t.a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/descSibling.m', descSrc)
+            const usage = await ws.query(uri, findPos(descSrc, 'a;', 0))
+            assert.ok(usage.readers.some(r => r.range.start.line === 5), 'must find sibling reader y = t.a after descendant write s.a.b = 1')
+
+            const paramSrc = [
+                'function [x, y] = demoParam(s)',
+                't = s;',
+                's.c = 2;',
+                'x = s.a;',
+                'y = t.a;',
+                'end'
+            ].join('\n')
+            const uriP = ws.addFile('/repo/paramSibling.m', paramSrc)
+            const usageP = await ws.query(uriP, findPos(paramSrc, 'a;', 0))
+            assert.ok(usageP.readers.some(r => r.range.start.line === 4), 'must find sibling reader y = t.a from unbound param s')
+        }
+
+        // C5: Whitespace before `(` in calls, `isfield`, and `eval`
+        {
+            const src = [
+                'function y = demo()',
+                "s = struct('a', 1);",
+                'helper (s);',
+                "y = isfield (s, 'a');",
+                'end',
+                'function helper(p)',
+                'v = p.a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/wsCall.m', src)
+            const usage = await ws.query(uri, findPos(src, "a', 1", 0))
+            assert.ok(usage.readers.some(r => r.range.start.line === 6), 'helper (s) with space before "(" must bind reader p.a')
+            assert.ok(usage.existenceChecks.some(c => c.range.start.line === 3), 'isfield (s, \'a\') with space before "(" must record existence check')
+        }
+
+        // C6: Cell unwrap inside `if iscell(x)` preserves cell boundary in `findFieldPathUsages`
+        {
+            const src = [
+                'function out = main()',
+                "s = struct('a', 1);",
+                'c = {s};',
+                'out = unwrapCell(c);',
+                'end',
+                'function y = unwrapCell(x)',
+                'if iscell(x)',
+                '    y = x{1}.a;',
+                'else',
+                '    y = 0;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/cellUnwrap.m', src)
+            const usage = await ws.query(uri, findPos(src, "a', 1", 0))
+            assert.ok(
+                usage.readers.some(r => r.range.start.line === 7) || usage.coverageCauses.length > 0,
+                'findFieldPathUsages must find x{1}.a inside if iscell(x) guard'
+            )
+        }
+
+        // C7: Struct-array CSL `arr.f` shifts subsequent varargin/parameter slots
+        {
+            const src = [
+                'function x = main()',
+                "arr = repmat(struct('f', 'a'), 1, 2);",
+                "s = struct('a', 1, 'b', 2);",
+                "x = readVar(s, arr.f, 'b');",
+                'end',
+                'function x = readVar(s, varargin)',
+                'k = varargin{2};',
+                'x = s.(k);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/cslShift.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's =', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'arr.f CSL before varargin slot must not prove k == \'b\' and report s.a never-consumed/complete')
+        }
+
+        // C8: Non-converged loop body taints intermediate versions read inside loop
+        {
+            const src = [
+                'function demo()',
+                "a = struct('secret', 1, 'v', 1);",
+                "b = struct('v', 2);",
+                "c = struct('v', 3);",
+                "d = struct('v', 4);",
+                "e = struct('v', 5);",
+                'while true',
+                '    x = e.v;',
+                '    if shouldStop()',
+                "        e = struct('end', 0);",
+                '        break',
+                '    end',
+                '    e = d; d = c; c = b; b = a;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/nonConvLoop.m', src)
+            const shapeE = await ws.queryShape(uri, findPos(src, 'e.v', 0))
+            assert.ok(shapeE.coverageCauses.length > 0, 'in-loop e.v must carry loop_carried_taint when loop does not converge')
+            const usageA = await ws.query(uri, findPos(src, "v', 1", 0))
+            assert.ok(usageA.coverageCauses.length > 0, 'a.v entering non-converged shift chain must not report complete with 0 readers')
+        }
+
+        // C9: `try; if s; ... catch; s.b = 2; end` records implicit struct-condition throw
+        {
+            const src = [
+                'function s = demo()',
+                "s = struct('a', 1);",
+                'try',
+                '    if s',
+                '        y = 1;',
+                '    end',
+                'catch',
+                '    s.b = 2;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/tryIfStruct.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's =', 0))
+            assert.ok('b' in shape.fields, 'catch block reached by throwing `if s` must be executed so field b is present')
+        }
+    })
+
+    it('preserves soundness across handle-class fields, global dotted/merge escapes, nested callbacks, empty-array cell conversion, fileparts, indirect eval, continuations, jsonencode visitors, catch end, and open-world params', async () => {
+        // H1: Handle class stored in a struct field (`w.box = Box(); h2 = w.box; h2.cfg.a = 2;`)
+        {
+            const boxSrc = [
+                'classdef Box < handle',
+                '    properties',
+                '        cfg',
+                '    end',
+                '    methods',
+                '        function obj = Box()',
+                "            obj.cfg = struct('a', 1);",
+                '        end',
+                '    end',
+                'end'
+            ].join('\n')
+            const demoSrc = [
+                'function x = demo()',
+                'w.box = Box();',
+                'h2 = w.box;',
+                'h2.cfg.a = 2;',
+                'x = w.box.cfg.a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace({ pathMap: { Box: '/repo/Box.m' } })
+            ws.addFile('/repo/Box.m', boxSrc)
+            const demoUri = ws.addFile('/repo/handleField.m', demoSrc)
+            const usage = await ws.query(demoUri, findPos(demoSrc, 'a;', 0))
+            assert.ok(usage.coverageCauses.length > 0, 'aliasing handle from struct field w.box must mark w.box.cfg.a partial')
+        }
+
+        // H2: `global G; G.sub = localStruct;` and `struct_merge` into `global G`
+        {
+            const src = [
+                'function publish()',
+                'global G;',
+                "localStruct = struct('secret', 1);",
+                'G.sub = localStruct;',
+                'end',
+                'function x = consume()',
+                'global G;',
+                'x = G.sub.secret;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/globalDotted.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'localStruct', 0))
+            assert.ok(shape.coverageCauses.some(c => c.affects.includes('consumed')), 'G.sub = localStruct must escape localStruct via global storage')
+        }
+
+        // H3: Nested-function shared var mutated via top-level helper and specialized key helper
+        {
+            const src = [
+                'function y = outer(s)',
+                'runHelper(@mutate);',
+                'x = s.a;',
+                "s = struct('z', 0);",
+                'y = x;',
+                '    function mutate()',
+                '        s.extra = 99;',
+                '    end',
+                'end',
+                'function runHelper(fn)',
+                'fn();',
+                'end',
+                'function main()',
+                "outer(struct('a', 1));",
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/nestedCb.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 's.a', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'top-level callback helper invoking nested mutator must taint shared var s')
+        }
+
+        // H4: Empty-array cell conversion, `fileparts` on cellstr, and `{arr.a}` on non-scalar parameter
+        {
+            const emptyCellSrc = [
+                'function s = demo()',
+                'a = [];',
+                'a(1:2) = {1, 2};',
+                "s = struct('x', a);",
+                'end'
+            ].join('\n')
+            const ws1 = makeWorkspace()
+            const uri1 = ws1.addFile('/repo/emptyCell.m', emptyCellSrc)
+            const shape1 = await ws1.queryShape(uri1, findPos(emptyCellSrc, 's =', 0))
+            assert.ok(shape1.coverageCauses.length > 0, 'a = []; a(1:2) = {1, 2}; converts a to cell so struct(\'x\', a) must not prove scalar/complete')
+
+            const filepartsSrc = [
+                'function s = demo()',
+                "s = struct('dir', fileparts({'a/x.m', 'b/y.m'}));",
+                'end'
+            ].join('\n')
+            const ws2 = makeWorkspace()
+            const uri2 = ws2.addFile('/repo/filepartsCell.m', filepartsSrc)
+            const shape2 = await ws2.queryShape(uri2, findPos(filepartsSrc, 's =', 0))
+            assert.ok(shape2.coverageCauses.length > 0, 'fileparts on cellstr returns cell so struct() must not prove scalar/complete')
+
+            const wrapCslSrc = [
+                'function out = main()',
+                "arr = repmat(struct('a', 1), 1, 2);",
+                'out = wrap(arr);',
+                'end',
+                'function s = wrap(arr)',
+                "s = struct('x', {arr.a});",
+                'end'
+            ].join('\n')
+            const ws3 = makeWorkspace()
+            const uri3 = ws3.addFile('/repo/wrapCsl.m', wrapCslSrc)
+            const shape3 = await ws3.queryShape(uri3, findPos(wrapCslSrc, 'out =', 0))
+            assert.ok(shape3.coverageCauses.length > 0, '{arr.a} in wrap(arr) called with 1x2 struct array must not prove scalar/complete')
+        }
+
+        // H5 + H6: `canProjectAsNonScalar` honors nodeTaints; indirect `feval('eval', ...)` taints workspace
+        {
+            const h5Src = [
+                'function res = outer()',
+                "s = struct('a', 1);",
+                'runHelper(@mutate);',
+                'sub = s.a;',
+                "res = struct('v', sub);",
+                '    function mutate()',
+                '        s.a = {1, 2};',
+                '    end',
+                'end',
+                'function runHelper(fn)',
+                'fn();',
+                'end'
+            ].join('\n')
+            const ws1 = makeWorkspace()
+            const uri1 = ws1.addFile('/repo/h5Taint.m', h5Src)
+            const shape1 = await ws1.queryShape(uri1, findPos(h5Src, 'res =', 0))
+            assert.ok(shape1.coverageCauses.length > 0, 'projecting tainted s.a must not prune to proven primitive')
+
+            const h6Src = [
+                'function x = demo()',
+                "s = struct('a', 1);",
+                "feval('eval', 's.a = 2; s.b = 99;');",
+                'x = s.a;',
+                'end'
+            ].join('\n')
+            const ws2 = makeWorkspace()
+            const uri2 = ws2.addFile('/repo/h6Feval.m', h6Src)
+            const shape2 = await ws2.queryShape(uri2, findPos(h6Src, 's.a;', 0))
+            assert.ok(shape2.coverageCauses.length > 0, "feval('eval', ...) must apply dynamic workspace mutation taint")
+        }
+
+        // H7 + M1: Comment after `...`, block comment `%{ ... %}` inside expression, and `catch end`
+        {
+            const contSrc = [
+                'function y = demo(s)',
+                'y = s ...',
+                '% comment after continuation',
+                '.a;',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uriC = ws.addFile('/repo/contComment.m', contSrc)
+            const shapeC = await ws.queryShape(uriC, findPos(contSrc, 's ...', 0))
+            assert.ok('a' in shapeC.fields && shapeC.fields.a.readers.length === 1, 'comment line after ... must keep statement intact so s.a is read')
+
+            const blockSrc = [
+                'function y = demo(s)',
+                'y = (s.a + ...',
+                '%{',
+                's.fake_in_comment',
+                '%}',
+                '1);',
+                'end'
+            ].join('\n')
+            const uriB = ws.addFile('/repo/blockComment.m', blockSrc)
+            const shapeB = await ws.queryShape(uriB, findPos(blockSrc, 's.a', 0))
+            assert.ok('a' in shapeB.fields && !('fake_in_comment' in shapeB.fields), 'block comment inside expression must not be parsed as live field read')
+
+            const catchEndSrc = [
+                'function s = demo()',
+                "s = struct('a', 1);",
+                'try',
+                '    y = 1;',
+                'catch end',
+                'x = s.a;',
+                'end'
+            ].join('\n')
+            const uriCE = ws.addFile('/repo/catchEnd.m', catchEndSrc)
+            const usageCE = await ws.query(uriCE, findPos(catchEndSrc, "a', 1", 0))
+            assert.ok(usageCE.readers.some(r => r.range.start.line === 5), '`catch end` must not treat `end` as catchVar and swallow x = s.a')
+        }
+
+        // H8 + M2 + M4: `jsonencode(transform(s))`, suffix dynamic overlap, and escaped-handle open-world param
+        {
+            const h8Src = [
+                'function txt = demo()',
+                "s = struct('a', 1, 'b', struct('c', 2));",
+                'txt = jsonencode(transform(s));',
+                'end',
+                'function out = transform(x)',
+                "out = struct('extra', 99);",
+                'if isstruct(x)',
+                '    fn = fieldnames(x);',
+                '    for i = 1:numel(fn)',
+                '        k = fn{i};',
+                '        if isstruct(x.(k))',
+                '            transform(x.(k));',
+                '        end',
+                '    end',
+                'end',
+                'end'
+            ].join('\n')
+            const ws1 = makeWorkspace()
+            const uri1 = ws1.addFile('/repo/jsonVisitor.m', h8Src)
+            const shape1 = await ws1.queryShape(uri1, findPos(h8Src, 'out =', 0))
+            assert.ok(shape1.coverageCauses.some(c => c.affects.includes('consumed')), 'jsonencode(transform(s)) must not suppress consumption taint on synthesized out.extra')
+
+            const m2ReadSrc = [
+                'function x = readNested(s)',
+                'x = s.b.c;',
+                'end'
+            ].join('\n')
+            const m2MutateSrc = [
+                'function mutateNested(outer, k)',
+                'outer.a.b.(k) = 42;',
+                'end'
+            ].join('\n')
+            const ws2 = makeWorkspace()
+            const uri2 = ws2.addFile('/repo/readNested.m', m2ReadSrc)
+            ws2.addFile('/repo/mutateNested.m', m2MutateSrc)
+            const usage2 = await ws2.query(uri2, findPos(m2ReadSrc, 'c;', 0))
+            assert.ok(usage2.coverageCauses.length > 0, 'outer.a.b.(k) = 42 must overlap s.b.c across suffix boundary')
+
+            const m4Src = [
+                'function main()',
+                "foo(struct('a', 1));",
+                "invoke(@foo, struct('a', struct('b', 2)));",
+                'end',
+                'function invoke(fn, arg)',
+                'fn(arg);',
+                'end',
+                'function y = foo(s)',
+                'sub = s.a;',
+                'y = sub.b;',
+                'end'
+            ].join('\n')
+            const ws3 = makeWorkspace()
+            const uri3 = ws3.addFile('/repo/escapedHandle.m', m4Src)
+            const shape3 = await ws3.queryShape(uri3, findPos(m4Src, 's.a', 0))
+            assert.ok('b' in (shape3.fields.a?.children ?? {}) || shape3.coverageCauses.length > 0, 'escaped @foo handle must not suppress sub.b read via closed-world isPrimitiveField')
+        }
+    })
 })

@@ -57,7 +57,7 @@ export class FieldNameLoops {
     constructor (private readonly calls: FieldCallAnalysis) {
         const forwarded = this.forwardedLists()
         for (const scope of calls.boundScopes.values()) {
-            if (!scope.hasCallerWorkspaceMutation) this.scan(scope, scope.statements, forwarded.get(scope) ?? undefined)
+            if (!scope.hasSelfWorkspaceMutation && !scope.hasCallerWorkspaceMutation) this.scan(scope, scope.statements, forwarded.get(scope) ?? undefined)
         }
     }
 
@@ -175,7 +175,7 @@ export class FieldNameLoops {
         if (position < 0) return false
         if (callee === scope) return position === index
         const name = callee.inputParams[index]
-        if (name == null || callee.hasCallerWorkspaceMutation || this.calls.isBuiltinShadowedInWorkspace(callee, 'isstruct')) return false
+        if (name == null || callee.hasSelfWorkspaceMutation || callee.hasCallerWorkspaceMutation || this.calls.isBuiltinShadowedInWorkspace(callee, 'isstruct')) return false
         const writes = new Set<string>()
         collectWrittenVarsInStmts(callee.statements, writes)
         if (writes.has(name)) return false

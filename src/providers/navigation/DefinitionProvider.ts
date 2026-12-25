@@ -3400,16 +3400,18 @@ class DefinitionProvider {
             if (fallbackLocs.length > 0) {
                 const first = fallbackLocs[0]
                 if (!isUriInWorkspace(first.uri)) {
-                    const fsPath = tryGetNormalizedFsPath(first.uri) ?? undefined
-                    return {
-                        locations: deduplicateLocations(fallbackLocs),
-                        status: 'external',
-                        externalTarget: createFileExternalTarget(
-                            fsPath != null ? FileNameUtils.getFilePathFromUri(first.uri) : first.uri,
-                            'unknown',
-                            first.uri
-                        ),
-                        reason: `Symbol is declared outside the workspace${fsPath != null ? ` (${fsPath})` : ''}.`
+                    const fsPath = tryGetNormalizedFsPath(first.uri)
+                    if (fsPath != null) {
+                        return {
+                            locations: deduplicateLocations(fallbackLocs),
+                            status: 'external',
+                            externalTarget: createFileExternalTarget(
+                                FileNameUtils.getFilePathFromUri(first.uri),
+                                'unknown',
+                                first.uri
+                            ),
+                            reason: `Symbol is declared outside the workspace (${fsPath}).`
+                        }
                     }
                 }
                 return { locations: deduplicateLocations(fallbackLocs), status: 'resolved' }

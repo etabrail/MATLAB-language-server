@@ -29,7 +29,7 @@ export class FieldStructGuards {
     }
 
     afterGuard (scope: Scope, stmt: FieldStmt): Fact[] {
-        if (scope.hasCallerWorkspaceMutation || this.calls.isBuiltinShadowedInWorkspace(scope, 'isstruct')) return []
+        if (scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation || this.calls.isBuiltinShadowedInWorkspace(scope, 'isstruct')) return []
         const condition = this.throwsUnless(scope, stmt)
         if (condition == null) return []
         const tests = condition.kind === 'short_circuit' && condition.operator === '||' ? condition.operands : [condition]
@@ -47,7 +47,7 @@ export class FieldStructGuards {
      * are non-cell. It does not establish the type of the member written. */
     afterLoop (scope: Scope, stmt: Extract<FieldStmt, { kind: 'loop' }>): Fact[] {
         if (stmt.loopKind !== 'for' || stmt.isParfor === true || stmt.body.length !== 1 ||
-            stmt.iterOrCondExpr?.kind !== 'composite' || scope.hasCallerWorkspaceMutation ||
+            stmt.iterOrCondExpr?.kind !== 'composite' || scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation ||
             this.calls.isBuiltinShadowedInWorkspace(scope, 'numel')) return []
         const only = stmt.body[0]
         if (only.kind !== 'assign' || only.lhs.kind !== 'indexed') return []
@@ -68,7 +68,7 @@ export class FieldStructGuards {
 
     private inspect (caller: Scope, call: Call, active: Set<Scope>): Fact[] {
         const fn = this.calls.getBound(caller, call.calleeName)
-        if (typeof fn !== 'object' || fn.hasCallerWorkspaceMutation || fn.outputParams.length > 0 ||
+        if (typeof fn !== 'object' || fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || fn.outputParams.length > 0 ||
             active.has(fn) || active.size >= 8 || call.args.some(arg => arg.kind === 'indexed_access' && arg.indexKind === 'brace')) return []
         const seen = new Set(active).add(fn)
         const written = new Set<string>()
@@ -97,7 +97,7 @@ export class FieldStructGuards {
                 const inner = stmt.expr
                 const target = this.calls.getBound(fn, inner.calleeName)
                 if (typeof target !== 'object') continue
-                if (target.statements.length === 1 && !target.hasCallerWorkspaceMutation) {
+                if (target.statements.length === 1 && !target.hasSelfWorkspaceMutation && !target.hasCallerWorkspaceMutation) {
                     const guard = this.throwsUnless(target, target.statements[0])
                     const condition = inner.args[0]
                     if (guard?.kind === 'unary_not' && guard.operand.kind === 'var' &&

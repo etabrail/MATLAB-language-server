@@ -7,7 +7,7 @@ import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
  * of an unchanged table. The column index stays local to each call site. */
 export function callbackTable (scope: BoundScopeFieldIR, index: number): number | undefined {
     const handle = scope.inputParams[index]
-    if (handle == null || scope.hasCallerWorkspaceMutation) return
+    if (handle == null || scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation) return
     const written = new Set<string>()
     collectWrittenVarsInStmts(scope.statements, written)
     if (written.has(handle)) return

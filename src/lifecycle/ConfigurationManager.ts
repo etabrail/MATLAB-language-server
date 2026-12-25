@@ -110,7 +110,7 @@ function cloneSettings (settings: Settings): Settings {
 
 export class ConfigurationManager {
     private readonly baseSettings: Settings
-    private readonly settings: Settings
+    private settings: Settings
     private hasFetchedInitialConfiguration = false
     private configUpdateQueue: Promise<void> = Promise.resolve()
 
@@ -201,7 +201,7 @@ export class ConfigurationManager {
             await this.configUpdateQueue
         }
 
-        return this.settings
+        return cloneSettings(this.settings)
     }
 
     private enqueueConfigUpdate (operation: () => Promise<void>): Promise<void> {
@@ -238,13 +238,7 @@ export class ConfigurationManager {
         rebuilt.ignoredPathsBaseUri = normalizeOptionalString(config.ignoredPathsBaseUri)
         rebuilt.workspaceIndexTimeoutMs = normalizeWorkspaceIndexTimeoutMs(config.workspaceIndexTimeoutMs)
 
-        // Mutate `this.settings` in place while pruning keys that were removed from `config`
-        for (const existingKey of Object.keys(this.settings)) {
-            if (!(existingKey in rebuilt)) {
-                Reflect.deleteProperty(this.settings, existingKey)
-            }
-        }
-        Object.assign(this.settings, rebuilt)
+        this.settings = rebuilt
     }
 
     /**
@@ -277,7 +271,7 @@ export class ConfigurationManager {
             }
 
             if (shouldCompare) {
-                this.compareSettingChanges(oldConfig, this.settings)
+                this.compareSettingChanges(oldConfig, cloneSettings(this.settings))
             }
         })
     }

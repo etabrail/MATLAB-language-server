@@ -296,6 +296,16 @@ export default class DocumentIndexer {
     }
 
     /**
+     * Clears in-flight task references when MATLAB disconnects so abandoned MVM RPCs
+     * cannot deadlock subsequent document parses or close re-indexes after reconnect.
+     */
+    handleMatlabDisconnected (): void {
+        this.parseTasks.clear()
+        this.indexingTasks.clear()
+        this.closeReindexTasks.clear()
+    }
+
+    /**
      * Ensures that textDocument (and any newer open edit that arrives while flushing)
      * is fully flushed to a terminal indexed state, always parsing each token's exact
      * paired TextDocument.
@@ -320,7 +330,7 @@ export default class DocumentIndexer {
     private async flushDocument (textDocument: TextDocument, parseOnly: boolean): Promise<boolean> {
         const canonicalKey = canonicalFileKey(textDocument.uri)
         const initialOpen = this.latestOpenUpdates.get(canonicalKey)
-        let attemptedUnavailableDoc: TextDocument | null = null
+        let attemptedUnavailableState: { readonly doc: TextDocument, readonly version: number, readonly generation: number } | null = null
 
         for (let pass = 0; pass < MAX_FLUSH_PASSES; pass++) {
             const activeTask = parseOnly
@@ -353,10 +363,16 @@ export default class DocumentIndexer {
                 if (this.isDocumentIndexedAtVersion(targetDoc)) {
                     return true
                 }
-                if (attemptedUnavailableDoc === targetDoc) {
+                const targetGen = existingEntry?.generation ?? latestOpen.token.generation
+                if (
+                    attemptedUnavailableState != null &&
+                    attemptedUnavailableState.doc === targetDoc &&
+                    attemptedUnavailableState.version === targetDoc.version &&
+                    attemptedUnavailableState.generation === targetGen
+                ) {
                     return false
                 }
-                const token = (
+                const token: typeof latestOpen.token = (
                     existingEntry != null &&
                     existingEntry.generation === latestOpen.token.generation &&
                     existingEntry.lifecycleState === 'open'
@@ -366,7 +382,7 @@ export default class DocumentIndexer {
 
                 const update: PendingDocumentUpdate = { token, textDocument: targetDoc }
                 this.latestOpenUpdates.set(canonicalKey, update)
-                attemptedUnavailableDoc = targetDoc
+                attemptedUnavailableState = { doc: targetDoc, version: targetDoc.version, generation: token.generation }
                 if (parseOnly) {
                     await this.startIndexingDocumentTasks(update).parseTask
                 } else {
@@ -385,14 +401,20 @@ export default class DocumentIndexer {
             if (this.isDocumentIndexedAtVersion(textDocument)) {
                 return true
             }
-            if (attemptedUnavailableDoc === textDocument) {
+            const directGen = existingEntry?.generation ?? -1
+            if (
+                attemptedUnavailableState != null &&
+                attemptedUnavailableState.doc === textDocument &&
+                attemptedUnavailableState.version === textDocument.version &&
+                attemptedUnavailableState.generation === directGen
+            ) {
                 return false
             }
 
             const token = this.fileInfoIndex.markDocumentOpen(textDocument.uri, textDocument.version)
             const update: PendingDocumentUpdate = { token, textDocument }
             this.latestOpenUpdates.set(canonicalKey, update)
-            attemptedUnavailableDoc = textDocument
+            attemptedUnavailableState = { doc: textDocument, version: textDocument.version, generation: token.generation }
             if (parseOnly) {
                 await this.startIndexingDocumentTasks(update).parseTask
             } else {

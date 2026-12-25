@@ -4,7 +4,7 @@ import { Position, Range } from 'vscode-languageserver'
 import Logger from '../logging/Logger'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
 import { FieldCandidates } from './FieldCandidates'
-import { classifyEvalWorkspaceCall, FieldCallAnalysis } from './FieldCallAnalysis'
+import { classifyEvalWorkspaceCall, classifyIndirectWorkspaceMutationCall, FieldCallAnalysis } from './FieldCallAnalysis'
 import { FieldKeyFacts } from './FieldKeyFacts'
 import { projectedKeys } from './FieldCellKeys'
 import { FieldStructGuards } from './FieldStructGuards'
@@ -86,6 +86,8 @@ import {
     CallBindingFrame,
     SubstFrame,
     pushSubstFrame,
+    isPathPrefix,
+    pathScopeOverlaps,
     pathToKey,
     unionSets,
     VersionGraph,
@@ -412,13 +414,22 @@ async function buildWorkspaceFieldGraphCore (
     const memoized = new MemoizedValue(fieldCalls, keyFacts)
     const singletonFactories = new Set<string>()
     for (const file of fileIRs.values()) registerSingletonCells(file, fieldCalls, memoized, cellFlows, singletonFactories)
-    const classDefsByName = new Map<string, MatlabClassdefInfo>()
+    const classDefsByName = new Map<string, { readonly cls: MatlabClassdefInfo, readonly qualifiedName: string }>()
     for (const file of fileIRs.values()) {
         const cls = file.codeInfo.globalScopeInfo.classScope?.classdefInfo
         if (cls != null) {
             const clsName = cls.declarationNameId.name
-            classDefsByName.set(clsName, cls)
-            classDefsByName.set(clsName.toLowerCase(), cls)
+            const pkg = file.codeInfo.package
+            const qualifiedName = pkg.length > 0 ? `${pkg}.${clsName}` : clsName
+            const entry = { cls, qualifiedName }
+            classDefsByName.set(qualifiedName, entry)
+            classDefsByName.set(qualifiedName.toLowerCase(), entry)
+            if (!classDefsByName.has(clsName)) {
+                classDefsByName.set(clsName, entry)
+            }
+            if (!classDefsByName.has(clsName.toLowerCase())) {
+                classDefsByName.set(clsName.toLowerCase(), entry)
+            }
         }
     }
     const KNOWN_HANDLE_BASES = new Set([
@@ -431,8 +442,8 @@ async function buildWorkspaceFieldGraphCore (
         'matlab.unittest.testcase'
     ])
     const handleClassCache = new Map<string, boolean>()
-    const isHandleClassInfo = (cls: MatlabClassdefInfo, seen = new Set<string>()): boolean => {
-        const key = cls.declarationNameId.name.toLowerCase()
+    const isHandleClassInfo = (cls: MatlabClassdefInfo, qualifiedKey?: string, seen = new Set<string>()): boolean => {
+        const key = (qualifiedKey ?? cls.declarationNameId.name).toLowerCase()
         const cached = handleClassCache.get(key)
         if (cached != null) return cached
         if (seen.has(key)) return false
@@ -443,8 +454,8 @@ async function buildWorkspaceFieldGraphCore (
                 handleClassCache.set(key, true)
                 return true
             }
-            const baseCls = classDefsByName.get(base.name) ?? classDefsByName.get(baseLower)
-            if (baseCls != null && isHandleClassInfo(baseCls, seen)) {
+            const baseEntry = classDefsByName.get(base.name) ?? classDefsByName.get(baseLower)
+            if (baseEntry != null && isHandleClassInfo(baseEntry.cls, baseEntry.qualifiedName, seen)) {
                 handleClassCache.set(key, true)
                 return true
             }
@@ -660,27 +671,95 @@ async function buildWorkspaceFieldGraphCore (
         const envVarSigNodeMemo = new Map<string, string>()
         const truncatedEnvVarSigKeys = new Set<string>()
         const handleCtorIds = new Set<VersionId>()
-        const isHandleVersion = (vs: VersionSet): boolean => {
+        const isHandleVersion = (vs: VersionSet, initialPath: readonly string[] = []): boolean => {
             if (vs.size === 0 || handleCtorIds.size === 0) return false
-            const seen = new Set<VersionId>()
-            const stack = [...vs]
+            const seen = new Set<string>()
+            const stack: Array<{ readonly id: VersionId, readonly path: readonly string[] }> = []
+            for (const id of vs) stack.push({ id, path: initialPath })
             while (stack.length > 0) {
-                const id = stack.pop() as VersionId
-                if (handleCtorIds.has(id)) return true
-                if (seen.has(id)) continue
-                seen.add(id)
+                const { id, path } = stack.pop() as { readonly id: VersionId, readonly path: readonly string[] }
+                if (path.length === 0 && handleCtorIds.has(id)) return true
+                if (path.length > 12) continue
+                const visitKey = `${id}|${pathToKey(path)}`
+                if (seen.has(visitKey)) continue
+                seen.add(visitKey)
                 const node = iterGraph.nodes.get(id)
                 if (node == null) continue
-                if (node.kind === 'copy') stack.push(...node.from)
-                else if (node.kind === 'write' || node.kind === 'kill' || node.kind === 'dynamic_write' || node.kind === 'dynamic_kill') stack.push(...node.prev)
-                else if (node.kind === 'call_return') stack.push(...node.body)
-                else if (node.kind === 'branch_join') {
-                    for (const br of node.branches) stack.push(...br)
+                switch (node.kind) {
+                    case 'copy':
+                        for (const f of node.from) stack.push({ id: f, path })
+                        break
+                    case 'project':
+                        for (const b of node.base) stack.push({ id: b, path: [...node.prefix, ...path] })
+                        break
+                    case 'write':
+                        if (path.length === 0) {
+                            for (const p of node.prev) stack.push({ id: p, path })
+                            for (const r of node.rhs) stack.push({ id: r, path })
+                        } else if (isPathPrefix(node.path, path)) {
+                            const rem = path.slice(node.path.length)
+                            for (const r of node.rhs) stack.push({ id: r, path: rem })
+                        } else {
+                            for (const p of node.prev) stack.push({ id: p, path })
+                            if (isPathPrefix(path, node.path)) {
+                                for (const r of node.rhs) stack.push({ id: r, path: [] })
+                            }
+                        }
+                        break
+                    case 'kill':
+                    case 'dynamic_kill':
+                        for (const p of node.prev) stack.push({ id: p, path })
+                        break
+                    case 'dynamic_write':
+                        for (const p of node.prev) stack.push({ id: p, path })
+                        for (const s of node.sourceVersions) stack.push({ id: s, path: [] })
+                        break
+                    case 'struct_literal':
+                        if (path.length > 0) {
+                            const child = node.fields.get(path[0])
+                            if (child != null) {
+                                for (const c of child) stack.push({ id: c, path: path.slice(1) })
+                            }
+                        } else {
+                            for (const fv of node.fields.values()) {
+                                for (const c of fv) stack.push({ id: c, path: [] })
+                            }
+                        }
+                        break
+                    case 'merge':
+                        for (const d of node.dst) stack.push({ id: d, path })
+                        for (const s of node.src) stack.push({ id: s, path })
+                        break
+                    case 'persistent':
+                        for (const initId of node.init) stack.push({ id: initId, path })
+                        break
+                    case 'param': {
+                        const incoming = iterGraph.paramIncomingArgs.get(id)
+                        if (incoming != null) {
+                            for (const argId of incoming) stack.push({ id: argId, path })
+                        }
+                        break
+                    }
+                    case 'call_return':
+                        for (const b of node.body) stack.push({ id: b, path })
+                        break
+                    case 'branch_join':
+                        for (const br of node.branches) {
+                            for (const b of br) stack.push({ id: b, path })
+                        }
+                        break
+                    case 'unknown':
+                        if (node.inputVersions.size > 0 && (node.originClass === 'aggregate_element' || node.cell != null)) {
+                            for (const inp of node.inputVersions) stack.push({ id: inp, path: [] })
+                        }
+                        break
+                    default:
+                        break
                 }
             }
             return false
         }
-        const isPotentiallyNonScalarStruct = (vs: VersionSet): boolean => {
+        const isDefiniteNonScalarStruct = (vs: VersionSet): boolean => {
             if (vs.size === 0) return false
             const seen = new Set<VersionId>()
             const stack = [...vs]
@@ -693,7 +772,7 @@ async function buildWorkspaceFieldGraphCore (
                 const node = iterGraph.nodes.get(id)
                 if (node == null) continue
                 if (node.kind === 'struct_literal') {
-                    if (node.shape !== 'scalar') return true
+                    if (node.shape === 'non_scalar') return true
                 } else if (node.kind === 'copy') {
                     if (node.nonScalarReplica === true) return true
                     stack.push(...node.from)
@@ -703,9 +782,100 @@ async function buildWorkspaceFieldGraphCore (
                 } else if (node.kind === 'call_return') {
                     stack.push(...node.body)
                 } else if (node.kind === 'branch_join') {
+                    if (node.unmodeledAlternative === true) return true
                     for (const br of node.branches) stack.push(...br)
                 } else if (node.kind === 'unknown' && (node.originClass === 'aggregate_element' || node.cell != null)) {
                     return true
+                }
+            }
+            return false
+        }
+        const isNonLogicalControlValue = (vs: VersionSet): boolean => {
+            if (vs.size === 0) return false
+            const seen = new Set<VersionId>()
+            const stack = [...vs]
+            while (stack.length > 0) {
+                const id = stack.pop() as VersionId
+                if (seen.has(id)) continue
+                seen.add(id)
+                const node = iterGraph.nodes.get(id)
+                if (node == null) continue
+                switch (node.kind) {
+                    case 'struct_literal':
+                    case 'write':
+                    case 'kill':
+                    case 'dynamic_write':
+                    case 'dynamic_kill':
+                    case 'merge':
+                    case 'persistent':
+                        return true
+                    case 'unknown':
+                        if (node.cell != null || node.originClass === 'aggregate_element' || node.originClass === 'opaque_expr') {
+                            return true
+                        }
+                        break
+                    case 'copy':
+                        stack.push(...node.from)
+                        break
+                    case 'call_return':
+                        stack.push(...node.body)
+                        break
+                    case 'branch_join':
+                        for (const br of node.branches) stack.push(...br)
+                        break
+                    case 'param': {
+                        const incoming = iterGraph.paramIncomingArgs.get(id)
+                        if (incoming != null) stack.push(...incoming)
+                        break
+                    }
+                    default:
+                        break
+                }
+            }
+            return false
+        }
+        const hasSynthesizedStaticFields = (vs: VersionSet): boolean => {
+            if (vs.size === 0) return false
+            const seen = new Set<VersionId>()
+            const stack = [...vs]
+            while (stack.length > 0) {
+                const id = stack.pop() as VersionId
+                if (seen.has(id)) continue
+                seen.add(id)
+                const node = iterGraph.nodes.get(id)
+                if (node == null) continue
+                switch (node.kind) {
+                    case 'struct_literal':
+                        if (node.fields.size > 0) return true
+                        break
+                    case 'write':
+                        return true
+                    case 'copy':
+                        stack.push(...node.from)
+                        break
+                    case 'branch_join':
+                        for (const br of node.branches) stack.push(...br)
+                        break
+                    case 'call_return':
+                        stack.push(...node.body)
+                        break
+                    case 'merge':
+                        stack.push(...node.dst, ...node.src)
+                        break
+                    case 'dynamic_write':
+                        stack.push(...node.prev, ...node.sourceVersions)
+                        break
+                    case 'kill':
+                    case 'dynamic_kill':
+                        stack.push(...node.prev)
+                        break
+                    case 'unknown':
+                        if (node.originClass === 'aggregate_element' || node.cell != null) {
+                            stack.push(...node.inputVersions)
+                        }
+                        break
+                    default:
+                        break
                 }
             }
             return false
@@ -938,9 +1108,13 @@ async function buildWorkspaceFieldGraphCore (
             if (sc.isConstructor && sc.outputParams.length > 0 && sc.outputParams[0] != null) {
                 const ctorObjName = sc.outputParams[0]
                 if (!env.hasBinding(ctorObjName)) {
+                    const ctorPkg = fileIRs.get(sc.fileKey)?.codeInfo.package ?? ''
+                    const ctorQualified = sc.scope instanceof MatlabFunctionScopeInfo && sc.scope.parentScope instanceof MatlabClassdefInfo
+                        ? (ctorPkg.length > 0 ? `${ctorPkg}.${sc.scope.parentScope.declarationNameId.name}` : sc.scope.parentScope.declarationNameId.name)
+                        : undefined
                     const isHandleCtor = sc.scope instanceof MatlabFunctionScopeInfo &&
                         sc.scope.parentScope instanceof MatlabClassdefInfo &&
-                        isHandleClassInfo(sc.scope.parentScope) &&
+                        isHandleClassInfo(sc.scope.parentScope, ctorQualified) &&
                         !singletonFactories.has(sc.scopeKey)
                     const ctorObjId = iterGraph.addNode({
                         kind: 'unknown',
@@ -1031,13 +1205,14 @@ async function buildWorkspaceFieldGraphCore (
                 const onlyGlobals = options?.onlyGlobals === true
                 const mayReadPreState = options?.mayReadPreState === true
                 for (const [vName, vs] of Array.from(targetEnv.versionEntries())) {
-                    if (vs.size === 0) {
-                        continue
-                    }
                     if (onlyGlobals && !sc.globalVars.has(vName)) {
                         continue
                     }
                     if (onlyScriptOrGlobal && !sc.isScriptGlobal && !sc.globalVars.has(vName)) {
+                        continue
+                    }
+                    if (vs.size === 0) {
+                        targetEnv.clear(vName)
                         continue
                     }
                     if (mayReadPreState) {
@@ -1086,6 +1261,7 @@ async function buildWorkspaceFieldGraphCore (
                 }
                 if (!onlyGlobals && (!onlyScriptOrGlobal || sc.isScriptGlobal)) {
                     targetEnv.clearAllAssigned()
+                    scopeState.activeKeySubst = null
                 }
             }
 
@@ -1181,6 +1357,33 @@ async function buildWorkspaceFieldGraphCore (
                             reason
                         })
                         targetEnv.replaceVersions(argExpr.name, new Set([dynId]))
+                    }
+                } else if (argExpr.kind === 'dotted_access') {
+                    const rootVs = targetEnv.getVersions(argExpr.rootName)
+                    if (rootVs != null && rootVs.size > 0) {
+                        const subScope: PathScope = { kind: 'subtree', path: argExpr.path }
+                        iterGraph.addTaint(rootVs, {
+                            uri: sc.uri,
+                            range: callRange,
+                            expression: callExprText,
+                            pathScope: subScope,
+                            kind: 'unknown_origin_access',
+                            role: 'all',
+                            reason
+                        })
+                        const dynId = iterGraph.addNode({
+                            kind: 'dynamic_write',
+                            id: iterGraph.allocId('dyn_handle'),
+                            prev: rootVs,
+                            sourceVersions: new Set(),
+                            keyExpr: callExprText,
+                            uri: sc.uri,
+                            range: callRange,
+                            pathScope: subScope,
+                            kindTag: 'unknown_origin_access',
+                            reason
+                        })
+                        targetEnv.replaceVersions(argExpr.rootName, new Set([dynId]))
                     }
                 }
             }
@@ -1597,7 +1800,7 @@ async function buildWorkspaceFieldGraphCore (
                         }
                         // A definite non-struct value has no version. Keep it distinct from an unbound input.
                         const primitive = (curEnv.isDefinitelyAssigned(expr.name) && !curEnv.hasVersions(expr.name)) ||
-                            (curEnv.getVersions(expr.name)?.size === 0 && sc.localVarNames.has(expr.name) && !sc.hasCallerWorkspaceMutation)
+                            (curEnv.getVersions(expr.name)?.size === 0 && sc.localVarNames.has(expr.name) && !sc.hasSelfWorkspaceMutation && !sc.hasCallerWorkspaceMutation)
                         const varVs = !suppressBaseRead && primitive &&
                             curEnv.getUnmodeledLoopInputs(expr.name) == null && isTrackableLocalVar(sc, expr.name)
                             ? new Set<VersionId>()
@@ -2104,27 +2307,40 @@ async function buildWorkspaceFieldGraphCore (
                                 isProvenNonCellValueExpr(value, name => fieldCalls.getBound(sc, name) === 'external' &&
                                     !fieldCalls.isBuiltinShadowedInWorkspace(sc, name))
                         }
-                        const hasNonScalarSingletonCsl = expr.operands.some(op => {
-                            if (op.valueWrapper !== 'singleton_cell' || op.valueExpr == null) return false
+                        let hasNonScalarSingletonCsl = false
+                        const scalarCheckBases: Array<{ readonly versions: VersionSet, readonly prefix: readonly string[] }> = []
+                        for (const op of expr.operands) {
+                            if (op.valueWrapper !== 'singleton_cell' || op.valueExpr == null) continue
                             if (op.valueExpr.kind === 'dotted_access') {
                                 const rootVs = curEnv.getVersions(op.valueExpr.rootName)
-                                return rootVs != null && isPotentiallyNonScalarStruct(rootVs)
-                            }
-                            if (op.valueExpr.kind === 'dynamic_field') {
+                                const basePrefix = op.valueExpr.path.slice(0, -1)
+                                if (rootVs == null || rootVs.size === 0 || isDefiniteNonScalarStruct(rootVs)) {
+                                    hasNonScalarSingletonCsl = true
+                                } else if (!iterGraph.isScalarStructValue(rootVs, basePrefix)) {
+                                    scalarCheckBases.push({ versions: rootVs, prefix: basePrefix })
+                                }
+                            } else if (op.valueExpr.kind === 'dynamic_field') {
                                 const baseRoot = op.valueExpr.base.kind === 'var' ? curEnv.getVersions(op.valueExpr.base.name) : undefined
-                                return baseRoot != null && isPotentiallyNonScalarStruct(baseRoot)
+                                if (baseRoot == null || baseRoot.size === 0 || isDefiniteNonScalarStruct(baseRoot)) {
+                                    hasNonScalarSingletonCsl = true
+                                } else if (!iterGraph.isScalarStructValue(baseRoot, [])) {
+                                    scalarCheckBases.push({ versions: baseRoot, prefix: [] })
+                                }
                             }
-                            return false
-                        })
+                        }
                         const baseShape = expr.shape === 'unknown_cell'
                             ? deriveStructLiteralShape(expr.operands, isNonCell)
                             : expr
-                        const shape = hasNonScalarSingletonCsl && baseShape.shape === 'scalar'
-                            ? { shape: 'non_scalar' as const, shapeReason: 'Cell wrapper contains a field access on a potentially non-scalar struct array.' }
-                            : baseShape
+                        let shape = baseShape
+                        if (hasNonScalarSingletonCsl && baseShape.shape !== 'non_scalar') {
+                            shape = { shape: 'non_scalar' as const, shapeReason: 'Cell wrapper contains a field access on a potentially non-scalar struct array.' }
+                        } else if (scalarCheckBases.length > 0 && baseShape.shape === 'scalar') {
+                            shape = { shape: 'unknown_cell' as const, shapeReason: 'Cell wrapper contains a field access on a potentially non-scalar struct array.' }
+                        }
                         const fields = new Map<string, VersionSet>()
                         const fieldWrites = new Map<string, FieldPathOccurrence>()
                         let literals: Map<string, FieldStaticValue> | undefined
+                        const aliasedHandleFields: Array<{ readonly key?: string, readonly valVs: VersionSet }> = []
 
                         let hasDynamicKey = false
                         const dynamicOperandVersions = new Set<VersionId>()
@@ -2133,6 +2349,9 @@ async function buildWorkspaceFieldGraphCore (
                             const valVs = operand.valueExpr != null
                                 ? evalExpr(operand.valueExpr, conditional, curEnv)
                                 : new Set<VersionId>()
+                            if (operand.valueExpr != null && operand.valueExpr.kind !== 'call' && isHandleVersion(valVs)) {
+                                aliasedHandleFields.push({ key: operand.knownKey?.key, valVs })
+                            }
                             const knownKey = operand.knownKey
                             if (knownKey == null) {
                                 hasDynamicKey = true
@@ -2171,6 +2390,9 @@ async function buildWorkspaceFieldGraphCore (
                                 ? [op.knownKey.key]
                                 : [])
                             : undefined
+                        const scalarCheckBasesAttr = shape.shape === 'unknown_cell' && scalarCheckBases.length > 0
+                            ? scalarCheckBases
+                            : undefined
                         let slId: VersionId
                         const closedKeys = !hasDynamicKey && fields.size === expr.operands.length
                         if (!hasDynamicKey) {
@@ -2178,13 +2400,16 @@ async function buildWorkspaceFieldGraphCore (
                                 .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
                                 .map(([k, fv]) => `${k}=${sortedSetKey(fv)}`)
                                 .join(';')
+                            const scalarBasesSig = scalarCheckBasesAttr != null
+                                ? scalarCheckBasesAttr.map(b => `${b.prefix.join('.')}:${sortedSetKey(b.versions)}`).join('|')
+                                : ''
                             const litSig = literals != null && fields.size === expr.operands.length
                                 ? Array.from(literals.entries())
                                     .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
                                     .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
                                     .join(';')
                                 : ''
-                            const slInternKey = `sl|${activeSubstKey()}|${sc.uri}|${rangeKey(expr.range)}|${conditional ? '1' : '0'}|${shape.shape}|${closedKeys ? '1' : '0'}|${checkAtCall?.join(',') ?? ''}|${fieldsSig}|${litSig}`
+                            const slInternKey = `sl|${activeSubstKey()}|${sc.uri}|${rangeKey(expr.range)}|${conditional ? '1' : '0'}|${shape.shape}|${closedKeys ? '1' : '0'}|${checkAtCall?.join(',') ?? ''}|${scalarBasesSig}|${fieldsSig}|${litSig}`
                             const existingSl = siteInternMap.get(slInternKey)
                             if (existingSl != null) {
                                 slId = existingSl
@@ -2194,6 +2419,7 @@ async function buildWorkspaceFieldGraphCore (
                                     kind: 'struct_literal',
                                     id: slId,
                                     checkAtCall,
+                                    scalarCheckBases: scalarCheckBasesAttr,
                                     closedKeys,
                                     uri: sc.uri,
                                     range: expr.range,
@@ -2211,6 +2437,7 @@ async function buildWorkspaceFieldGraphCore (
                                 kind: 'struct_literal',
                                 id: slId,
                                 checkAtCall,
+                                scalarCheckBases: scalarCheckBasesAttr,
                                 closedKeys,
                                 uri: sc.uri,
                                 range: expr.range,
@@ -2219,6 +2446,27 @@ async function buildWorkspaceFieldGraphCore (
                                 fields,
                                 fieldWrites,
                                 label: `${sc.qualifiedName}#struct@${expr.range.start.line + 1}`
+                            })
+                        }
+                        for (const aliased of aliasedHandleFields) {
+                            const aliasReason = `Handle class instance embedded in struct literal "${expr.rawText.slice(0, 80)}" shares reference semantics.`
+                            iterGraph.addTaint(aliased.valVs, {
+                                uri: sc.uri,
+                                range: expr.range,
+                                expression: expr.rawText,
+                                pathScope: { kind: 'all' },
+                                kind: 'unknown_origin_access',
+                                role: 'all',
+                                reason: aliasReason
+                            })
+                            iterGraph.addTaint(new Set([slId]), {
+                                uri: sc.uri,
+                                range: expr.range,
+                                expression: expr.rawText,
+                                pathScope: aliased.key != null ? { kind: 'subtree', path: [aliased.key] } : { kind: 'all' },
+                                kind: 'unknown_origin_access',
+                                role: 'all',
+                                reason: aliasReason
                             })
                         }
 
@@ -2914,7 +3162,7 @@ async function buildWorkspaceFieldGraphCore (
                         const compId = iterGraph.addNode({
                             kind: 'unknown',
                             id: iterGraph.allocId('comp'),
-                            container: /^\s*\[\s*[\w.]+(?:\s*[,;]\s*[\w.]+)+\s*\]\s*$/.test(expr.rawText) &&
+                            container: /^\s*\[\s*[\w.]+(?:(?:\s*[,;]\s*|\s+)[\w.]+)*\s*\]\s*$/.test(expr.rawText) &&
                                 !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'horzcat') && !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'vertcat')
                                 ? inputs
                                 : undefined,
@@ -2962,14 +3210,19 @@ async function buildWorkspaceFieldGraphCore (
                             fieldCalls.getBound(sc, 'isempty') === 'external' && !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'isempty')) {
                             return switchInput.emptyRest ? TRUE_LOGICAL_OUTCOME : FALSE_LOGICAL_OUTCOME
                         }
+                        let evalVs: VersionSet
                         try {
-                            evalExpr(other, otherConditional, curEnv)
+                            evalVs = evalExpr(other, otherConditional, curEnv)
                         } catch (error) {
                             if (error !== mandatoryThrow) {
                                 throw error
                             }
                             recordPossibleThrow(curEnv)
                             return ALWAYS_THROW_OUTCOME
+                        }
+                        if (other.kind === 'var' && isNonLogicalControlValue(evalVs)) {
+                            recordPossibleThrow(curEnv)
+                            return { canBeTrue: true, canBeFalse: true, canThrow: true }
                         }
                         return UNKNOWN_LOGICAL_OUTCOME
                     },
@@ -3041,11 +3294,12 @@ async function buildWorkspaceFieldGraphCore (
                 const resolved = method ?? fieldCalls.getBound(sc, callExpr.calleeName) ?? 'external'
                 if (resolved === 'external') {
                     const first = callExpr.args[0]
-                    if (callExpr.calleeName === 'feval' && first?.kind === 'literal' && first.stringValue != null &&
+                    const fevalTarget = first?.kind === 'literal' ? (first.stringValue ?? first.handleName) : undefined
+                    if (callExpr.calleeName === 'feval' && fevalTarget != null &&
                         !fieldCalls.isBuiltinShadowedInWorkspace(sc, 'feval')) {
-                        const fn = fieldCalls.getBound(sc, first.stringValue)
+                        const fn = fieldCalls.getBound(sc, fevalTarget)
                         if (typeof fn === 'object') {
-                            return evalCallExprUnchecked({ ...callExpr, calleeName: first.stringValue, args: callExpr.args.slice(1) },
+                            return evalCallExprUnchecked({ ...callExpr, calleeName: fevalTarget, args: callExpr.args.slice(1) },
                                 conditional, curEnv, minOutputs, fn)
                         }
                     }
@@ -3138,8 +3392,14 @@ async function buildWorkspaceFieldGraphCore (
                         role: 'all',
                         reason
                     })
-                    return Array.from({ length: outCount }, () => new Set([
-                        iterGraph.addNode({
+                    const implicitClsEntry = resolved === 'unavailable'
+                        ? (classDefsByName.get(callExpr.calleeName) ?? classDefsByName.get(callExpr.calleeName.toLowerCase()))
+                        : undefined
+                    const isImplicitHandleCtor = implicitClsEntry != null &&
+                        isHandleClassInfo(implicitClsEntry.cls, implicitClsEntry.qualifiedName) &&
+                        !singletonFactories.has(sc.scopeKey)
+                    return Array.from({ length: outCount }, () => {
+                        const retNodeId = iterGraph.addNode({
                             kind: 'unknown',
                             id: iterGraph.allocId('ambig_ret'),
                             uri: sc.uri,
@@ -3152,7 +3412,11 @@ async function buildWorkspaceFieldGraphCore (
                             inputVersions: allInputs,
                             reason
                         })
-                    ]))
+                        if (isImplicitHandleCtor) {
+                            handleCtorIds.add(retNodeId)
+                        }
+                        return new Set([retNodeId])
+                    })
                 }
 
                 if (resolved === 'external') {
@@ -3182,24 +3446,42 @@ async function buildWorkspaceFieldGraphCore (
                     const evalTarget = !sc.shadowedBuiltins.has(lowerName)
                         ? classifyEvalWorkspaceCall(callExpr.calleeName, callExpr.args)
                         : null
-                    if (evalTarget != null) {
-                        const mutReason = `${lowerName}(...) executes or mutates dynamic workspace state.`
-                        if (evalTarget === 'base') {
+                    const indirectMut = evalTarget == null && !fieldCalls.isBuiltinShadowedInWorkspace(sc, lowerName)
+                        ? classifyIndirectWorkspaceMutationCall(callExpr.calleeName, callExpr.args)
+                        : null
+                    if (evalTarget != null || indirectMut != null) {
+                        const mutReason = indirectMut != null
+                            ? `${callExpr.rawText.slice(0, 80)} invokes dynamic workspace operation via ${lowerName}(...).`
+                            : `${lowerName}(...) executes or mutates dynamic workspace state.`
+                        const effTarget = evalTarget ?? indirectMut?.target
+                        const effBuiltin = evalTarget != null ? lowerName : (indirectMut?.targetName ?? lowerName)
+                        if (effTarget === 'base') {
                             baseEvalMutated = true
                             scopeBaseEvalTainted.add(sc.scopeKey)
                             if (sc.isScriptGlobal || sc.globalVars.size > 0) {
                                 applyWorkspaceDynamicMutation(curEnv, callExpr.range, callExpr.rawText, mutReason, {
                                     onlyScriptOrGlobal: true,
-                                    mayReadPreState: lowerName === 'evalin'
+                                    mayReadPreState: effBuiltin === 'evalin'
                                 })
                             }
                         } else {
-                            if (evalTarget === 'caller_or_dynamic') {
+                            if (effTarget === 'caller_or_dynamic') {
                                 callerEvalMutated = true
                                 scopeCallerEvalTainted.add(sc.scopeKey)
                             }
                             applyWorkspaceDynamicMutation(curEnv, callExpr.range, callExpr.rawText, mutReason, {
-                                mayReadPreState: lowerName !== 'assignin'
+                                mayReadPreState: effTarget === 'dynamic' || (effTarget !== 'self_clear_or_load' && effBuiltin !== 'assignin')
+                            })
+                        }
+                        if (effTarget === 'dynamic' && allInputs.size > 0) {
+                            iterGraph.addTaint(allInputs, {
+                                uri: sc.uri,
+                                range: callExpr.range,
+                                expression: callExpr.rawText,
+                                pathScope: { kind: 'all' },
+                                kind: 'unresolved_call_edge',
+                                role: 'all',
+                                reason: mutReason
                             })
                         }
                         return Array.from({ length: outCount }, () => new Set([
@@ -3216,12 +3498,18 @@ async function buildWorkspaceFieldGraphCore (
                     }
 
                     // The recursive projection already records the field reads.
-                    // Encoding its result returns text with no record aliases.
+                    // Encoding its result returns text with no record aliases only when the visitor
+                    // does not synthesize static struct fields outside the visited input.
                     if (lowerName === 'jsonencode' && callExpr.args.length === 1 &&
                         !fieldCalls.isBuiltinShadowedInWorkspace(sc, lowerName)) {
                         const input = callExpr.args[0]
                         const visitor = input.kind === 'call' ? fieldCalls.getBound(sc, input.calleeName) : undefined
-                        if (typeof visitor === 'object' && fieldLoops.visitsFields(visitor)) return [new Set()]
+                        const visitorSymOut = typeof visitor === 'object' ? currentIterSummaries.get(visitor.scopeKey)?.outputs[0] : undefined
+                        if (
+                            typeof visitor === 'object' &&
+                            fieldLoops.visitsFields(visitor) &&
+                            (visitorSymOut != null ? !hasSynthesizedStaticFields(visitorSymOut) : argVersions[0].size === 0)
+                        ) return [new Set()]
                     }
                     if (lowerName === 'cell' && !fieldCalls.isBuiltinShadowedInWorkspace(sc, lowerName)) {
                         return [new Set([iterGraph.addNode({
@@ -3411,11 +3699,11 @@ async function buildWorkspaceFieldGraphCore (
                     }
                     if (arg.kind === 'dotted_access') {
                         const rootVs = curEnv.getVersions(arg.rootName)
-                        if (rootVs != null && isPotentiallyNonScalarStruct(rootVs)) return true
+                        if (rootVs != null && isDefiniteNonScalarStruct(rootVs)) return true
                     }
                     if (arg.kind === 'dynamic_field') {
                         const baseRoot = arg.base.kind === 'var' ? curEnv.getVersions(arg.base.name) : undefined
-                        if (baseRoot != null && isPotentiallyNonScalarStruct(baseRoot)) return true
+                        if (baseRoot != null && isDefiniteNonScalarStruct(baseRoot)) return true
                     }
                     return false
                 }
@@ -3807,7 +4095,7 @@ async function buildWorkspaceFieldGraphCore (
 
                 // Parametric 1-level literal-key / static key-list helper specialization (e.g., `getField`, `copyConfiguredKnobs`, `resolveNumericAxis`)
                 const fallback = keyFacts.domains.fallbackKey(callee, callExpr)
-                if (firstCslIdx < 0 && (callee.keyParamIndices.length > 0 || callee.keyListParamIndices.length > 0 || fallback != null) && specializationDepth < 1) {
+                if (firstCslIdx < 0 && !callee.hasSelfWorkspaceMutation && !callee.hasCallerWorkspaceMutation && (callee.keyParamIndices.length > 0 || callee.keyListParamIndices.length > 0 || fallback != null) && specializationDepth < 1) {
                     const literalSubst = new Map<string, KeyLiteralItem>()
                     if (fallback != null) literalSubst.set(...fallback)
                     const listSubst = new Map<string, readonly KeyLiteralItem[]>()
@@ -3963,6 +4251,21 @@ async function buildWorkspaceFieldGraphCore (
                             specRes.callerEvalMutated,
                             specRes.baseEvalMutated
                         )
+                        if (sc.nestedSharedVars.size > 0) {
+                            taintNestedSharedVarsInEnv(curEnv, callExpr.range, callExpr.rawText, true)
+                        }
+                        if (sc.globalVars.size > 0) {
+                            applyWorkspaceDynamicMutation(
+                                curEnv,
+                                callExpr.range,
+                                callExpr.rawText,
+                                `Call "${callee.qualifiedName}" may read or mutate global variables.`,
+                                { onlyGlobals: true, mayReadPreState: true }
+                            )
+                        }
+                        for (let aIdx = 0; aIdx < callExpr.args.length; aIdx++) {
+                            invalidateHandleArgIfNeeded(callExpr.args[aIdx], argVersions[aIdx] ?? new Set(), curEnv, callExpr.range, callExpr.rawText)
+                        }
                         return Array.from({ length: Math.max(outCount, specRes.outputs.length) }, (_, r) => {
                             const body = specRes.outputs[r] ?? new Set()
                             if (body.size === 0) {
@@ -4025,7 +4328,7 @@ async function buildWorkspaceFieldGraphCore (
                 // for other callers.
                 let summaryKey = callee.scopeKey
                 let selector: typeof switchInput
-                if (!callee.hasCallerWorkspaceMutation) {
+                if (!callee.hasSelfWorkspaceMutation && !callee.hasCallerWorkspaceMutation) {
                     const branch = callee.statements.find(s => s.kind === 'branch' && s.switchExpr != null)
                     const test = branch?.kind === 'branch' ? branch.switchExpr : undefined
                     if ((test?.kind === 'var' && callee.hasVarargout) || (test?.kind === 'dotted_access' && test.path.length === 1)) {
@@ -4069,7 +4372,7 @@ async function buildWorkspaceFieldGraphCore (
                     callee.hasCallerWorkspaceMutation || prevSummary?.hasCallerEvalMutation === true || curCalleeSummary.callerEvalMutated,
                     callee.hasBaseWorkspaceMutation || prevSummary?.hasBaseEvalMutation === true || curCalleeSummary.baseEvalMutated
                 )
-                if (sc.nestedSharedVars.size > 0 && (callee.parentScopeKey != null || sc.parentScopeKey != null)) {
+                if (sc.nestedSharedVars.size > 0) {
                     taintNestedSharedVarsInEnv(curEnv, callExpr.range, callExpr.rawText, true)
                 }
                 if (sc.globalVars.size > 0) {
@@ -4472,13 +4775,70 @@ async function buildWorkspaceFieldGraphCore (
                         })
                     }
                 }
+                const taintGlobalOrMutatedPersistentEscape = (
+                    varName: string,
+                    writtenSet: VersionSet,
+                    escapedRhs: VersionSet,
+                    range: Range,
+                    exprText: string
+                ): void => {
+                    const isGlobalTarget = sc.globalVars.has(varName)
+                    const isMutatedPersistentTarget = sc.persistentClassifications.get(varName)?.mode === 'mutated'
+                    if (!isGlobalTarget && !isMutatedPersistentTarget) return
+                    const storageKind = isMutatedPersistentTarget ? 'mutated_persistent_storage' : 'unknown_origin_access'
+                    const storageReason = isMutatedPersistentTarget
+                        ? `Persistent variable "${varName}" in ${sc.qualifiedName} is mutated across invocations.`
+                        : `Global variable "${varName}" in ${sc.qualifiedName} escapes across workspaces.`
+                    if (escapedRhs.size > 0) {
+                        iterGraph.addTaint(escapedRhs, {
+                            uri: sc.uri,
+                            range,
+                            expression: exprText,
+                            pathScope: { kind: 'all' },
+                            kind: storageKind,
+                            role: 'reader',
+                            reason: storageReason
+                        })
+                        iterGraph.addTaint(escapedRhs, {
+                            uri: sc.uri,
+                            range,
+                            expression: exprText,
+                            pathScope: { kind: 'all' },
+                            kind: storageKind,
+                            role: 'existence_check',
+                            reason: storageReason
+                        })
+                    }
+                    if (writtenSet.size > 0) {
+                        iterGraph.addTaint(writtenSet, {
+                            uri: sc.uri,
+                            range,
+                            expression: exprText,
+                            pathScope: { kind: 'all' },
+                            kind: storageKind,
+                            role: 'all',
+                            reason: storageReason
+                        })
+                    }
+                }
+                const hasOverlappingHandleAliasTaint = (vs: VersionSet, targetPath: readonly string[]): boolean => {
+                    for (const id of vs) {
+                        const taints = iterGraph.nodeTaints.get(id)
+                        if (taints?.some(t =>
+                            t.kind === 'unknown_origin_access' &&
+                            (t.role === 'all' || t.role === 'producer') &&
+                            pathScopeOverlaps(t.pathScope, targetPath)
+                        ) === true) {
+                            return true
+                        }
+                    }
+                    return false
+                }
                 switch (lhs.kind) {
                     case 'discard':
                         return
                     case 'var': {
                         const trackedEmptyState = isTrackableLocalVar(sc, lhs.name) ? emptyState : undefined
-                        const isGlobalTarget = sc.globalVars.has(lhs.name)
-                        const isMutatedPersistentTarget = sc.persistentClassifications.get(lhs.name)?.mode === 'mutated'
                         if (
                             rhsVs.size === 0 ||
                             trackedEmptyState === 'exact' ||
@@ -4501,41 +4861,14 @@ async function buildWorkspaceFieldGraphCore (
                         // Copy-on-assign value semantics!
                         const cpId = internCopy(rhsVs, sc.uri, lhs.range)
                         const nextSet = new Set([cpId])
-                        if (isGlobalTarget || isMutatedPersistentTarget) {
-                            const storageKind = isMutatedPersistentTarget ? 'mutated_persistent_storage' : 'unknown_origin_access'
-                            const storageReason = isMutatedPersistentTarget
-                                ? `Persistent variable "${lhs.name}" in ${sc.qualifiedName} is mutated across invocations.`
-                                : `Global variable "${lhs.name}" in ${sc.qualifiedName} escapes across workspaces.`
-                            iterGraph.addTaint(rhsVs, {
-                                uri: sc.uri,
-                                range: lhs.range,
-                                expression: rawText,
-                                pathScope: { kind: 'all' },
-                                kind: storageKind,
-                                role: 'reader',
-                                reason: storageReason
-                            })
-                            iterGraph.addTaint(rhsVs, {
-                                uri: sc.uri,
-                                range: lhs.range,
-                                expression: rawText,
-                                pathScope: { kind: 'all' },
-                                kind: storageKind,
-                                role: 'existence_check',
-                                reason: storageReason
-                            })
-                            iterGraph.addTaint(nextSet, {
-                                uri: sc.uri,
-                                range: lhs.range,
-                                expression: rawText,
-                                pathScope: { kind: 'all' },
-                                kind: storageKind,
-                                role: 'all',
-                                reason: storageReason
-                            })
-                        }
-                        if (rhs?.kind === 'var' && rhs.name !== lhs.name && isHandleVersion(rhsVs)) {
-                            const aliasReason = `Handle class instance "${rhs.name}" aliased to "${lhs.name}"; property mutations via either alias affect both.`
+                        taintGlobalOrMutatedPersistentEscape(lhs.name, nextSet, rhsVs, lhs.range, rawText)
+                        if (
+                            rhs != null &&
+                            rhs.kind !== 'call' &&
+                            (rhs.kind !== 'var' || rhs.name !== lhs.name) &&
+                            isHandleVersion(rhsVs)
+                        ) {
+                            const aliasReason = `Handle class instance aliased to "${lhs.name}"; property mutations via either alias affect both.`
                             iterGraph.addTaint(rhsVs, {
                                 uri: sc.uri,
                                 range: lhs.range,
@@ -4554,6 +4887,20 @@ async function buildWorkspaceFieldGraphCore (
                                 role: 'all',
                                 reason: aliasReason
                             })
+                            if (rhs.kind === 'dotted_access') {
+                                const rootVs = curEnv.getVersions(rhs.rootName)
+                                if (rootVs != null && rootVs.size > 0) {
+                                    iterGraph.addTaint(rootVs, {
+                                        uri: sc.uri,
+                                        range: lhs.range,
+                                        expression: rawText,
+                                        pathScope: { kind: 'subtree', path: rhs.path },
+                                        kind: 'unknown_origin_access',
+                                        role: 'all',
+                                        reason: aliasReason
+                                    })
+                                }
+                            }
                         }
                         taintSharedVarWrite(lhs.name, rhsVs, lhs.range)
                         taintSharedVarWrite(lhs.name, nextSet, lhs.range)
@@ -4617,16 +4964,49 @@ async function buildWorkspaceFieldGraphCore (
                             rhs: [...rhsVs].every(id => validatedValues.has(id)) ? new Set() : rhsVs
                         })
                         const nextSet = new Set([wrId])
-                        if (sc.persistentClassifications.get(lhs.rootName)?.mode === 'mutated') {
-                            iterGraph.addTaint(nextSet, {
+                        taintGlobalOrMutatedPersistentEscape(lhs.rootName, nextSet, rhsVs, lhs.range, rawText)
+                        if (rhs != null && rhs.kind !== 'call' && isHandleVersion(rhsVs)) {
+                            const aliasReason = `Handle class instance assigned into "${lhs.rawText}" shares reference semantics.`
+                            iterGraph.addTaint(rhsVs, {
                                 uri: sc.uri,
                                 range: lhs.range,
                                 expression: rawText,
                                 pathScope: { kind: 'all' },
-                                kind: 'mutated_persistent_storage',
+                                kind: 'unknown_origin_access',
                                 role: 'all',
-                                reason: `Persistent variable "${lhs.rootName}" in ${sc.qualifiedName} is mutated outside a single init-once guard.`
+                                reason: aliasReason
                             })
+                            iterGraph.addTaint(nextSet, {
+                                uri: sc.uri,
+                                range: lhs.range,
+                                expression: rawText,
+                                pathScope: { kind: 'subtree', path: lhs.path },
+                                kind: 'unknown_origin_access',
+                                role: 'all',
+                                reason: aliasReason
+                            })
+                        } else if (hasOverlappingHandleAliasTaint(prevVs, lhs.path)) {
+                            const aliasReason = `Write "${lhs.rawText}" mutates a field on an aliased handle class instance.`
+                            iterGraph.addTaint(nextSet, {
+                                uri: sc.uri,
+                                range: lhs.range,
+                                expression: rawText,
+                                pathScope: { kind: 'subtree', path: lhs.path },
+                                kind: 'unknown_origin_access',
+                                role: 'all',
+                                reason: aliasReason
+                            })
+                            if (rhsVs.size > 0) {
+                                iterGraph.addTaint(rhsVs, {
+                                    uri: sc.uri,
+                                    range: lhs.range,
+                                    expression: rawText,
+                                    pathScope: { kind: 'all' },
+                                    kind: 'unknown_origin_access',
+                                    role: 'all',
+                                    reason: aliasReason
+                                })
+                            }
                         }
                         taintSharedVarWrite(lhs.rootName, nextSet, lhs.range)
                         curEnv.assign(lhs.rootName, nextSet)
@@ -4743,7 +5123,10 @@ async function buildWorkspaceFieldGraphCore (
                                     })
                                 }
                             }
-                            curEnv.assign(lhs.rootName, new Set([wrId]))
+                            const nextSet = new Set([wrId])
+                            taintGlobalOrMutatedPersistentEscape(lhs.rootName, nextSet, rhsVs, lhs.range, rawText)
+                            taintSharedVarWrite(lhs.rootName, nextSet, lhs.range)
+                            curEnv.assign(lhs.rootName, nextSet)
                             return
                         }
                         if (skipSpecializedKey) {
@@ -4755,7 +5138,7 @@ async function buildWorkspaceFieldGraphCore (
                         const selection = selectedFields.get(rhsVs)
                         if (lhs.keyExpr.kind === 'var' && selection?.name === lhs.keyExpr.name &&
                             lhs.hasTrailingDynamicOrIndex !== true && selection.values.size > 0 &&
-                            isTrackableLocalVar(sc, lhs.keyExpr.name) && !sc.hasCallerWorkspaceMutation) {
+                            isTrackableLocalVar(sc, lhs.keyExpr.name) && !sc.hasSelfWorkspaceMutation && !sc.hasCallerWorkspaceMutation) {
                             const branches: VersionSet[] = []
                             for (const [key, rhs] of selection.values) {
                                 const path = [...lhs.staticPrefix, key, ...lhs.trailingStatic]
@@ -4780,11 +5163,14 @@ async function buildWorkspaceFieldGraphCore (
                                 })
                                 branches.push(new Set([id]))
                             }
-                            curEnv.assign(lhs.rootName, branches.length === 1
+                            const nextSet = branches.length === 1
                                 ? branches[0]
                                 : new Set([iterGraph.addNode({
                                     kind: 'branch_join', id: iterGraph.allocId('key_join'), branches
-                                })]))
+                                })])
+                            taintGlobalOrMutatedPersistentEscape(lhs.rootName, nextSet, rhsVs, lhs.range, rawText)
+                            taintSharedVarWrite(lhs.rootName, nextSet, lhs.range)
+                            curEnv.assign(lhs.rootName, nextSet)
                             return
                         }
                         if (shouldRecordUsageCursor(lhs.keyRange)) {
@@ -4815,7 +5201,10 @@ async function buildWorkspaceFieldGraphCore (
                             kindTag: 'dynamic_field_access',
                             reason
                         })
-                        curEnv.assign(lhs.rootName, new Set([dynWr]))
+                        const nextDynSet = new Set([dynWr])
+                        taintGlobalOrMutatedPersistentEscape(lhs.rootName, nextDynSet, rhsVs, lhs.range, rawText)
+                        taintSharedVarWrite(lhs.rootName, nextDynSet, lhs.range)
+                        curEnv.assign(lhs.rootName, nextDynSet)
                         if (emitUnlinkedHere) {
                             iterUnlinked.push({
                                 uri: sc.uri,
@@ -4931,7 +5320,9 @@ async function buildWorkspaceFieldGraphCore (
                         const previous = elementTransfer ? iterGraph.cellContents(prevVs) : undefined
                         const aggElements = previous == null ? undefined : unionSets(previous, rhsVs)
                         const aggNonCell = lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 && !lhs.hasTrailingDynamic &&
-                            (lhs.trailingStatic.length > 0 || (prevVs.size === 0 && curEnv.isDefinitelyAssigned(lhs.rootName) &&
+                            (lhs.trailingStatic.length > 0 || (prevVs.size === 0 && rhsVs.size === 0 &&
+                            rhs?.kind !== 'cell_literal' &&
+                            curEnv.isDefinitelyAssigned(lhs.rootName) &&
                             curEnv.getUnmodeledLoopInputs(lhs.rootName) == null))
                         const aggIndexedMember = lhs.indexKind === 'paren' && lhs.staticPrefix.length > 0 &&
                             lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && rhsVs.size === 0
@@ -5254,7 +5645,44 @@ async function buildWorkspaceFieldGraphCore (
                                 expression: stmt.rawText,
                                 enclosingScope: sc.qualifiedName
                             })
-                            block.env.assign(stmt.dstVar, new Set([mergeId]))
+                            const mergeSet = new Set([mergeId])
+                            if (sc.globalVars.has(stmt.dstVar) || sc.persistentClassifications.get(stmt.dstVar)?.mode === 'mutated') {
+                                const isMutPers = sc.persistentClassifications.get(stmt.dstVar)?.mode === 'mutated'
+                                const storageKind = isMutPers ? 'mutated_persistent_storage' : 'unknown_origin_access'
+                                const storageReason = isMutPers
+                                    ? `Persistent variable "${stmt.dstVar}" in ${sc.qualifiedName} is mutated across invocations.`
+                                    : `Global variable "${stmt.dstVar}" in ${sc.qualifiedName} escapes across workspaces.`
+                                if (srcVs.size > 0) {
+                                    iterGraph.addTaint(srcVs, {
+                                        uri: sc.uri,
+                                        range: stmt.range,
+                                        expression: stmt.rawText,
+                                        pathScope: { kind: 'all' },
+                                        kind: storageKind,
+                                        role: 'reader',
+                                        reason: storageReason
+                                    })
+                                    iterGraph.addTaint(srcVs, {
+                                        uri: sc.uri,
+                                        range: stmt.range,
+                                        expression: stmt.rawText,
+                                        pathScope: { kind: 'all' },
+                                        kind: storageKind,
+                                        role: 'existence_check',
+                                        reason: storageReason
+                                    })
+                                }
+                                iterGraph.addTaint(mergeSet, {
+                                    uri: sc.uri,
+                                    range: stmt.range,
+                                    expression: stmt.rawText,
+                                    pathScope: { kind: 'all' },
+                                    kind: storageKind,
+                                    role: 'all',
+                                    reason: storageReason
+                                })
+                            }
+                            block.env.assign(stmt.dstVar, mergeSet)
                             if (stmt.missingNamesOutput != null) {
                                 const names = iterGraph.addNode({
                                     kind: 'unknown',
@@ -5303,7 +5731,10 @@ async function buildWorkspaceFieldGraphCore (
                         }
                         case 'branch': {
                             if (stmt.switchExpr != null) {
-                                evalExpr(stmt.switchExpr, block.conditional, block.env)
+                                const switchVs = evalExpr(stmt.switchExpr, block.conditional, block.env)
+                                if (stmt.switchExpr.kind === 'var' && isNonLogicalControlValue(switchVs)) {
+                                    recordPossibleThrow(block.env)
+                                }
                             }
                             // Special handling: shared persistent init-once guard (`if isempty(expected) ... end`)
                             if (
@@ -5849,7 +6280,7 @@ async function buildWorkspaceFieldGraphCore (
         }
 
         await cancel.checkpointNow()
-        iterGraph.resolveConstructors(fieldCalls.boundScopes)
+        iterGraph.resolveConstructors(fieldCalls.boundScopes, scopeKey => keyFacts.isScopeOpenToIndirectCalls(scopeKey))
         for (const finish of finishEnumerations) {
             await cancel.checkpointNow()
             finish()

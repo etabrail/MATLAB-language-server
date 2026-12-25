@@ -85,6 +85,7 @@ export type ValidatePlanFreshnessResult =
 
 export interface SyncAfterWorkspaceMutationParams {
     readonly changedUris: readonly string[]
+    readonly requireCompleteWorkspace?: boolean
 }
 
 export type SyncFailureReasonCode = 'index_incomplete' | 'index_mismatch' | 'workspace_changed' | 'sync_failed'
@@ -952,6 +953,22 @@ export default class MutationPlanManager {
             return stalePlan('disk_content_changed', changedFiles)
         }
 
+        // Verify exact raw-byte SHA-256 of any closed touched file in resourceInventory that was
+        // outside discoveredByKey (e.g. ignored or out-of-workspace closed local-mutation targets).
+        for (const file of plan.resourceInventory.fileEntries()) {
+            if (currentOpenByKey.has(file.key) || discoveredByKey.has(file.key)) {
+                continue
+            }
+            const fsPath = tryGetNormalizedFsPath(file.uri)
+            if (fsPath == null) {
+                return stalePlan('touched_file_mismatch', [file.uri])
+            }
+            const diskInfo = await readFileRawSha256Strict(fsPath)
+            if (diskInfo.status !== 'ok' || diskInfo.rawSha256 !== file.rawSha256) {
+                return stalePlan('touched_file_mismatch', [file.uri])
+            }
+        }
+
         // 6b+6c. Re-verify every sealed directory tree (the `@Class` folder removed by a safe
         //        delete and any directory tree moved by a rename) and verify non-case-only
         //        RenameFile destinations still do not exist on disk.
@@ -1047,18 +1064,24 @@ export default class MutationPlanManager {
     async syncAfterWorkspaceMutation (
         params: SyncAfterWorkspaceMutationParams
     ): Promise<SyncAfterWorkspaceMutationResult> {
+        const paramKeys = (params != null && typeof params === 'object' && !Array.isArray(params))
+            ? Object.keys(params)
+            : []
+        const hasValidKeys = paramKeys.every(k => k === 'changedUris' || k === 'requireCompleteWorkspace')
         if (
             params == null ||
             typeof params !== 'object' ||
             Array.isArray(params) ||
-            Object.keys(params).length !== 1 ||
-            !Array.isArray(params.changedUris)
+            !hasValidKeys ||
+            !Array.isArray(params.changedUris) ||
+            (params.requireCompleteWorkspace !== undefined && typeof params.requireCompleteWorkspace !== 'boolean')
         ) {
             throw new ResponseError(
                 ErrorCodes.InvalidParams,
-                'Expected only a changedUris array for matlab/syncAfterWorkspaceMutation.'
+                'Expected changedUris array and optional boolean requireCompleteWorkspace for matlab/syncAfterWorkspaceMutation.'
             )
         }
+        const requireCompleteWorkspace = params.requireCompleteWorkspace !== false
         const changedUris = params.changedUris.map((uri, i) =>
             parseNonEmptyCanonicalFileUri(uri, 'matlab/syncAfterWorkspaceMutation', `changedUris[${i}]`)
         )
@@ -1085,11 +1108,21 @@ export default class MutationPlanManager {
             // 4. Await workspace indexing barrier convergence.
             const syncConfig = await ConfigurationManager.getConfiguration()
             const timeoutMs = resolveWorkspaceIndexTimeoutMs(this.deps.workspaceIndexTimeoutMs, syncConfig.workspaceIndexTimeoutMs)
+            if (!requireCompleteWorkspace && !syncConfig.indexWorkspace) {
+                return {
+                    outcome: 'synced',
+                    workspaceEpoch: this.deps.workspaceIndexer.getStatus().epoch,
+                    pathEpoch: this.deps.pathSynchronizer.getPathEpoch()
+                }
+            }
             const wsState = await this.deps.workspaceIndexer.ensureWorkspaceIndexed(timeoutMs)
 
-            if (wsState.state !== 'complete') {
+            if (requireCompleteWorkspace && wsState.state !== 'complete') {
                 const incomplete = [...wsState.failedFiles, ...wsState.skippedFiles]
                 return failedSync('index_incomplete', incomplete.length > 0 ? incomplete : changedUris)
+            }
+            if (!requireCompleteWorkspace && wsState.state !== 'complete' && wsState.state !== 'partial') {
+                return failedSync('index_incomplete', changedUris)
             }
 
             // 5. Capture stability-barrier epochs BEFORE async terminal inspection so any
@@ -1306,8 +1339,11 @@ export default class MutationPlanManager {
             await this.deps.workspaceIndexer.awaitPendingMutations()
             const postVerifyWsState = this.deps.workspaceIndexer.getStatus()
             const postVerifyPathEpoch = this.deps.pathSynchronizer.getPathEpoch()
+            const postVerifyStateOk = requireCompleteWorkspace
+                ? postVerifyWsState.state === 'complete'
+                : (postVerifyWsState.state === 'complete' || postVerifyWsState.state === 'partial')
             if (
-                postVerifyWsState.state !== 'complete' ||
+                !postVerifyStateOk ||
                 postVerifyWsState.epoch !== preVerifyWorkspaceEpoch ||
                 this.deps.workspaceIndexer.getMutationEpoch() !== preVerifyMutationEpoch ||
                 this.deps.fileInfoIndex.getContentRevision() !== preVerifyContentRevision ||

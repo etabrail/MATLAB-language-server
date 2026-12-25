@@ -43,6 +43,11 @@ export class MutationResourceInventory {
         return this.files.has(key)
     }
 
+    /** All inventoried files. */
+    fileEntries (): IterableIterator<ResourceInventoryFile> {
+        return this.files.values()
+    }
+
     hasDirectory (key: string): boolean {
         return this.directories.has(key)
     }

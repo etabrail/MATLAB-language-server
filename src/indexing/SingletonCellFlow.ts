@@ -49,7 +49,7 @@ interface Lookup {
 function lookup (calls: FieldCallAnalysis, method: Scope, byNamespace = false): Lookup | undefined {
     const [owner, ns] = method.statements
     const [namespace, tuple] = method.inputParams
-    if (!method.isStaticMethod || method.hasCallerWorkspaceMutation || namespace == null || tuple == null ||
+    if (!method.isStaticMethod || method.hasSelfWorkspaceMutation || method.hasCallerWorkspaceMutation || namespace == null || tuple == null ||
         owner?.kind !== 'assign' || owner.lhs.kind !== 'var' || owner.rhs.kind !== 'call' || owner.rhs.args.length !== 0 ||
         ns?.kind !== 'assign' || ns.lhs.kind !== 'var' || ns.rhs.kind !== 'call' || ns.rhs.calleeName !== 'char' ||
         ns.rhs.args[0]?.kind !== 'var' || ns.rhs.args[0].name !== namespace) return
@@ -159,7 +159,7 @@ function paired (info: Lookup, memo: MemoizedValue, values: string, writing: boo
 function requestStorage (read: Lookup, put: Scope, values: string, calls: FieldCallAnalysis, memo: MemoizedValue): boolean {
     const [owner, name] = put.statements
     const [request] = put.inputParams
-    if (!put.isStaticMethod || put.hasCallerWorkspaceMutation || request == null || put.inputParams.length !== 1 ||
+    if (!put.isStaticMethod || put.hasSelfWorkspaceMutation || put.hasCallerWorkspaceMutation || request == null || put.inputParams.length !== 1 ||
         owner?.kind !== 'assign' || owner.lhs.kind !== 'var' || owner.rhs.kind !== 'call' ||
         calls.getBound(put, owner.rhs.calleeName) !== read.factory || owner.rhs.args.length !== 0 ||
         name?.kind !== 'assign' || name.lhs.kind !== 'var' || name.rhs.kind !== 'call' || name.rhs.calleeName !== 'char' ||
@@ -212,7 +212,7 @@ function updatesPayload (fn: Scope, memo: MemoizedValue, keys: string, values: s
     const [request] = fn.inputParams
     const [bucket] = fn.outputParams
     const [init] = fn.statements
-    if (request == null || bucket == null || fn.hasCallerWorkspaceMutation ||
+    if (request == null || bucket == null || fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation ||
         init?.kind !== 'assign' || init.lhs.kind !== 'var' || init.lhs.name !== bucket ||
         compact(init.rhs) !== request + '.bucket') return false
     let valid = true
@@ -258,7 +258,7 @@ function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnaly
     // A file-local cleanup helper may receive a saved state record on
     // both normal and exceptional exits. Check every call to that helper.
     function savedMember (helper: Scope, arg: FieldExpr): boolean {
-        if (helper.isPrimaryFunction || helper.isClassMethod || helper.hasCallerWorkspaceMutation ||
+        if (helper.isPrimaryFunction || helper.isClassMethod || helper.hasSelfWorkspaceMutation || helper.hasCallerWorkspaceMutation ||
             arg.kind !== 'dotted_access' || arg.path.length !== 1 || helper.inputParams[0] !== arg.rootName ||
             !unchanged(helper, arg.rootName, helper.statements)) return false
         let seen = false
@@ -295,7 +295,7 @@ function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnaly
     function unchanged (scope: Scope, name: string, statements: readonly FieldStmt[]): boolean {
         const writes = new Set<string>()
         collectWrittenVarsInStmts(statements, writes)
-        return !scope.hasCallerWorkspaceMutation && isTrackableLocalVar(scope, name) && !writes.has(name)
+        return !scope.hasSelfWorkspaceMutation && !scope.hasCallerWorkspaceMutation && isTrackableLocalVar(scope, name) && !writes.has(name)
     }
 
     let found = false
@@ -307,7 +307,7 @@ function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnaly
                 found = true
                 if (expr.args.length === 1 && expr.args[0].kind === 'dotted_access') return !savedMember(caller, expr.args[0])
                 const save = block[block.indexOf(stmt) - 1]
-                if (caller.hasCallerWorkspaceMutation || save?.kind !== 'assign' || save.lhs.kind !== 'var' ||
+                if (caller.hasSelfWorkspaceMutation || caller.hasCallerWorkspaceMutation || save?.kind !== 'assign' || save.lhs.kind !== 'var' ||
                     save.rhs.kind !== 'call' || save.rhs.args.length !== 0 || !isTrackableLocalVar(caller, save.lhs.name) ||
                     stmt.kind !== 'assign' || stmt.rhs.kind !== 'call' || stmt.rhs.calleeName !== 'onCleanup' ||
                     calls.isBuiltinShadowedInWorkspace(caller, 'onCleanup')) return true

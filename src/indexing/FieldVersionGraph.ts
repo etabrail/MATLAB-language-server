@@ -258,6 +258,7 @@ export type ValueVersionNode =
         readonly range: Range
         readonly shape: 'scalar' | 'non_scalar' | 'unknown_cell'
         readonly checkAtCall?: readonly string[]
+        readonly scalarCheckBases?: ReadonlyArray<{ readonly versions: VersionSet, readonly prefix: readonly string[] }>
         readonly closedKeys?: boolean
         readonly fields: ReadonlyMap<string, VersionSet>
         readonly literals?: ReadonlyMap<string, FieldStaticValue>
@@ -553,13 +554,13 @@ export const HARMLESS_PURE_EXTERNAL_BUILTINS = new Set([
     'isequal', 'isequaln', 'intmax', 'sum', 'mean', 'abs', 'real', 'imag', 'max', 'min', 'log10', 'sqrt',
     'rand', 'randn', 'randperm', 'prod', 'floor', 'ceil', 'round', 'fix', 'mod', 'rem', 'sprintf', 'fprintf',
     'strcmp', 'strcmpi', 'strlength',
-    'fileread', 'fileparts', 'error', 'rethrow', 'warning', 'assert',
+    'fileread', 'error', 'rethrow', 'warning', 'assert',
     'nargin', 'nargout', 'exist', 'class', 'isa', 'disp', 'tic', 'toc'
 ])
 
 /** Pure builtins that preserve cell arrays when given cell-array inputs. */
 export const CELL_PRESERVING_EXTERNAL_BUILTINS: ReadonlySet<string> = new Set([
-    'sort', 'unique', 'lower', 'upper', 'strtrim', 'fullfile'
+    'sort', 'unique', 'lower', 'upper', 'strtrim', 'fullfile', 'fileparts'
 ])
 
 const PRODUCER_PRESENCE_TAINT_KINDS: ReadonlySet<FieldPathUnresolvedKind> = new Set([
@@ -1135,11 +1136,15 @@ export class VersionGraph {
         frame: SubstFrame | null
     ): boolean {
         if (node.shape === 'scalar') return true
-        if (node.shape !== 'unknown_cell' || node.checkAtCall == null || frame == null) return false
-        return node.checkAtCall.every(k => {
+        if (node.shape !== 'unknown_cell' || (node.checkAtCall == null && node.scalarCheckBases == null) || frame == null) return false
+        const fieldsOk = node.checkAtCall == null || node.checkAtCall.every(k => {
             const ids = node.fields.get(k)
             return ids != null && (ids.size === 0 || this.checkValue(ids, [], false, this.finalScopes, new Set(), frame))
         })
+        if (!fieldsOk) return false
+        return node.scalarCheckBases == null || node.scalarCheckBases.every(b =>
+            this.isScalarStructValue(b.versions, b.prefix, this.finalScopes, frame)
+        )
     }
 
     shouldSuppressNodeTaint (
@@ -1187,9 +1192,125 @@ export class VersionGraph {
     }
 
     private finalScopes?: ReadonlyMap<string, BoundScopeFieldIR>
+    private isScopeOpenToIndirectCalls?: (scopeKey: string) => boolean
 
     isPrimitiveField (versions: VersionSet, path: readonly string[], frame: SubstFrame | null = null): boolean {
         return this.checkValue(versions, path, true, this.finalScopes, new Set(), frame)
+    }
+
+    /** True only when every reachable value along `prefix` is a provably scalar struct. */
+    isScalarStructValue (
+        versions: VersionSet,
+        prefix: readonly string[] = [],
+        localScopes?: ReadonlyMap<string, BoundScopeFieldIR>,
+        initialFrame: SubstFrame | null = null
+    ): boolean {
+        if (versions.size === 0) return false
+        const pending = new VersionPathStack()
+        const active = new Set<string>()
+        const seen = new Set<string>()
+        pending.push(versions, prefix, false, initialFrame)
+        for (let step = pending.pop(); step != null; step = pending.pop()) {
+            if ('completedKey' in step) {
+                active.delete(step.completedKey)
+                seen.add(step.completedKey)
+                continue
+            }
+            const { id, path, frame } = step
+            const frameKey = frame == null ? '' : frame.chainKey
+            const key = frameKey.length === 0 ? `${id}|${pathToKey(path)}` : `${id}|${frameKey}|${pathToKey(path)}`
+            if (seen.has(key)) continue
+            if (path.length > MAX_TRAVERSAL_PREFIX_DEPTH || active.has(key) || !pending.enter(id, key, frame)) return false
+            active.add(key)
+            const defRes = this.resolveParamDefaultInFrame(id, frame)
+            if (defRes != null) {
+                if (defRes.versions.size === 0) return false
+                pending.push(defRes.versions, path, false, defRes.nextFrame)
+                continue
+            }
+            const node = this.nodes.get(id)
+            if (node == null) return false
+            const taints = this.nodeTaints.get(id)
+            if (taints?.some(t =>
+                t.onlyForScopeKey == null &&
+                (t.role === 'producer' || t.role === 'all') &&
+                (path.length === 0 || pathScopeOverlaps(t.pathScope, path)) &&
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind) &&
+                !this.shouldSuppressNodeTaint(node, t, frame)
+            ) === true) return false
+            if (node.kind === 'struct_literal') {
+                if (!this.isResolvedScalarStructLiteral(node, frame)) return false
+                if (path.length === 0) continue
+                const child = node.fields.get(path[0])
+                if (child == null || child.size === 0) return false
+                pending.push(child, path.slice(1), false, frame)
+            } else if (node.kind === 'copy') {
+                if (node.nonScalarReplica === true || node.from.size === 0) return false
+                pending.push(node.from, path, false, frame)
+            } else if (node.kind === 'project') {
+                if (node.base.size === 0) return false
+                pending.push(node.base, [...node.prefix, ...path], false, frame)
+            } else if (node.kind === 'write') {
+                if (node.nonScalarReplica === true) return false
+                if (path.length === 0) {
+                    if (node.occurrence.syntaxKind !== 'dotted_write' && node.occurrence.syntaxKind !== 'helper_write') return false
+                    if (node.prev.size === 0) continue
+                    pending.push(node.prev, [], false, frame)
+                } else if (isPathPrefix(node.path, path)) {
+                    if (node.rhs.size === 0) return false
+                    pending.push(node.rhs, path.slice(node.path.length), false, frame)
+                } else if (!isPathPrefix(path, node.path)) {
+                    if (node.prev.size === 0) return false
+                    pending.push(node.prev, path, false, frame)
+                } else {
+                    if (node.occurrence.syntaxKind !== 'dotted_write' && node.occurrence.syntaxKind !== 'helper_write') return false
+                    if (node.prev.size > 0) pending.push(node.prev, path, false, frame)
+                }
+            } else if (node.kind === 'kill') {
+                if (path.length > 0 && isPathPrefix(node.path, path)) return false
+                if (node.prev.size === 0) return false
+                pending.push(node.prev, path, false, frame)
+            } else if (node.kind === 'branch_join') {
+                if (node.hasAbsentBranch === true || node.unmodeledAlternative === true || node.branches.length === 0) return false
+                for (const branch of node.branches) {
+                    if (branch.size === 0) return false
+                    pending.push(branch, path, false, frame)
+                }
+            } else if (node.kind === 'call_return' && node.body.size > 0) {
+                if (node.lazyBinding != null) {
+                    if ((frame?.depth ?? 0) >= MAX_LAZY_CALL_DEPTH) return false
+                    pending.push(node.body, path, false, pushSubstFrame(frame, node.lazyBinding))
+                } else {
+                    pending.push(node.body, path, false, frame)
+                }
+            } else if (node.kind === 'param') {
+                const pRes = this.resolveParamInFrame(node, frame)
+                if (pRes.kind === 'supplied') {
+                    if (pRes.versions.size === 0) return false
+                    pending.push(pRes.versions, path, false, pRes.nextFrame)
+                } else if (pRes.kind === 'omitted') {
+                    return false
+                } else if (localScopes != null) {
+                    const scope = localScopes.get(node.scopeKey)
+                    if (
+                        scope == null ||
+                        scope.hasSelfWorkspaceMutation ||
+                        scope.hasCallerWorkspaceMutation ||
+                        scope.isScriptGlobal ||
+                        this.omittedParamCallers.has(id) ||
+                        this.isScopeOpenToIndirectCalls?.(node.scopeKey) === true
+                    ) return false
+                    const args = this.paramIncomingArgs.get(id)
+                    if (args == null || args.size === 0 || this.primitiveArguments.has(id)) return false
+                    pending.push(args, path, false, null)
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        return true
     }
 
     private checkValue (
@@ -1223,6 +1344,14 @@ export class VersionGraph {
                 continue
             }
             const node = this.nodes.get(id)
+            const taints = this.nodeTaints.get(id)
+            if (taints?.some(t =>
+                t.onlyForScopeKey == null &&
+                (t.role === 'producer' || t.role === 'all') &&
+                (path.length === 0 || pathScopeOverlaps(t.pathScope, path)) &&
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind) &&
+                !this.shouldSuppressNodeTaint(node, t, frame)
+            ) === true) return false
             if (node?.kind === 'copy') {
                 if (!primitive && node.structPaths?.has(pathToKey(path)) === true) continue
                 pending.push(node.from, path, false, frame)
@@ -1246,8 +1375,18 @@ export class VersionGraph {
                     return false
                 } else if (localScopes != null || this.payloadParameters.has(id)) {
                     const scope = localScopes?.get(node.scopeKey)
-                    // This proof covers the indexed workspace. Unbound formals remain open.
-                    if (!this.payloadParameters.has(id) && (scope == null || scope.hasCallerWorkspaceMutation || scope.isScriptGlobal)) return false
+                    // This proof covers the indexed workspace. Unbound, escaped, omitted, or dynamically called formals remain open.
+                    if (
+                        !this.payloadParameters.has(id) &&
+                        (
+                            scope == null ||
+                            scope.hasSelfWorkspaceMutation ||
+                            scope.hasCallerWorkspaceMutation ||
+                            scope.isScriptGlobal ||
+                            this.omittedParamCallers.has(id) ||
+                            this.isScopeOpenToIndirectCalls?.(node.scopeKey) === true
+                        )
+                    ) return false
                     const args = this.paramIncomingArgs.get(id)
                     if (args == null || args.size === 0) {
                         if (!this.primitiveArguments.has(id)) return false
@@ -1318,20 +1457,35 @@ export class VersionGraph {
 
     /** A local helper's symbolic constructor also participates in forward walks.
      * Resolve it only after every caller has supplied its inputs. */
-    resolveConstructors (scopes: ReadonlyMap<string, BoundScopeFieldIR>): void {
+    resolveConstructors (
+        scopes: ReadonlyMap<string, BoundScopeFieldIR>,
+        isScopeOpenToIndirectCalls?: (scopeKey: string) => boolean
+    ): void {
         // All arguments are bound. Share completed non-cell proofs only
         // within this pass. An incomplete walk cannot validate its parent.
         this.finalScopes = scopes
-        const nonCell = new Set<string>()
-        for (const [id, node] of this.nodes) {
-            if (node.kind !== 'struct_literal' || node.shape !== 'unknown_cell' || node.checkAtCall == null) continue
-            if (!node.checkAtCall.every(k => {
-                const ids = node.fields.get(k)
-                return ids != null && (ids.size === 0 || this.checkValue(ids, [], false, scopes, nonCell))
-            })) continue
-            this.nodes.set(id, { ...node, shape: 'scalar' })
-            const taints = this.nodeTaints.get(id)
-            if (taints != null) this.nodeTaints.set(id, taints.filter(t => t.kind !== 'non_scalar_indexing' || t.range !== node.range))
+        this.isScopeOpenToIndirectCalls = isScopeOpenToIndirectCalls
+        for (let pass = 0; pass < 8; pass++) {
+            const nonCell = new Set<string>()
+            let progressed = false
+            for (const [id, node] of this.nodes) {
+                if (node.kind !== 'struct_literal' || node.shape !== 'unknown_cell' ||
+                    (node.checkAtCall == null && node.scalarCheckBases == null)) continue
+                const fieldsOk = node.checkAtCall == null || node.checkAtCall.every(k => {
+                    const ids = node.fields.get(k)
+                    return ids != null && (ids.size === 0 || this.checkValue(ids, [], false, scopes, nonCell))
+                })
+                if (!fieldsOk) continue
+                const basesOk = node.scalarCheckBases == null || node.scalarCheckBases.every(b =>
+                    this.isScalarStructValue(b.versions, b.prefix, scopes, null)
+                )
+                if (!basesOk) continue
+                this.nodes.set(id, { ...node, shape: 'scalar' })
+                const taints = this.nodeTaints.get(id)
+                if (taints != null) this.nodeTaints.set(id, taints.filter(t => t.kind !== 'non_scalar_indexing' || t.range !== node.range))
+                progressed = true
+            }
+            if (!progressed) break
         }
         this.clearQueryCaches()
     }
@@ -1979,6 +2133,9 @@ export class VersionGraph {
                         if (node.hasAbsentBranch === true) {
                             brOutcomes.push('never')
                         }
+                        if (node.unmodeledAlternative === true) {
+                            brOutcomes.push('unknown')
+                        }
                         nodeVal = combineOutcomes(brOutcomes)
                         break
                     }
@@ -2443,6 +2600,9 @@ export class VersionGraph {
                         }
                         break
                     case 'branch_join':
+                        if (node.unmodeledAlternative === true) {
+                            nodeComplete = false
+                        }
                         for (const br of node.branches) {
                             mergeSub(yield this.collectKnownTopLevelKeysInner(br, prefix, inProgress, activeNodeCounts, frame, memoStore))
                         }
@@ -2599,6 +2759,14 @@ export class VersionGraph {
             }
             const node = this.nodes.get(id)
             if (node == null) continue
+            const taints = this.nodeTaints.get(id)
+            if (taints?.some(t =>
+                t.onlyForScopeKey == null &&
+                (t.role === 'producer' || t.role === 'all') &&
+                pathScopeOverlaps(t.pathScope, path) &&
+                PRODUCER_PRESENCE_TAINT_KINDS.has(t.kind) &&
+                !this.shouldSuppressNodeTaint(node, t, frame)
+            ) === true) return true
 
             switch (node.kind) {
                 case 'struct_literal': {
@@ -2636,6 +2804,7 @@ export class VersionGraph {
                     }
                     break
                 case 'branch_join':
+                    if (node.unmodeledAlternative === true) return true
                     for (let i = node.branches.length - 1; i >= 0; i--) stack.push(node.branches[i], path, false, frame)
                     break
                 case 'merge':
@@ -2906,13 +3075,33 @@ export class VersionGraph {
                     }
                     nextFields.set(k, nf.set)
                 }
+                let nextScalarCheckBases = node.scalarCheckBases
+                if (node.scalarCheckBases != null) {
+                    const boundBases: Array<{ readonly versions: VersionSet, readonly prefix: readonly string[] }> = []
+                    for (const b of node.scalarCheckBases) {
+                        const nb = yield * bindInputs(b.versions)
+                        if (nb.changed) {
+                            anyChanged = true
+                        }
+                        boundBases.push({ versions: nb.set, prefix: b.prefix })
+                    }
+                    nextScalarCheckBases = boundBases
+                }
                 if (anyChanged) {
-                    resolvedShape = node.checkAtCall?.every(k => {
+                    const fieldsOk = node.checkAtCall == null || node.checkAtCall.every(k => {
                         const value = nextFields.get(k)
                         return value != null && (value.size === 0 || this.isNonCellValue(value))
-                    }) === true
+                    })
+                    const basesOk = nextScalarCheckBases == null || nextScalarCheckBases.every(b =>
+                        this.isScalarStructValue(b.versions, b.prefix)
+                    )
+                    resolvedShape = (node.checkAtCall != null || nextScalarCheckBases != null) && fieldsOk && basesOk
                     res = new Set([this.addNode({
-                        ...node, id: this.allocId('sl_i'), fields: nextFields, shape: resolvedShape ? 'scalar' : node.shape
+                        ...node,
+                        id: this.allocId('sl_i'),
+                        fields: nextFields,
+                        scalarCheckBases: nextScalarCheckBases,
+                        shape: resolvedShape ? 'scalar' : node.shape
                     })])
                 }
                 break

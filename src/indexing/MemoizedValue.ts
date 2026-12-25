@@ -93,7 +93,7 @@ export class MemoizedValue {
         }
         if (open) return
         for (const caller of readers) {
-            if (caller.hasCallerWorkspaceMutation) continue
+            if (caller.hasSelfWorkspaceMutation || caller.hasCallerWorkspaceMutation) continue
             const body = caller.statements
             for (const [i, stmt] of body.entries()) {
                 if (stmt.kind !== 'multi_assign' || stmt.rhs.kind !== 'call' || this.calls.getBound(caller, stmt.rhs.calleeName) !== scope) continue

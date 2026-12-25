@@ -38,7 +38,7 @@ export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' 
 export type EvalWorkspaceTarget = 'self' | 'caller_or_dynamic' | 'base'
 type BoundCallEffect = 'guaranteed_throw' | 'possible_throw' | 'normal_return'
 
-const WORKSPACE_MUTATING_BUILTINS = new Set([...SCOPE_TAINT_BUILTINS, 'load', 'clear'])
+const WORKSPACE_MUTATING_BUILTINS = new Set([...SCOPE_TAINT_BUILTINS, 'load', 'clear', 'clearvars'])
 
 /** Classifies dynamic evaluation builtins by the workspace they can mutate. */
 export function classifyEvalWorkspaceCall (calleeName: string, args: readonly FieldExpr[]): EvalWorkspaceTarget | null {
@@ -55,6 +55,31 @@ export function classifyEvalWorkspaceCall (calleeName: string, args: readonly Fi
         firstArg.stringValue?.toLowerCase() === 'base'
         ? 'base'
         : 'caller_or_dynamic'
+}
+
+/** Classifies indirect `feval`/`builtin` invocations that can dynamically mutate workspace state. */
+export function classifyIndirectWorkspaceMutationCall (
+    calleeName: string,
+    args: readonly FieldExpr[]
+): { readonly target: EvalWorkspaceTarget | 'self_clear_or_load' | 'dynamic', readonly targetName?: string } | null {
+    const lowerName = calleeName.toLowerCase()
+    if (lowerName !== 'feval' && lowerName !== 'builtin') {
+        return null
+    }
+    const first = args[0]
+    const rawTarget = first?.kind === 'literal' ? (first.stringValue ?? first.handleName) : undefined
+    if (rawTarget == null) {
+        return { target: 'dynamic' }
+    }
+    const targetLower = rawTarget.toLowerCase()
+    const evalTarget = classifyEvalWorkspaceCall(targetLower, args.slice(1))
+    if (evalTarget != null) {
+        return { target: evalTarget, targetName: targetLower }
+    }
+    if (targetLower === 'load' || targetLower === 'clear' || targetLower === 'clearvars') {
+        return { target: 'self_clear_or_load', targetName: targetLower }
+    }
+    return null
 }
 
 export interface FieldCallAnalysisDependencies {
@@ -74,9 +99,9 @@ export class FieldCallAnalysis {
     private boundScopesByKey: ReadonlyMap<string, BoundScopeFieldIR> = new Map()
     private readonly resolvedCalls = new Map<string, FieldCallTarget>()
     private readonly shadowedWorkspaceBuiltins = new Set<string>()
+    private readonly selfWorkspaceMutationScopes = new Set<string>()
     private readonly callerMutationScopes = new Set<string>()
-    private readonly indirectCallerMutationScopes = new Set<string>()
-    private readonly indirectBaseMutationScopes = new Set<string>()
+    private readonly baseMutationScopes = new Set<string>()
     private readonly alwaysThrowsScopes = new Set<string>()
     private readonly throwDependents = new Map<string, Set<string>>()
     private evaluatingThrowScope: string | null = null
@@ -125,45 +150,168 @@ export class FieldCallAnalysis {
             !this.isBuiltinShadowedInWorkspace(sc, calleeName)
     }
 
+    private isCleanCapturedEvalc (sc: ScopeFieldIR, expr: Extract<FieldExpr, { kind: 'call' }>): boolean {
+        if (expr.calleeName.toLowerCase() !== 'evalc' || expr.capturedCall == null || !this.isUnshadowedBuiltin(sc, 'evalc')) {
+            return false
+        }
+        const capturedTarget = this.get(sc, expr.capturedCall.calleeName)
+        return capturedTarget != null &&
+            capturedTarget !== 'external' &&
+            capturedTarget !== 'ambiguous' &&
+            capturedTarget !== 'unavailable'
+    }
+
     private computeWorkspaceMutationScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): void {
         for (const fileIR of this.fileIRs.values()) {
             for (const event of fileIR.dynamicDispatch.evalCalls) {
-                if (event.kind !== 'evalin' && event.kind !== 'assignin') {
-                    continue
-                }
-                if (!event.isDirect) {
-                    const targetScopes = event.targetsCallerOrDynamicWorkspace
-                        ? this.indirectCallerMutationScopes
-                        : this.indirectBaseMutationScopes
-                    targetScopes.add(event.scopeKey)
-                }
-                if (!event.targetsCallerOrDynamicWorkspace) {
-                    continue
-                }
                 const eventScope = scopes.get(event.scopeKey)
                 if (event.isDirect && eventScope != null && this.isBuiltinShadowedInWorkspace(eventScope, event.kind)) {
                     continue
                 }
-                this.callerMutationScopes.add(event.scopeKey)
+                if (event.kind === 'evalin' || event.kind === 'assignin') {
+                    if (event.targetsCallerOrDynamicWorkspace) {
+                        this.callerMutationScopes.add(event.scopeKey)
+                        this.selfWorkspaceMutationScopes.add(event.scopeKey)
+                    } else {
+                        this.baseMutationScopes.add(event.scopeKey)
+                        if (eventScope != null && (eventScope.isScriptGlobal || eventScope.globalVars.size > 0)) {
+                            this.selfWorkspaceMutationScopes.add(event.scopeKey)
+                        }
+                    }
+                } else if (!event.isDirect) {
+                    this.selfWorkspaceMutationScopes.add(event.scopeKey)
+                }
             }
         }
         for (const sc of scopes.values()) {
             if (!this.callerMutationScopes.has(sc.scopeKey) && this.stmtsMatchExpr(sc.statements, expr => this.exprIsCallerEval(sc, expr))) {
                 this.callerMutationScopes.add(sc.scopeKey)
+                this.selfWorkspaceMutationScopes.add(sc.scopeKey)
+            }
+            if (!this.baseMutationScopes.has(sc.scopeKey) && this.stmtsMatchExpr(sc.statements, expr => this.exprIsBaseEval(sc, expr))) {
+                this.baseMutationScopes.add(sc.scopeKey)
+                if (sc.isScriptGlobal || sc.globalVars.size > 0) {
+                    this.selfWorkspaceMutationScopes.add(sc.scopeKey)
+                }
+            }
+            if (!this.selfWorkspaceMutationScopes.has(sc.scopeKey) && this.stmtsMayMutateOwnWorkspace(sc, sc.statements)) {
+                this.selfWorkspaceMutationScopes.add(sc.scopeKey)
+            }
+        }
+        // Any scope invoking a caller-mutating callee (or a base-mutating callee from a script/global scope)
+        // can have its own local workspace mutated.
+        for (const sc of scopes.values()) {
+            if (this.selfWorkspaceMutationScopes.has(sc.scopeKey)) {
+                continue
+            }
+            const callsWorkspaceMutator = this.stmtsMatchExpr(sc.statements, expr => this.exprCallsWorkspaceMutator(sc, expr))
+            if (callsWorkspaceMutator) {
+                this.selfWorkspaceMutationScopes.add(sc.scopeKey)
             }
         }
     }
 
     private exprIsCallerEval (sc: ScopeFieldIR, expr: FieldExpr): boolean {
-        if (
-            expr.kind === 'call' &&
-            classifyEvalWorkspaceCall(expr.calleeName, expr.args) === 'caller_or_dynamic' &&
-            this.isUnshadowedBuiltin(sc, expr.calleeName)
-        ) {
-            return true
+        if (expr.kind === 'call') {
+            if (
+                classifyEvalWorkspaceCall(expr.calleeName, expr.args) === 'caller_or_dynamic' &&
+                this.isUnshadowedBuiltin(sc, expr.calleeName)
+            ) {
+                return true
+            }
+            const indirect = this.isUnshadowedBuiltin(sc, expr.calleeName)
+                ? classifyIndirectWorkspaceMutationCall(expr.calleeName, expr.args)
+                : null
+            if (indirect?.target === 'caller_or_dynamic') {
+                return true
+            }
         }
         return someFieldExprChild(expr, (child, evaluation) =>
             evaluation !== 'deferred' && this.exprIsCallerEval(sc, child)
+        )
+    }
+
+    private exprIsBaseEval (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'call') {
+            if (
+                classifyEvalWorkspaceCall(expr.calleeName, expr.args) === 'base' &&
+                this.isUnshadowedBuiltin(sc, expr.calleeName)
+            ) {
+                return true
+            }
+            const indirect = this.isUnshadowedBuiltin(sc, expr.calleeName)
+                ? classifyIndirectWorkspaceMutationCall(expr.calleeName, expr.args)
+                : null
+            if (indirect?.target === 'base') {
+                return true
+            }
+        }
+        return someFieldExprChild(expr, (child, evaluation) =>
+            evaluation !== 'deferred' && this.exprIsBaseEval(sc, child)
+        )
+    }
+
+    private exprMutatesOwnWorkspace (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'call') {
+            if (this.isCleanCapturedEvalc(sc, expr)) {
+                return expr.capturedCall != null && this.exprMutatesOwnWorkspace(sc, expr.capturedCall)
+            }
+            if (WORKSPACE_MUTATING_BUILTINS.has(expr.calleeName.toLowerCase()) && this.isUnshadowedBuiltin(sc, expr.calleeName)) {
+                const evalTarget = classifyEvalWorkspaceCall(expr.calleeName, expr.args)
+                if (evalTarget !== 'base' || sc.isScriptGlobal || sc.globalVars.size > 0) {
+                    return true
+                }
+            }
+            if (this.isUnshadowedBuiltin(sc, expr.calleeName)) {
+                const indirect = classifyIndirectWorkspaceMutationCall(expr.calleeName, expr.args)
+                if (indirect != null && (indirect.target !== 'base' || sc.isScriptGlobal || sc.globalVars.size > 0)) {
+                    return true
+                }
+            }
+        }
+        return someFieldExprChild(expr, (child, evaluation) =>
+            evaluation !== 'deferred' && this.exprMutatesOwnWorkspace(sc, child)
+        )
+    }
+
+    private stmtsMayMutateOwnWorkspace (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): boolean {
+        return this.stmtsMatchExpr(
+            stmts,
+            expr => this.exprMutatesOwnWorkspace(sc, expr),
+            stmt => stmt.kind === 'bare_load' || (stmt.kind === 'clear' && stmt.targets === 'all')
+        )
+    }
+
+    private exprCallsWorkspaceMutator (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        const checkTarget = (calleeName: string): boolean => {
+            const resolved = this.get(sc, calleeName)
+            if (resolved == null || resolved === 'external' || resolved === 'ambiguous' || resolved === 'unavailable') {
+                return false
+            }
+            if (this.callerMutationScopes.has(resolved.scopeKey)) {
+                return true
+            }
+            return (sc.isScriptGlobal || sc.globalVars.size > 0) && this.baseMutationScopes.has(resolved.scopeKey)
+        }
+        if (expr.kind === 'call') {
+            if (checkTarget(expr.calleeName)) {
+                return true
+            }
+            if (expr.capturedCall != null && this.exprCallsWorkspaceMutator(sc, expr.capturedCall)) {
+                return true
+            }
+            if (expr.calleeName.toLowerCase() === 'feval' && this.isUnshadowedBuiltin(sc, expr.calleeName)) {
+                const first = expr.args[0]
+                const targetName = first?.kind === 'literal' ? (first.stringValue ?? first.handleName) : undefined
+                if (targetName != null && checkTarget(targetName)) {
+                    return true
+                }
+            }
+        } else if (this.isUnboundVariableExpr(sc, expr) && checkTarget(expr.name)) {
+            return true
+        }
+        return someFieldExprChild(expr, (child, evaluation) =>
+            evaluation !== 'deferred' && this.exprCallsWorkspaceMutator(sc, child)
         )
     }
 
@@ -203,8 +351,9 @@ export class FieldCallAnalysis {
             bound.set(scope.scopeKey, {
                 ...scope,
                 persistentClassifications,
-                hasCallerWorkspaceMutation: this.indirectCallerMutationScopes.has(scope.scopeKey),
-                hasBaseWorkspaceMutation: this.indirectBaseMutationScopes.has(scope.scopeKey)
+                hasSelfWorkspaceMutation: this.selfWorkspaceMutationScopes.has(scope.scopeKey),
+                hasCallerWorkspaceMutation: this.callerMutationScopes.has(scope.scopeKey),
+                hasBaseWorkspaceMutation: this.baseMutationScopes.has(scope.scopeKey)
             })
         }
         return bound
@@ -275,7 +424,7 @@ export class FieldCallAnalysis {
      * method on the unchanged, known self receiver has a fixed target here. */
     privateStaticCall (sc: BoundScopeFieldIR, name: string): BoundScopeFieldIR | undefined {
         const self = sc.inputParams[0]
-        if (self == null || !isTrackableLocalVar(sc, self) || sc.hasCallerWorkspaceMutation) return
+        if (self == null || !isTrackableLocalVar(sc, self) || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation) return
         const writes = new Set<string>()
         collectWrittenVarsInStmts(sc.statements, writes)
         if (writes.has(self)) return
@@ -350,7 +499,7 @@ export class FieldCallAnalysis {
 
     handle (scope: BoundScopeFieldIR, expr: Extract<FieldExpr, { kind: 'indexed_access' }>): BoundScopeFieldIR | undefined {
         if (expr.base.kind !== 'var' || expr.indexKind !== 'paren' || expr.trailingSegments.length > 0 ||
-            scope.hasCallerWorkspaceMutation || !isTrackableLocalVar(scope, expr.base.name)) return
+            scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation || !isTrackableLocalVar(scope, expr.base.name)) return
         const source = this.fileIRs.get(scope.fileKey)?.sourceIndex
         if (source == null) return
         const name = namedHandleAt(scope.scope, source, expr.base.name, expr.range.start)
@@ -767,6 +916,37 @@ export class FieldCallAnalysis {
         return this.mayThrowExprSelf(sc, expr)
     }
 
+    private controlExprMayThrow (
+        sc: ScopeFieldIR,
+        expr: FieldExpr,
+        assigned: ReadonlySet<string>,
+        scalarLocals: ReadonlySet<string>
+    ): boolean {
+        if (this.expressionMayThrow(sc, expr, assigned)) {
+            return true
+        }
+        if (expr.kind === 'var') {
+            // Struct locals cannot convert to logical or switch selectors and throw at runtime.
+            return scalarLocals.has(expr.name)
+        }
+        if (expr.kind === 'unary_not') {
+            return this.controlExprMayThrow(sc, expr.operand, assigned, scalarLocals)
+        }
+        if (expr.kind === 'short_circuit') {
+            const isAnd = expr.operator === '&&' || expr.operator === '&'
+            let mayThrow = false
+            for (const operand of expr.operands) {
+                const outcome = this.analyzeExprOutcome(sc, operand)
+                mayThrow ||= this.controlExprMayThrow(sc, operand, assigned, scalarLocals)
+                if (alwaysThrowsOutcome(outcome) || (isAnd ? !outcome.canBeTrue : !outcome.canBeFalse)) {
+                    break
+                }
+            }
+            return mayThrow
+        }
+        return false
+    }
+
     private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt, assigned: ReadonlySet<string>): boolean {
         switch (stmt.kind) {
             case 'expr':
@@ -795,7 +975,13 @@ export class FieldCallAnalysis {
 
     private exprMayMutateWorkspace (sc: ScopeFieldIR, expr: FieldExpr): boolean {
         if (expr.kind === 'call') {
+            if (this.isCleanCapturedEvalc(sc, expr)) {
+                return expr.capturedCall != null && this.exprMayMutateWorkspace(sc, expr.capturedCall)
+            }
             if (WORKSPACE_MUTATING_BUILTINS.has(expr.calleeName.toLowerCase()) && this.isUnshadowedBuiltin(sc, expr.calleeName)) {
+                return true
+            }
+            if (this.isUnshadowedBuiltin(sc, expr.calleeName) && classifyIndirectWorkspaceMutationCall(expr.calleeName, expr.args) != null) {
                 return true
             }
             if (this.calleeMutatesCallerWorkspace(sc, expr.calleeName)) {
@@ -913,7 +1099,7 @@ export class FieldCallAnalysis {
                     if (this.isMandatoryAlwaysThrowExpr(sc, stmt.switchExpr)) {
                         return alwaysThrowOutcome()
                     }
-                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.switchExpr, assigned)
+                    sawMayThrow ||= this.controlExprMayThrow(sc, stmt.switchExpr, assigned, scalarLocals)
                     if (this.exprMayMutateWorkspace(sc, stmt.switchExpr)) {
                         clearFacts()
                     }
@@ -931,7 +1117,9 @@ export class FieldCallAnalysis {
                     }),
                     (condition, branchFacts) => {
                         const outcome = this.analyzeExprOutcome(sc, condition)
-                        const condMayThrow = this.expressionMayThrow(sc, condition, branchFacts.assigned)
+                        const condMayThrow = stmt.branchKind === 'if'
+                            ? this.controlExprMayThrow(sc, condition, branchFacts.assigned, branchFacts.scalarLocals)
+                            : this.expressionMayThrow(sc, condition, branchFacts.assigned)
                         if (this.exprMayMutateWorkspace(sc, condition)) {
                             branchFacts.scalarLocals.clear()
                             branchFacts.assigned.clear()
@@ -975,7 +1163,9 @@ export class FieldCallAnalysis {
                     return alwaysThrowOutcome()
                 }
                 if (stmt.iterOrCondExpr != null) {
-                    sawMayThrow ||= this.expressionMayThrow(sc, stmt.iterOrCondExpr, assigned)
+                    sawMayThrow ||= stmt.loopKind === 'while'
+                        ? this.controlExprMayThrow(sc, stmt.iterOrCondExpr, assigned, scalarLocals)
+                        : this.expressionMayThrow(sc, stmt.iterOrCondExpr, assigned)
                     if (this.exprMayMutateWorkspace(sc, stmt.iterOrCondExpr)) {
                         clearFacts()
                     }

@@ -179,7 +179,7 @@ export function canExcludeUnlinkedAccess (
                 }
                 break
             case 'branch_join':
-                if (node.branches.length === 0) return false
+                if (node.branches.length === 0 || node.unmodeledAlternative === true) return false
                 for (let i = node.branches.length - 1; i >= 0; i--) {
                     if (node.branches[i].size === 0) return false
                     stack.push(node.branches[i], path, dynamic, frame)
@@ -505,6 +505,17 @@ export async function findFieldPathUsagesFromGraph (
                     }
                     break
                 case 'branch_join':
+                    if (node.unmodeledAlternative === true) {
+                        backwardHasUncertainFieldPresence = true
+                        candidates.add({
+                            uri: targetIR.uri,
+                            range: selected.range,
+                            expression: selected.rootVarName,
+                            category: 'producer',
+                            kind: 'non_scalar_indexing',
+                            reason: 'Branch join includes an unmodeled serial for-loop element branch.'
+                        })
+                    }
                     for (const br of node.branches) {
                         for (const b of br) {
                             yield walkBackwardProducers(b, path, frame)
@@ -780,8 +791,9 @@ export async function findFieldPathUsagesFromGraph (
                 case 'write':
                     if (pathsOverlap(node.path, path)) {
                         // Stop at EVERY overlapping write (ancestor, exact, OR descendant)!
-                        // Record this node itself as a forward anchor ONLY if it is exact (the selected value's direct writer).
-                        if (pathsEqual(node.path, path)) {
+                        // Record this node as a forward anchor for exact or descendant writes so sibling readers
+                        // sharing this post-write version are discovered.
+                        if (pathsEqual(node.path, path) || isPathPrefix(path, node.path)) {
                             backVpAnchors.push({ nodeId, path, frame })
                         } else if (isPathPrefix(node.path, path) && node.rhs.size > 0) {
                             const rem = path.slice(node.path.length)
@@ -863,7 +875,11 @@ export async function findFieldPathUsagesFromGraph (
                             for (const argId of incoming) {
                                 yield walkBackwardVersionPreserving(argId, path, null)
                             }
+                        } else {
+                            backVpAnchors.push({ nodeId, path, frame })
                         }
+                    } else {
+                        backVpAnchors.push({ nodeId, path, frame })
                     }
                     break
                 }
@@ -872,6 +888,8 @@ export async function findFieldPathUsagesFromGraph (
                         for (const i of node.init) {
                             yield walkBackwardVersionPreserving(i, path, null)
                         }
+                    } else {
+                        backVpAnchors.push({ nodeId, path, frame })
                     }
                     break
                 case 'struct_literal':
@@ -887,6 +905,15 @@ export async function findFieldPathUsagesFromGraph (
                     backVpAnchors.push({ nodeId, path, frame })
                     break
                 case 'branch_join':
+                    if (node.unmodeledAlternative === true) {
+                        addConsumerCandidate({
+                            uri: targetIR.uri,
+                            range: selected.range,
+                            expression: selected.rootVarName,
+                            kind: 'non_scalar_indexing',
+                            reason: 'Branch join includes an unmodeled serial for-loop element branch.'
+                        })
+                    }
                     // Walk backward into incoming branches (never bouncing forward out of sibling branches)
                     for (const br of node.branches) {
                         for (const b of br) {
@@ -939,6 +966,8 @@ export async function findFieldPathUsagesFromGraph (
                         for (const v of slotRes.versions) {
                             yield walkBackwardVersionPreserving(v, path, slotRes.frame)
                         }
+                    } else {
+                        backVpAnchors.push({ nodeId, path, frame })
                     }
                     break
                 }
@@ -1113,7 +1142,7 @@ export async function findFieldPathUsagesFromGraph (
                             graph.eagerParamIncomingArgs.get(childId)?.has(nodeId) === true &&
                             !graph.isParamEdgeSpecializedOnly(childId, nodeId)
                         ) {
-                            yield walkForwardVersionPreserving(childId, path, false, fwdStack)
+                            yield walkForwardVersionPreserving(childId, path, false, null)
                         }
                         break
                     case 'persistent':
@@ -1167,7 +1196,7 @@ export async function findFieldPathUsagesFromGraph (
                         const synthesizeLazyMerge = (fromDst: boolean): void => {
                             if (mergeFrame == null) return
                             const meta = graph.mergeMetaById.get(childId)
-                            if (meta == null) return
+                            if (meta == null || meta.enclosingScopeKey !== mergeFrame.binding.calleeScopeKey) return
                             const synthKey = `${childId}|${mergeFrame.chainKey}|${fromDst ? 'd' : 's'}|${pathToKey(path)}`
                             if (seenLazyMergeSynthKeys.has(synthKey)) return
                             seenLazyMergeSynthKeys.add(synthKey)
@@ -1356,17 +1385,25 @@ export async function findFieldPathUsagesFromGraph (
                         break
                     }
                     case 'unknown': {
-                        if (child.elementTransfer != null && path.length > 0) {
-                            // A slot adds a cell boundary. Braces remove it, and (:) preserves it.
-                            const next = child.elementTransfer === 'read' && path[0] === '{}'
-                                ? path.slice(1)
-                                : child.elementTransfer === 'slot' && path[0] !== '{}' ? ['{}', ...path] : path
+                        if (((child.cell != null || child.elementTransfer != null) && path.length > 0) ||
+                            child.elementTransfer === 'slot') {
+                            // A slot or cell container adds a cell boundary. Braces remove it, and (:) preserves it.
+                            let next = path
+                            if (child.elementTransfer === 'read' && path[0] === '{}') {
+                                next = path.slice(1)
+                            } else if ((child.elementTransfer === 'slot' || child.cell != null) && path[0] !== '{}') {
+                                next = ['{}', ...path]
+                            }
                             yield walkForwardVersionPreserving(childId, next, canCrossSymbolicOutput, fwdStack)
-                        } else if (child.cell != null) {
+                        } else if (child.cell != null || (child.originClass === 'opaque_expr' && child.container != null)) {
                             // Exact brace reads link directly to their source versions.
-                            // Follow the container as well for unmodelled uses and escapes.
+                            // Follow cell and array containers for downstream indexed reads and escapes.
                             yield walkForwardVersionPreserving(childId, path, canCrossSymbolicOutput, fwdStack)
-                        } else if (child.originClass === 'aggregate_element' || child.originClass === 'dependent_external_api') {
+                        } else if (
+                            child.originClass === 'aggregate_element' ||
+                            child.originClass === 'dependent_external_api' ||
+                            (child.originClass === 'opaque_expr' && child.inputVersions.has(nodeId))
+                        ) {
                             addConsumerCandidate({
                                 uri: child.uri,
                                 range: child.range,
@@ -1494,7 +1531,8 @@ export async function findFieldPathUsagesFromGraph (
         if (ul.isDynamic) {
             if (ul.path.length === 0 && ul.possibleKeys != null && !ul.possibleKeys.some(key => selectedPath.includes(key))) continue
             overlaps = ul.path.length === 0 ||
-                selectedPath.some((_, idx) => pathsOverlap(selectedPath.slice(idx), ul.path))
+                selectedPath.some((_, idx) => pathsOverlap(selectedPath.slice(idx), ul.path)) ||
+                ul.path.some((_, idx) => pathsOverlap(ul.path.slice(idx), selectedPath))
         } else if (ul.path.length > 0 && targetLeaf != null) {
             const ulLeaf = ul.path[ul.path.length - 1]
             overlaps =

@@ -250,6 +250,9 @@ function hasTransitiveStructProvenanceAt (
                 }
                 break
             case 'branch_join':
+                if (node.unmodeledAlternative === true) {
+                    return true
+                }
                 for (let i = node.branches.length - 1; i >= 0; i--) {
                     stack.push(node.branches[i], path, false, frame)
                 }
@@ -1156,7 +1159,7 @@ export async function describeStructShapeFromGraph (
                             false,
                             st.anyMask,
                             edgeCond ? null : st.uncondMask,
-                            st.fwdStack
+                            null
                         )
                     }
                     break
@@ -1299,7 +1302,7 @@ export async function describeStructShapeFromGraph (
                     const synthesizeLazyMerge = (fromDst: boolean): void => {
                         if (mergeFrame == null) return
                         const meta = graph.mergeMetaById.get(childId)
-                        if (meta == null) return
+                        if (meta == null || meta.enclosingScopeKey !== mergeFrame.binding.calleeScopeKey) return
                         const synthKey = `${childId}|${mergeFrame.chainKey}|${fromDst ? 'd' : 's'}|${pathToKey(st.currentPath)}|${pathToKey(st.consumerRelPrefix)}`
                         if (seenLazyMergeSynthKeys.has(synthKey)) return
                         seenLazyMergeSynthKeys.add(synthKey)
@@ -1641,8 +1644,18 @@ export async function describeStructShapeFromGraph (
                             kind: unknownOriginUnresolvedKind(child.originClass),
                             reason: child.reason
                         }, st.consumerRelPrefix)
-                    } else if (child.originClass === 'opaque_expr' && unmodeledLoopOpaqueNodes.has(childId)) {
+                    } else if (child.originClass === 'opaque_expr' && (unmodeledLoopOpaqueNodes.has(childId) || child.container != null)) {
                         enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, st.uncondMask, st.fwdStack)
+                    } else if (child.originClass === 'opaque_expr' && child.inputVersions.has(st.nodeId)) {
+                        escapedPaths.add(pathToKey(st.consumerRelPrefix))
+                        addConsumedUnresolved({
+                            uri: child.uri,
+                            range: child.range,
+                            expression: child.originClass,
+                            category: 'reader',
+                            kind: unknownOriginUnresolvedKind(child.originClass),
+                            reason: child.reason
+                        }, st.consumerRelPrefix)
                     }
                     break
                 }
@@ -2425,7 +2438,17 @@ export async function describeStructShapeFromGraph (
                             }
                             brTrees.push(sub.tree)
                         }
-                        resTree = joinProducedTrees(brTrees, node.hasAbsentBranch === true, materializationBudget)
+                        resTree = joinProducedTrees(brTrees, node.hasAbsentBranch === true || node.unmodeledAlternative === true, materializationBudget)
+                        if (node.unmodeledAlternative === true) {
+                            resTree.unresolved.add({
+                                uri: targetIR.uri,
+                                range: selected.range,
+                                expression: selected.rootVarName,
+                                category: 'producer',
+                                kind: 'non_scalar_indexing',
+                                reason: 'Branch join includes an unmodeled serial for-loop element branch.'
+                            })
+                        }
                         break
                     }
                     case 'merge': {

@@ -269,12 +269,20 @@ class RenameSymbolProvider {
         }
 
         // Keep the original cursor tied to one open document across connection, indexing and retries.
+        // Check version, text, and lastClosedGeneration rather than raw entry.generation so on-demand
+        // MATLAB startup re-indexing an unchanged open buffer does not trigger a false ContentModified.
         const version = textDocument.version
-        const generation = this.fileInfoIndex.getCurrentGeneration(textDocument.uri)
+        const initialText = textDocument.getText()
+        const initialLastClosedGeneration = this.fileInfoIndex.getEntry(textDocument.uri)?.lastClosedGeneration
         const verifyTarget = (): void => {
-            if (findOpenDocumentByUri(documentManager, textDocument.uri) !== textDocument ||
+            const liveDoc = findOpenDocumentByUri(documentManager, textDocument.uri)
+            const liveEntry = this.fileInfoIndex.getEntry(textDocument.uri)
+            if (
+                liveDoc !== textDocument ||
                 textDocument.version !== version ||
-                (generation != null && this.fileInfoIndex.getCurrentGeneration(textDocument.uri) !== generation)) {
+                textDocument.getText() !== initialText ||
+                liveEntry?.lastClosedGeneration !== initialLastClosedGeneration
+            ) {
                 throw new ResponseError(LSPErrorCodes.ContentModified, 'The rename target changed or closed.')
             }
         }
@@ -682,10 +690,24 @@ class RenameSymbolProvider {
             if (!layout.ok) {
                 return layout
             }
+            if (hasPrivateFolderSegment(layout.classDefUri)) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: 'Renaming methods of classes inside private/ folders is not supported.'
+                }
+            }
             if (layout.kind === 'inline') {
                 return { ok: true, plannedRenames: [], extraEditLocations: [] }
             }
             const { classDefUri, methodUri, methodScope, prototypeDeclaration } = layout
+            if (hasPrivateFolderSegment(methodUri)) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: 'Renaming external methods inside private/ folders is not supported.'
+                }
+            }
 
             const methodFileBase = FileNameUtils.getFileBasenameWithoutExt(methodUri)
             if (methodFileBase == null || methodFileBase !== oldName) {

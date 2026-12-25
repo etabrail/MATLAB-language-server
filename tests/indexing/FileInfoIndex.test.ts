@@ -1043,5 +1043,27 @@ describe('FileInfoIndex', () => {
             assert.strictEqual(parsed.sections.length, 1)
             assert.strictEqual(parsed.sections[0].name, 'Section (line 3)')
         })
+
+        it('retains healthy @Class siblings across concurrent generation bumps without dropping the classdef aggregate', () => {
+            const classFolder = 'C:\\repo\\@ConcurrentClass'
+            const classdefUri = 'file:///C:/repo/@ConcurrentClass/ConcurrentClass.m'
+            const helperUri = 'file:///C:/repo/@ConcurrentClass/helper.m'
+
+            fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('ConcurrentClass', 'helper', classFolder))
+            fileInfoIndex.parseAndStoreCodeInfo(helperUri, createAtClassMethodRaw('helper', classFolder))
+            assert.ok(fileInfoIndex.getClassInfo(classdefUri) != null)
+
+            // Begin a disk mutation on the classdef (bumping its generation while its cached entry is still status 'ok')
+            const pendingClassdefTok = fileInfoIndex.invalidateForDiskMutation(classdefUri)
+            assert.ok(pendingClassdefTok != null)
+
+            // Re-commit helper while classdef has a bumped generation -> classdef contribution MUST stay retained!
+            const helperTok = fileInfoIndex.invalidateForDiskMutation(helperUri)
+            assert.ok(helperTok != null)
+            const recommitted = fileInfoIndex.commitCodeInfo(helperUri, createAtClassMethodRaw('helper', classFolder), helperTok)
+            assert.ok(recommitted != null)
+            assert.ok(fileInfoIndex.getClassInfo(classdefUri) != null, 'classdef aggregate must remain valid across concurrent generation bump')
+            assert.strictEqual(fileInfoIndex.getCodeInfo(helperUri)?.associatedClassInfo, fileInfoIndex.getClassInfo(classdefUri))
+        })
     })
 })

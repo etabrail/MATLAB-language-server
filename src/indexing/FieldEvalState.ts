@@ -330,7 +330,7 @@ function proveExactScalarStructNode (graph: VersionGraph, rootId: VersionId, pro
                 }
                 break
             case 'branch_join':
-                if (node.hasAbsentBranch === true || node.branches.length === 0) {
+                if (node.hasAbsentBranch === true || node.unmodeledAlternative === true || node.branches.length === 0) {
                     return false
                 }
                 visiting.add(id)
@@ -936,7 +936,7 @@ export class ScopeExecutionState {
      * every path, but each read must follow a reset on its own path. */
     private iterationLocals (stmt: Extract<FieldStmt, { kind: 'loop' }>): Set<string> {
         const locals = new Set<string>()
-        if (stmt.loopKind !== 'for' || stmt.loopVar == null || this.sc.hasCallerWorkspaceMutation) return locals
+        if (stmt.loopKind !== 'for' || stmt.loopVar == null || this.sc.hasSelfWorkspaceMutation || this.sc.hasCallerWorkspaceMutation) return locals
         const written = new Set<string>()
         collectWrittenVarsInStmts(stmt.body, written)
         const carried = new Set<string>()
@@ -1017,7 +1017,7 @@ export class ScopeExecutionState {
             const reads = new Set<string>()
             collectVarMentionsInStmts([{ kind: 'expr', expr: item.rhs, range: item.range }], reads)
             for (const v of reads) if ((written.has(v) && !defined.has(v)) || indexed.has(v)) return locals
-            if (lhs.kind !== 'var') independent.add(name)
+            independent.add(name)
             defined.add(name)
         }
         for (const v of independent) locals.add(v)
@@ -1112,7 +1112,7 @@ export class ScopeExecutionState {
             varName => {
                 const prev = stmts[stmtIdx - 1]
                 if (prev?.kind === 'assign' && prev.lhs.kind === 'var' && prev.lhs.name === varName &&
-                    isTrackableLocalVar(this.sc, varName) && !this.sc.hasCallerWorkspaceMutation) {
+                    isTrackableLocalVar(this.sc, varName) && !this.sc.hasSelfWorkspaceMutation && !this.sc.hasCallerWorkspaceMutation) {
                     return parseStaticRowStringArrayLiterals(prev.rhs)
                 }
                 return this.keyListSubst?.get(varName) ?? null
@@ -1312,16 +1312,35 @@ export class ScopeExecutionState {
                         const preEmpty = preVs == null || preVs.size === 0
                         const preRes = runtime.computeEnvVarSig(preVs)
                         const toTaint = new Set<VersionId>()
+                        let sawChange = preRes.truncated
                         for (const exitEnv of exitEnvs) {
                             const postVs = exitEnv.getVersions(v)
                             const postEmpty = postVs == null || postVs.size === 0
-                            if (postEmpty) continue
+                            if (postEmpty) {
+                                if (!preEmpty) {
+                                    sawChange = true
+                                }
+                                continue
+                            }
                             if (!preEmpty && (preVs === postVs || setsEqual(preVs, postVs)) && !preRes.truncated) {
                                 continue
                             }
                             const postRes = runtime.computeEnvVarSig(postVs)
                             if (preRes.sig !== postRes.sig || preRes.truncated || postRes.truncated) {
+                                sawChange = true
                                 for (const id of postVs) toTaint.add(id)
+                            }
+                        }
+                        if (sawChange) {
+                            if (preVs != null) {
+                                for (const id of preVs) toTaint.add(id)
+                            }
+                            // Taint all intermediate body-entry versions of any changed non-local variable too.
+                            for (const exitEnv of exitEnvs) {
+                                const interVs = exitEnv.getVersions(v)
+                                if (interVs != null) {
+                                    for (const id of interVs) toTaint.add(id)
+                                }
                             }
                         }
                         if (toTaint.size > 0) {

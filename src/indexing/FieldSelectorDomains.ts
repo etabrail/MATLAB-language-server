@@ -15,6 +15,7 @@ interface Value { scope: BoundScopeFieldIR, expr: FieldExpr }
  * A missing argument or an open branch leaves the selector unresolved. */
 export class FieldSelectorDomains {
     private readonly inputs = new Map<BoundScopeFieldIR, Array<{ scope: BoundScopeFieldIR, call: Call }>>()
+    private readonly callFirstCslSlot = new WeakMap<Call, number>()
     private readonly definitions = new WeakMap<FieldExpr, FieldExpr>()
     private readonly records = new WeakMap<FieldExpr, Map<string, FieldExpr>>()
     private readonly writes = new WeakMap<BoundScopeFieldIR, Set<string>>()
@@ -24,10 +25,19 @@ export class FieldSelectorDomains {
 
     constructor (private readonly calls: FieldCallAnalysis) {}
 
-    private recordEdge (scope: BoundScopeFieldIR, target: BoundScopeFieldIR, call: Call): void {
+    private recordEdge (
+        scope: BoundScopeFieldIR,
+        target: BoundScopeFieldIR,
+        call: Call,
+        locals?: ReadonlyMap<string, FieldExpr>
+    ): void {
         const edges = this.inputs.get(target) ?? []
         edges.push({ scope, call })
         this.inputs.set(target, edges)
+        const firstCsl = call.args.findIndex(a => mayExpandAsCslArg(a, locals))
+        if (firstCsl >= 0) {
+            this.callFirstCslSlot.set(call, firstCsl)
+        }
     }
 
     observe (
@@ -35,16 +45,20 @@ export class FieldSelectorDomains {
         members: ReadonlyMap<string, ReadonlyMap<string, FieldExpr>>
     ): void {
         if (expr.kind === 'call') {
+            const firstCsl = expr.args.findIndex(a => mayExpandAsCslArg(a, locals))
+            if (firstCsl >= 0) {
+                this.callFirstCslSlot.set(expr, firstCsl)
+            }
             const target = this.calls.getBound(scope, expr.calleeName)
             if (typeof target === 'object') {
-                this.recordEdge(scope, target, expr)
+                this.recordEdge(scope, target, expr, locals)
             } else if (expr.calleeName === 'feval' && !this.calls.isBuiltinShadowedInWorkspace(scope, 'feval')) {
                 const first = expr.args[0]
                 const targetName = first?.kind === 'literal' ? (first.stringValue ?? first.handleName) : undefined
                 if (targetName != null) {
                     const fn = this.calls.getBound(scope, targetName)
                     if (typeof fn === 'object') {
-                        this.recordEdge(scope, fn, { ...expr, calleeName: targetName, args: expr.args.slice(1) })
+                        this.recordEdge(scope, fn, { ...expr, calleeName: targetName, args: expr.args.slice(1) }, locals)
                     }
                 } else {
                     this.hasDynamicCall = true
@@ -52,7 +66,7 @@ export class FieldSelectorDomains {
             } else if (expr.capturedCall != null && !this.calls.isBuiltinShadowedInWorkspace(scope, 'evalc')) {
                 const fn = this.calls.getBound(scope, expr.capturedCall.calleeName)
                 if (typeof fn === 'object') {
-                    this.recordEdge(scope, fn, expr.capturedCall)
+                    this.recordEdge(scope, fn, expr.capturedCall, locals)
                 }
             }
         } else if (expr.kind === 'indexed_access') {
@@ -66,7 +80,7 @@ export class FieldSelectorDomains {
                     isCommandSyntax: false,
                     range: expr.range,
                     rawText: expr.rawText
-                })
+                }, locals)
             } else if (
                 scope.isClassMethod && !scope.isStaticMethod && expr.indexKind === 'paren' &&
                 expr.trailingSegments.length === 0 && expr.base.kind === 'dotted_access' &&
@@ -82,7 +96,7 @@ export class FieldSelectorDomains {
                         isCommandSyntax: false,
                         range: expr.range,
                         rawText: expr.rawText
-                    })
+                    }, locals)
                 }
             }
         } else if (expr.kind === 'literal' && expr.handleName != null) {
@@ -111,7 +125,7 @@ export class FieldSelectorDomains {
     private detectFallback (fn: BoundScopeFieldIR): Fallback | undefined {
         if (fn.hasVarargin) return
         const [list, select, ...tail] = fn.statements
-        if (fn.hasCallerWorkspaceMutation || list?.kind !== 'assign' || list.lhs.kind !== 'var') return
+        if (fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || list?.kind !== 'assign' || list.lhs.kind !== 'var') return
         if (list.rhs.kind === 'indexed_access' && list.rhs.indexKind === 'brace' && list.rhs.base.kind === 'var' &&
             list.rhs.indexExprs.length === 1 && list.rhs.indexExprs[0].kind === 'literal' &&
             list.rhs.indexExprs[0].numericValue === 1 && list.rhs.trailingSegments.length === 0) {
@@ -137,9 +151,15 @@ export class FieldSelectorDomains {
             !changed.has(name) && isTrackableLocalVar(fn, name)) return { name, slot }
     }
 
+    private isExpandedBefore (call: Call, slot: number): boolean {
+        const firstCsl = this.callFirstCslSlot.get(call)
+        if (firstCsl != null) return firstCsl < slot
+        return call.args.slice(0, slot).some(e => mayExpandAsCslArg(e))
+    }
+
     fallbackKey (fn: BoundScopeFieldIR, call: Call): [string, KeyLiteralItem] | undefined {
         const key = this.fallback(fn)
-        if (key == null || expanded(call, key.slot)) return
+        if (key == null || this.isExpandedBefore(call, key.slot)) return
         const arg = call.args[key.slot]
         if (key.cell === true) {
             const first = arg?.kind === 'cell_literal' && arg.dimensions?.rows === 1 ? arg.elements[0] : undefined
@@ -168,7 +188,7 @@ export class FieldSelectorDomains {
     }
 
     private resolve ({ scope, expr }: Value, member: string, active: Set<FieldExpr>): Names | undefined {
-        if (active.has(expr) || active.size >= 24 || scope.hasCallerWorkspaceMutation) return
+        if (active.has(expr) || active.size >= 24 || scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation) return
         const path = new Set(active).add(expr)
         const follow = (e: FieldExpr, field = '', sc = scope): Names | undefined =>
             this.resolve({ scope: sc, expr: e }, field, path)
@@ -194,7 +214,7 @@ export class FieldSelectorDomains {
             const fn = this.calls.getBound(scope, expr.calleeName)
             if (fn === 'external' && (expr.calleeName === 'char' || expr.calleeName === 'string') &&
                 expr.args.length === 1 && !this.calls.isBuiltinShadowedInWorkspace(scope, expr.calleeName)) return follow(expr.args[0], member)
-            if (typeof fn !== 'object' || fn.hasCallerWorkspaceMutation || fn.statements.length === 0) return
+            if (typeof fn !== 'object' || fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || fn.statements.length === 0) return
             if (member === '' && fn.statements.length === 1) {
                 const only = fn.statements[0]
                 if (only.kind === 'assign' && only.lhs.kind === 'var' && only.lhs.name === fn.outputParams[0] &&
@@ -206,7 +226,7 @@ export class FieldSelectorDomains {
                 const stmt = fn.statements.slice().reverse().find(s => s.kind === 'assign' && s.lhs.kind === 'dotted' && s.lhs.path[0] === member)
                 if (stmt?.kind !== 'assign' || stmt.rhs.kind !== 'var') return
                 const slot = fn.inputParams.indexOf(stmt.rhs.name)
-                if (slot >= 0 && expr.args[slot] != null && !expanded(expr, slot)) return follow(expr.args[slot])
+                if (slot >= 0 && expr.args[slot] != null && !this.isExpandedBefore(expr, slot)) return follow(expr.args[slot])
             }
             return
         }
@@ -232,7 +252,7 @@ export class FieldSelectorDomains {
         const values = new Set<string>()
         for (const edge of edges) {
             const arg = edge.call.args[slot]
-            if (arg == null || expanded(edge.call, slot)) return
+            if (arg == null || this.isExpandedBefore(edge.call, slot)) return
             const names = follow(arg, member, edge.scope)
             if (names == null || names.length === 0) return
             for (const k of names) values.add(k)
@@ -241,7 +261,42 @@ export class FieldSelectorDomains {
     }
 }
 
-function expanded (call: Call, slot: number): boolean {
-    return call.args.slice(0, slot).some(e => e.kind === 'indexed_access' && e.indexKind === 'brace' &&
-        e.indexExprs.some(i => i.kind !== 'literal'))
+function isSinglePositiveIntLiteral (exprs: readonly FieldExpr[]): boolean {
+    return exprs.length === 1 &&
+        exprs[0].kind === 'literal' &&
+        exprs[0].numericValue != null &&
+        Number.isInteger(exprs[0].numericValue) &&
+        exprs[0].numericValue >= 1
+}
+
+export function mayExpandAsCslArg (arg: FieldExpr, locals?: ReadonlyMap<string, FieldExpr>): boolean {
+    if (arg.kind === 'dotted_access') {
+        if (arg.path.length === 1) {
+            const def = locals?.get(arg.rootName)
+            if (def?.kind === 'struct_literal' && def.shape === 'scalar') {
+                return false
+            }
+        }
+        return true
+    }
+    if (arg.kind === 'dynamic_field') {
+        if (arg.base.kind === 'var') {
+            const def = locals?.get(arg.base.name)
+            if (def?.kind === 'struct_literal' && def.shape === 'scalar') {
+                return false
+            }
+        }
+        return true
+    }
+    if (arg.kind === 'indexed_access') {
+        if (arg.indexKind === 'brace') {
+            return arg.trailingSegments.length > 0 || !isSinglePositiveIntLiteral(arg.indexExprs)
+        }
+        if (arg.trailingSegments.length > 0) {
+            return !isSinglePositiveIntLiteral(arg.indexExprs) ||
+                arg.trailingSegments.length > 1 ||
+                arg.trailingSegments[0].kind !== 'static'
+        }
+    }
+    return false
 }

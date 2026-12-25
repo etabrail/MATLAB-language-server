@@ -30,7 +30,7 @@ function recursiveEquality (calls: FieldCallAnalysis, scope: BoundScopeFieldIR, 
     if (guard?.kind !== 'unary_not' || guard.operand.kind !== 'call') return false
     const name = guard.operand.calleeName
     const compare = calls.getBound(scope, name)
-    if (typeof compare !== 'object' || calls.getBound(compare, name) !== compare || compare.hasCallerWorkspaceMutation ||
+    if (typeof compare !== 'object' || calls.getBound(compare, name) !== compare || compare.hasSelfWorkspaceMutation || compare.hasCallerWorkspaceMutation ||
         !rejection(test, scope.outputParams[0], `~${name}(${a},${b})`) || compare.statements.length !== 2 ||
         ['class', 'size', 'strcmp', 'isequal', 'isreal', 'issparse', 'iscell', 'isstruct', 'fieldnames', 'numel', 'isequaln', 'false', 'true']
             .some(fn => calls.isBuiltinShadowedInWorkspace(compare, fn))) return false
@@ -105,7 +105,7 @@ export function exactSearch (calls: FieldCallAnalysis, scope: BoundScopeFieldIR,
  * Keep all publications when the lookup does not prove a unique key. */
 export function persistentCellChannels (scope: BoundScopeFieldIR): Map<string, string> {
     const channels = new Map<string, string>()
-    if (scope.hasCallerWorkspaceMutation || scope.persistentVars.size === 0) return channels
+    if (scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation || scope.persistentVars.size === 0) return channels
     for (const name of scope.persistentVars) {
         if (scope.nestedMutatedVars.has(name)) continue
         let initialized = false
@@ -218,7 +218,7 @@ export class PersistentCellFlow {
         if (this.selector < 0 || this.rest < 0 || !scope.hasVarargout || dispatch?.kind !== 'branch' || dispatch.switchExpr?.kind !== 'var') return
         const written = new Set<string>()
         collectWrittenVarsInStmts(scope.statements, written)
-        if (scope.hasCallerWorkspaceMutation || written.has('varargin') || written.has(dispatch.switchExpr.name)) return
+        if (scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation || written.has('varargin') || written.has(dispatch.switchExpr.name)) return
         for (const arm of dispatch.branches) {
             if (arm.condExpr?.kind === 'literal' && arm.condExpr.stringValue != null) {
                 this.analyzeArm(arm.condExpr.stringValue, arm.body)

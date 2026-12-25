@@ -861,6 +861,13 @@ export default class SafeDeleteProvider {
                 return layout
             }
             const { classEntry, classDefUri, className, methodScope } = layout
+            if (hasPrivateFolderSegment(classDefUri)) {
+                return {
+                    ok: false,
+                    status: 'unsupported',
+                    reason: 'Deleting methods of classes inside private/ folders is not supported.'
+                }
+            }
             if (layout.kind === 'inline') {
                 // Inline class method
                 const sourceIndex = SourceIndex.forOpenDocumentEntry(classEntry, documentManager)

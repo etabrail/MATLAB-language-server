@@ -2941,4 +2941,52 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             await h.cleanup()
         }
     })
+
+    it('allows rollback syncAfterWorkspaceMutation with requireCompleteWorkspace=false when unrelated files failed', async () => {
+        const h = await createDiskHarness()
+        try {
+            const targetSrc = 'function targetFn()\nend\n'
+            const targetUri = await h.addDiskFile('targetFn.m', targetSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('targetFn', [0, 9, 0, 17], [0, 0, 1, 3])]
+                }
+            }))
+            const brokenSrc = 'function broken(\n'
+            const brokenUri = await h.addDiskFile('broken.m', brokenSrc, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: []
+                }
+            }))
+            h.fileInfoIndex.markFileFailed(brokenUri, 'syntax error in unrelated file')
+            const origEnsure = h.workspaceIndexer.ensureWorkspaceIndexed.bind(h.workspaceIndexer)
+            sinon.stub(h.workspaceIndexer, 'ensureWorkspaceIndexed').callsFake(async () => ({
+                ...(await origEnsure()),
+                state: 'partial' as const,
+                failedFiles: [brokenUri]
+            }))
+
+            // Partial workspace state with unrelated broken.m fails strict sync (default requireCompleteWorkspace=true)
+            // but succeeds when requireCompleteWorkspace=false (rollback resync) once targetFn.m converges.
+            const strictRes = await h.mutationPlanManager.syncAfterWorkspaceMutation({
+                changedUris: [targetUri]
+            })
+            assert.strictEqual(strictRes.outcome, 'failed')
+
+            const rollbackRes = await h.mutationPlanManager.syncAfterWorkspaceMutation({
+                changedUris: [targetUri],
+                requireCompleteWorkspace: false
+            })
+            assert.strictEqual(rollbackRes.outcome, 'synced')
+        } finally {
+            await h.cleanup()
+        }
+    })
 })

@@ -522,7 +522,7 @@ class FileInfoIndex {
                         continue
                     }
                     const memberEntry = this.entriesByKey.get(memberKey)
-                    if (memberEntry != null && memberEntry.generation === contribution.generation) {
+                    if (this.isRetainableClassMember(memberEntry)) {
                         candidateContributions.set(memberKey, contribution)
                     }
                 }
@@ -595,8 +595,8 @@ class FileInfoIndex {
             for (const [memberKey, parsed] of nextCodeInfos.entries()) {
                 const memberEntry = this.entriesByKey.get(memberKey)
                 const contribution = candidateContributions.get(memberKey)
-                if (memberEntry != null && contribution != null && memberEntry.generation === contribution.generation) {
-                    if (memberEntry.rawByteSha256 == null) {
+                if (memberEntry != null && contribution != null && (this.isRetainableClassMember(memberEntry) || memberKey === canonicalKey)) {
+                    if (memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
                         memberEntry.rawByteSha256 = contribution.rawByteSha256
                     }
                     memberEntry.codeInfo = parsed
@@ -801,9 +801,15 @@ class FileInfoIndex {
             if (aggregate == null) {
                 continue
             }
-            const candidateContributions = new Map<string, ClassFileContribution>(aggregate.contributions)
-            for (const removedKey of removedSet) {
-                candidateContributions.delete(removedKey)
+            const candidateContributions = new Map<string, ClassFileContribution>()
+            for (const [memberKey, contribution] of aggregate.contributions.entries()) {
+                if (removedSet.has(memberKey)) {
+                    continue
+                }
+                const memberEntry = this.entriesByKey.get(memberKey)
+                if (memberEntry != null && memberEntry.status === 'ok') {
+                    candidateContributions.set(memberKey, contribution)
+                }
             }
             const shouldInvalidate = this.shouldInvalidateClassAggregate(
                 classKey,
@@ -1025,6 +1031,13 @@ class FileInfoIndex {
         return false
     }
 
+    private isRetainableClassMember (memberEntry: FileIndexEntry | undefined): boolean {
+        return memberEntry != null && (
+            memberEntry.status === 'ok' ||
+            (memberEntry.status === 'error' && memberEntry.errorInfo === INVALID_CLASSDEF_REASON)
+        )
+    }
+
     private removeContributionAndRebuildClass (
         classKey: string,
         memberKey: string,
@@ -1036,8 +1049,16 @@ class FileInfoIndex {
             return
         }
         // Copy first so a build error can never mutate live aggregate contributions.
-        const candidateContributions = new Map<string, ClassFileContribution>(aggregate.contributions)
-        candidateContributions.delete(memberKey)
+        const candidateContributions = new Map<string, ClassFileContribution>()
+        for (const [existingKey, contribution] of aggregate.contributions.entries()) {
+            if (existingKey === memberKey) {
+                continue
+            }
+            const memberEntry = this.entriesByKey.get(existingKey)
+            if (this.isRetainableClassMember(memberEntry)) {
+                candidateContributions.set(existingKey, contribution)
+            }
+        }
         const shouldInvalidate = this.shouldInvalidateClassAggregate(
             classKey,
             candidateContributions,
@@ -1086,14 +1107,28 @@ class FileInfoIndex {
             return
         }
 
-        const hasValidClassdef = this.hasClassdefContribution(candidateContributions)
+        const filteredContributions = new Map<string, ClassFileContribution>()
+        for (const [memberKey, contribution] of candidateContributions.entries()) {
+            const memberEntry = this.entriesByKey.get(memberKey)
+            if (this.isRetainableClassMember(memberEntry)) {
+                filteredContributions.set(memberKey, contribution)
+            }
+        }
+
+        if (filteredContributions.size === 0) {
+            this.classAggregatesByClassdefKey.delete(classKey)
+            this.contentRevision++
+            return
+        }
+
+        const hasValidClassdef = this.hasClassdefContribution(filteredContributions)
         if (!hasValidClassdef && invalidateReasonIfNoClassdef != null) {
             this.classAggregatesByClassdefKey.set(classKey, {
                 classInfo: undefined,
-                contributions: candidateContributions,
+                contributions: filteredContributions,
                 invalidated: true
             })
-            for (const memberKey of candidateContributions.keys()) {
+            for (const memberKey of filteredContributions.keys()) {
                 const memberEntry = this.entriesByKey.get(memberKey)
                 if (memberEntry != null) {
                     memberEntry.codeInfo = undefined
@@ -1102,19 +1137,6 @@ class FileInfoIndex {
                     memberEntry.errorInfo = invalidateReasonIfNoClassdef
                 }
             }
-            this.contentRevision++
-            return
-        }
-
-        const filteredContributions = new Map<string, ClassFileContribution>()
-        for (const [memberKey, contribution] of candidateContributions.entries()) {
-            const memberEntry = this.entriesByKey.get(memberKey)
-            if (memberEntry != null && memberEntry.generation === contribution.generation) {
-                filteredContributions.set(memberKey, contribution)
-            }
-        }
-        if (filteredContributions.size === 0) {
-            this.classAggregatesByClassdefKey.delete(classKey)
             this.contentRevision++
             return
         }
@@ -1129,8 +1151,8 @@ class FileInfoIndex {
         for (const [memberKey, parsed] of nextCodeInfos.entries()) {
             const memberEntry = this.entriesByKey.get(memberKey)
             const contribution = filteredContributions.get(memberKey)
-            if (memberEntry != null && contribution != null && memberEntry.generation === contribution.generation) {
-                if (memberEntry.rawByteSha256 == null) {
+            if (memberEntry != null && contribution != null && this.isRetainableClassMember(memberEntry)) {
+                if (memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
                     memberEntry.rawByteSha256 = contribution.rawByteSha256
                 }
                 memberEntry.codeInfo = parsed

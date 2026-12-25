@@ -37,6 +37,7 @@ import {
     splitClassRefComponents
 } from '../indexing/MatlabSourceRecovery'
 import { classifyClassFolderRelation } from '../indexing/WorkspaceAnalysisSnapshot'
+import * as FileNameUtils from '../utils/FileNameUtils'
 import {
     RenameEnvironmentInfo,
     RenameEnvironmentProvider,
@@ -956,7 +957,7 @@ function hasLocalFunctionInFile (
         if (excludeOwnPrimaryName != null && fnInfo.isPublic && name === excludeOwnPrimaryName) {
             continue
         }
-        if (!fnInfo.isPublic) {
+        if (!fnInfo.isMethod && (!fnInfo.isPublic || codeInfo.package.length === 0)) {
             return true
         }
     }
@@ -1443,6 +1444,22 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         // first-encounter order; bare calls remain separate per occurrence.
         const topLevelConflict = codeInfo.globalScopeInfo.functionScopes.get(newName)
         const classdefDecl = codeInfo.globalScopeInfo.classScope?.classdefInfo?.declarationNameId
+        const isScriptFile = classdefDecl == null && !Array.from(codeInfo.globalScopeInfo.functionScopes.values()).some(fn => fn.isPublic)
+        if (target.localSubtype === 'local_function' && isScriptFile) {
+            const scriptStem = FileNameUtils.getFileBasenameWithoutExt(targetUri)
+            if (scriptStem != null && scriptStem.length > 0 && (
+                scriptStem === newName ||
+                ((process.platform === 'win32' || process.platform === 'darwin') && scriptStem.toLowerCase() === newName.toLowerCase())
+            )) {
+                const declRange = target.localDeclarations[0]?.range ?? Range.create(targetPosition, targetPosition)
+                emitBindingConflict(
+                    'primary_function',
+                    targetUri,
+                    declRange,
+                    `Renaming local function "${oldName}" to "${newName}" collides with script file name "${scriptStem}".`
+                )
+            }
+        }
         const variableBindings = resolveScopeVariableBindings(scopes, sourceIndex, newName)
         const emitFunctionConflict = (
             fnInfo: MatlabFunctionInfo | undefined,
@@ -1481,6 +1498,78 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (winningImport != null && winningImport.components.length > 0) {
                 const importRange = winningImport.components[winningImport.components.length - 1].range
                 emitBindingConflict('explicit_import', winningImport.uri, importRange, bindingConflictMessage('explicit_import', oldName, newName, targetUri, ctx, winningImport.qualifiedName))
+            }
+
+            // On pre-R2019b, wildcard imports outrank nested and local functions.
+            if (
+                !envInfo.isR2019bOrLater &&
+                (target.localSubtype === 'local_function' || target.localSubtype === 'nested_function')
+            ) {
+                const scopeImports = ctx.importTable.getScopeImports()
+                const localWildcardReqs: SymbolCollisionProbeRequest[] = []
+                const localWildcardIdxByQualified = new Map<string, number>()
+                for (const prefix of scopeImports.wildcardPrefixes) {
+                    const wildcardCand = `${prefix}.${newName}`
+                    if (!localWildcardIdxByQualified.has(wildcardCand)) {
+                        localWildcardIdxByQualified.set(wildcardCand, localWildcardReqs.length)
+                        localWildcardReqs.push({ candidate: wildcardCand, contextDir: '' })
+                    }
+                }
+                if (localWildcardReqs.length > 0) {
+                    const probed = await renameEnvProvider.probeSymbolCollisions(localWildcardReqs)
+                    if (probed == null || probed.length !== localWildcardReqs.length) {
+                        return {
+                            ok: false,
+                            status: 'partial',
+                            reason: `Failed to verify pre-R2019b wildcard imports for "${newName}" in MATLAB MVM.`,
+                            collisions
+                        }
+                    }
+                    for (const pr of probed) {
+                        if (pr.error != null) {
+                            return {
+                                ok: false,
+                                status: 'partial',
+                                reason: `Failed to verify pre-R2019b wildcard import candidate "${pr.candidate}": ${pr.error}`,
+                                collisions
+                            }
+                        }
+                    }
+                    for (const prefix of scopeImports.wildcardPrefixes) {
+                        const wildcardCand = `${prefix}.${newName}`
+                        const probeIdx = localWildcardIdxByQualified.get(wildcardCand)
+                        const probe = probeIdx != null ? probed[probeIdx] : undefined
+                        let foundUri: string | undefined
+                        if (eligibleWorkspaceKeys != null) {
+                            for (const wsKey of eligibleWorkspaceKeys) {
+                                const wsEntry = fileInfoIndex.getEntryByCanonicalKey(wsKey)
+                                if (wsEntry?.status !== 'ok' || wsEntry.codeInfo == null || wsEntry.codeInfo.package !== prefix) {
+                                    continue
+                                }
+                                const pubFn = wsEntry.codeInfo.globalScopeInfo.functionScopes.get(newName)
+                                const clsDecl = wsEntry.codeInfo.globalScopeInfo.classScope?.classdefInfo?.declarationNameId.name
+                                if (pubFn?.isPublic === true || clsDecl === newName) {
+                                    foundUri = wsEntry.uri
+                                    break
+                                }
+                            }
+                        }
+                        const foundExternal = probe != null && (
+                            probe.isBuiltin ||
+                            probe.hasLoadedSimulinkModel ||
+                            probe.entries.some(raw => !parseWhichEntry(raw).isNotFound)
+                        )
+                        if (foundUri != null || foundExternal) {
+                            emitSiteConflict(
+                                'step5_wildcard_import_capture',
+                                targetUri,
+                                target.localDeclarations[0]?.range ?? Range.create(targetPosition, targetPosition),
+                                `On pre-R2019b MATLAB, wildcard import "${prefix}.*" resolves "${wildcardCand}" ahead of ${target.localSubtype.replace('_', ' ')} "${newName}".`,
+                                foundUri
+                            )
+                        }
+                    }
+                }
             }
 
             // Reject shadowing ANY existing bare function/unbound or class reference in the affected scope!

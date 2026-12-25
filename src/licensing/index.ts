@@ -154,7 +154,15 @@ export default class Licensing {
      * @returns {boolean} `true` if the application is licensed, `false` otherwise.
      */
     isLicensed (): boolean {
-        return this.isMHLMLicensing() || this.isNLMLicensing() || this.isExistingLicensing()
+        return this.hasSelectedMHLMEntitlement() || this.isNLMLicensing() || this.isExistingLicensing()
+    }
+
+    hasSelectedMHLMEntitlement (): boolean {
+        if (!this.isMHLMLicensing()) {
+            return false
+        }
+        const entitlementId = (this.data as MHLMLicensingData).entitlement_id
+        return typeof entitlementId === 'string' && entitlementId.length > 0
     }
 
     /**
@@ -472,7 +480,12 @@ export default class Licensing {
     async updateAndPersistLicensing (): Promise<boolean> {
         const successfulUpdate = await this.updateEntitlements();
         if (successfulUpdate) {
-            void this.persistConfigData();
+            if (this.isLicensed()) {
+                void this.persistConfigData();
+            }
+        } else if (this.error instanceof EntitlementError) {
+            // Preserve FailedMHLMLicensingData on this.data for the status response while removing stale cache
+            await this.deleteCachedConfigFile();
         } else {
             await this.resetAndDeleteCachedConfig();
         }

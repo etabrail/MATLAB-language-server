@@ -101,6 +101,10 @@ export default class PathSynchronizer {
         return this.pathEpoch
     }
 
+    getLastPathSyncError (): Error | null {
+        return this.lastPathSyncError
+    }
+
     onPathEpochChanged (listener: (epoch: number) => void): () => void {
         this.pathEpochListeners.add(listener)
         return () => {
@@ -233,7 +237,7 @@ export default class PathSynchronizer {
         const capturedGeneration = this.connectionGeneration
         try {
             return await this.runSerializedPathOp(async () => {
-                if (!this.isGenerationCurrent(capturedGeneration)) {
+                if (!this.isGenerationCurrent(capturedGeneration) || this.lastPathSyncError != null) {
                     return null
                 }
                 if (this.cachedActivePathEpoch === this.pathEpoch && this.cachedActivePaths != null) {
@@ -252,6 +256,9 @@ export default class PathSynchronizer {
                     .map(segment => segment.trim())
                     .filter(segment => segment.length > 0)
                     .map(segment => normalizeFileSystemPath(segment))
+                if (this.lastPathSyncError != null) {
+                    return null
+                }
                 if (this.isGenerationCurrent(capturedGeneration) && this.pathEpoch === currentEpoch) {
                     this.cachedActivePathEpoch = currentEpoch
                     this.cachedActivePaths = dirs
@@ -401,6 +408,7 @@ export default class PathSynchronizer {
 
     private handleMatlabDisconnected (): void {
         this.connectionGeneration += 1
+        this.queue = Promise.resolve()
         this.isSynchronized = false
         this.hasSeededDesiredPaths = false
         this.connectSyncPromise = null
@@ -412,6 +420,7 @@ export default class PathSynchronizer {
 
     private handleMatlabConnected (): void {
         this.connectionGeneration += 1
+        this.queue = Promise.resolve()
         this.isSynchronized = false
         this.hasSeededDesiredPaths = false
         this.connectSyncPromise = null

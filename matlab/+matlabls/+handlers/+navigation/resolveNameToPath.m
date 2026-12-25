@@ -12,10 +12,13 @@ function resolvedPath = resolveNameToPath(name, contextFile)
     % If the name is not found and a contextFile was provided, try CDing to
     % the context file's package-root directory and searching again.
     if strlength(resolvedPath) == 0 && nargin >= 2 && strlength(string(contextFile)) > 0
-        returnDir = cdToPackageRoot(contextFile);
-        cleanupObj = onCleanup(@() cd(returnDir));
-        resolvedPath = resolvePath(name, contextFile);
-        clear cleanupObj;
+        targetDir = computePackageRootDir(contextFile);
+        if ~isempty(targetDir) && isfolder(targetDir)
+            returnDir = cd(targetDir);
+            cleanupObj = onCleanup(@() cd(returnDir));
+            resolvedPath = resolvePath(name, contextFile);
+            clear cleanupObj;
+        end
     end
 end
 
@@ -41,12 +44,16 @@ function resolvedPath = resolvePath (name, contextFile)
     end
 end
 
-function returnDir = cdToPackageRoot (filePath)
-    % Given a file path, CDs to the directory at the root-level of the
+function targetDir = computePackageRootDir (filePath)
+    % Given a file path, computes the directory at the root-level of the
     % file's package structure. If the file is not within a package,
-    % this CDs to the file's directory.
+    % this returns the file's directory (or '' when no parent directory exists).
 
     parentDir = fileparts(char(string(filePath)));
+    if isempty(parentDir)
+        targetDir = '';
+        return;
+    end
     splitDirs = strsplit(parentDir, filesep, 'CollapseDelimiters', false);
 
     % Determine how far up the path we need to CD (exiting private/, @Class, and +pkg folders)
@@ -70,6 +77,4 @@ function returnDir = cdToPackageRoot (filePath)
     elseif ~ispc && isempty(targetDir) && startsWith(parentDir, filesep)
         targetDir = filesep;
     end
-
-    returnDir = cd(targetDir);
 end

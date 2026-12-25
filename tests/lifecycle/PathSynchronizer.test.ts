@@ -662,4 +662,34 @@ describe('PathSynchronizer', () => {
         const activePaths = await pathSynchronizer.getOrderedActivePaths()
         assert.ok(activePaths != null && activePaths.length === 1)
     })
+
+    it('resets a stalled serialization queue on MVM disconnect so reconnect syncs immediately', async () => {
+        const neverResolvingAddpath = createDeferred<any>()
+        let addpathCalls = 0
+        mockMvm.isReady.returns(true)
+        mockMvm.feval.callsFake((fn: string) => {
+            if (fn === 'addpath') {
+                addpathCalls += 1
+                if (addpathCalls === 1) {
+                    return neverResolvingAddpath.promise
+                }
+            }
+            return Promise.resolve({ result: [] })
+        })
+
+        pathSynchronizer.initialize()
+        await new Promise(resolve => setImmediate(resolve))
+        assert.strictEqual(addpathCalls, 1)
+
+        // Disconnect while the first addpath is stuck forever -> reconnect MUST NOT hang behind it!
+        mockMvm.isReady.returns(false)
+        mockMvm._emitEvent(IMVM.Events.stateChange, MatlabMVMConnectionState.DISCONNECTED)
+        mockMvm.isReady.returns(true)
+        mockMvm._emitEvent(IMVM.Events.stateChange, MatlabMVMConnectionState.CONNECTED)
+
+        const epoch = await pathSynchronizer.ensurePathReady()
+        assert.ok(epoch >= 1)
+        assert.strictEqual(addpathCalls, 2)
+        assert.strictEqual(pathSynchronizer.getLastPathSyncError(), null)
+    })
 })

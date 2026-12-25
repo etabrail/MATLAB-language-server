@@ -312,6 +312,7 @@ export async function startServer (): Promise<void> {
             externalClassMetadataProvider.invalidateCache()
             externalHelpProvider.invalidateCache()
             renameEnvironmentService.invalidateSessionCache()
+            documentIndexer.handleMatlabDisconnected()
             workspaceIndexer.handleMatlabDisconnected()
         }
     })

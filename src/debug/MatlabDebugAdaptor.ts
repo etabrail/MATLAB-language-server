@@ -828,11 +828,23 @@ export default class MatlabDebugAdaptor {
         this._pendingTemporaryStackChangePromise?.reject();
         this._pendingTemporaryStackChangePromise = undefined;
 
+        for (const pendingCanonical of this._canonicalizedPathCache.values()) {
+            pendingCanonical.reject();
+        }
+        this._canonicalizedPathCache.clear();
+
         this._breakpointChangeListeners = [];
     }
 
     private _handleDisconnect (): void {
+        const wasDebugging = this._isCurrentlyDebugging;
+        this._isCurrentlyStopped = false;
+        this._isCurrentlyDebugging = false;
+        this._currentMATLABFrame = -1;
         this._cleanup();
+        if (wasDebugging) {
+            this._handleDebuggingStateChange();
+        }
 
         this.sendEvent(new debug.ExitedEvent(0));
         this.sendEvent(new debug.TerminatedEvent(false));
@@ -1001,13 +1013,15 @@ export default class MatlabDebugAdaptor {
                 return await cachePromise;
             }
 
-            if (isError(canonicalizeResult)) {
+            if (isError(canonicalizeResult) || !Array.isArray(canonicalizeResult?.result) || typeof canonicalizeResult.result[0] !== 'string') {
                 cachePromise.reject();
-                this._canonicalizedPathCache.delete(path);
+                if (this._canonicalizedPathCache.get(path) === cachePromise) {
+                    this._canonicalizedPathCache.delete(path);
+                }
                 return await cachePromise;
             }
 
-            const resultPath = canonicalizeResult.result[0] as string;
+            const resultPath = canonicalizeResult.result[0];
             cachePromise.resolve(resultPath);
             return resultPath
         } else {

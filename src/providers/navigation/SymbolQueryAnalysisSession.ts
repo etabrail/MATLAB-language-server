@@ -222,11 +222,16 @@ export default class SymbolQueryAnalysisSession {
 
     private async runTargetedFileAttempt (fileUri: string, fileKey: string): Promise<AttemptOutcome> {
         const openDoc = findOpenDocumentByCanonicalKey(this.documents, fileKey)
+        const initialOpenVersion = openDoc?.version
         let failure: 'failed' | 'skipped' | undefined
         if (openDoc != null) {
             await this.raceCancel(this.services.documentIndexer.ensureDocumentParsed(openDoc))
+            const postFlushOpen = findOpenDocumentByCanonicalKey(this.documents, fileKey)
+            if (postFlushOpen == null || postFlushOpen.version !== initialOpenVersion) {
+                return 'retry'
+            }
             const entry = this.services.fileInfoIndex.getEntryByCanonicalKey(fileKey)
-            if (entry?.lifecycleState !== 'open' || entry.indexedOpenVersion !== openDoc.version) {
+            if (entry?.lifecycleState !== 'open' || entry.indexedOpenVersion !== initialOpenVersion) {
                 failure = 'failed'
             } else if (entry.status === 'skippedSizeLimit') {
                 failure = 'skipped'
@@ -253,7 +258,7 @@ export default class SymbolQueryAnalysisSession {
         if ((openDoc != null) !== (currentOpenAfterFlush != null)) {
             return 'retry'
         }
-        if (openDoc != null && currentOpenAfterFlush != null && openDoc.version !== currentOpenAfterFlush.version) {
+        if (openDoc != null && currentOpenAfterFlush != null && initialOpenVersion !== currentOpenAfterFlush.version) {
             return 'retry'
         }
 

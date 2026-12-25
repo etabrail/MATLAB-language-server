@@ -16,7 +16,7 @@ function recordKey (entry: FieldExpr, field: string, scope: BoundScopeFieldIR, c
     if (entry.kind === 'call') {
         const factory = calls.getBound(scope, entry.calleeName)
         if (typeof factory !== 'object' || factory.statements.length !== 1 || factory.inputParams.length !== entry.args.length ||
-            factory.isClassMethod || factory.hasCallerWorkspaceMutation) return
+            factory.isClassMethod || factory.hasSelfWorkspaceMutation || factory.hasCallerWorkspaceMutation) return
         const stmt = factory.statements[0]
         if (stmt.kind !== 'assign' || stmt.lhs.kind !== 'var' || stmt.lhs.name !== factory.outputParams[0]) return
         value = stmt.rhs

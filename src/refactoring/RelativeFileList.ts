@@ -50,14 +50,21 @@ export function relativeFileListSites (
         const scope = ctx.scope
         if (!(scope instanceof MatlabFunctionScopeInfo)) continue
         const persistentVars = parsePersistentDeclarations(source, scope)
+        const ancestorPersistentVars = ctx.parentFunctionScopes.map(p => parsePersistentDeclarations(source, p))
         const scopeImports = ctx.importTable.getScopeImports()
+        const isBoundInScope = (s: MatlabFunctionScopeInfo, pVars: ReadonlyMap<string, unknown>, name: string): boolean => (
+            s.variables.has(name) ||
+            s.inputArgs.has(name) ||
+            s.outputArgs.has(name) ||
+            s.globals.has(name) ||
+            pVars.has(name)
+        )
         const isShadowed = (name: string): boolean => (
             scope.functionScopes.has(name) ||
             ctx.parentFunctionScopes.some(p => p.functionScopes.has(name)) ||
             code.globalScopeInfo.functionScopes.has(name) ||
-            scope.variables.has(name) ||
-            scope.globals.has(name) ||
-            persistentVars.has(name) ||
+            isBoundInScope(scope, persistentVars, name) ||
+            ctx.parentFunctionScopes.some((p, idx) => isBoundInScope(p, ancestorPersistentVars[idx], name)) ||
             scopeImports.exactByAlias.has(name) ||
             scopeImports.wildcardPrefixes.length > 0 ||
             hasPrivateShadow(name)
@@ -81,20 +88,34 @@ export function relativeFileListSites (
             const [, root, names] = use
             const varInfo = scope.variables.get(names)
             const definitions = varInfo?.definitions
+            const sharedWithAncestorOrSibling = ctx.parentFunctionScopes.some((p, idx) =>
+                isBoundInScope(p, ancestorPersistentVars[idx], names) ||
+                Array.from(p.functionScopes.values()).some(sib =>
+                    sib.functionScopeInfo != null &&
+                    sib.functionScopeInfo !== scope &&
+                    (
+                        sib.functionScopeInfo.variables.has(names) ||
+                        hasDescendantNestedUseOrMutation(sib.functionScopeInfo, names)
+                    )
+                )
+            )
             if (
                 definitions?.length !== 1 ||
                 scope.inputArgs.has(names) ||
                 scope.outputArgs.has(names) ||
                 scope.globals.has(names) ||
                 persistentVars.has(names) ||
-                hasDescendantNestedUseOrMutation(scope, names)
+                hasDescendantNestedUseOrMutation(scope, names) ||
+                sharedWithAncestorOrSibling
             ) {
                 continue
             }
             // Only rewrite the array literal when `names` has no other read outside this verified
             // `dir(fullfile(root, names(i)))` call (e.g. another directory, logging, or assertions).
             const fullfileIdx = use[0].indexOf('fullfile(')
-            const namesRelIdx = use[0].indexOf(names, fullfileIdx + 'fullfile('.length + root.length)
+            const commaIdx = use[0].indexOf(',', fullfileIdx + 'fullfile('.length)
+            const namesRelIdx = commaIdx >= 0 ? use[0].indexOf(names, commaIdx + 1) : -1
+            if (namesRelIdx < 0) continue
             const useNamesOffset = start + namesRelIdx
             const otherRead = (varInfo?.references ?? []).some(ref => {
                 const refOffset = source.positionToOffset(ref.range.start)

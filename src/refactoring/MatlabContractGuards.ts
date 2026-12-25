@@ -42,6 +42,7 @@ export type ContractReasonCode =
     | 'constructor_only_delete'
     | 'external_base_method'
     | 'external_base_property'
+    | 'external_restricts_subclassing'
     | 'function_based_unit_test'
     | 'function_based_unit_test_hook'
     | 'hierarchy_cycle'
@@ -283,6 +284,7 @@ function evaluateClassGuards (
     operation: ContractGuardOperation,
     classKey: string,
     selectedDeclarationKind: string,
+    newName: string | undefined,
     hierarchy: ClassHierarchyIndex | undefined
 ): ContractGuardResult {
     // Constructor-only deletion is refused; whole-class deletion (selectedDeclarationKind === 'classdef') is allowed.
@@ -347,6 +349,88 @@ function evaluateClassGuards (
                 'missing_external_metadata',
                 `Missing MVM metadata for external superclass "${extAnc.qualifiedName}".`
             )
+        }
+    }
+
+    if (operation === 'rename' && newName != null) {
+        for (const edge of hierarchy.getDirectParentEdges(classKey)) {
+            const extAnc = ancestors.externalAncestors.find(a => a.canonicalKey === edge.parentKey)
+            if (extAnc?.metadata?.restrictsSubclassing === true) {
+                return block(
+                    'unsupported',
+                    'external_restricts_subclassing',
+                    `Renaming class "${classNode.qualifiedName}" to "${newName}" is blocked because external superclass "${extAnc.qualifiedName}" restricts AllowedSubclasses.`
+                )
+            }
+        }
+        // Renaming a class changes its constructor name; verify `newName` does not collide with
+        // any non-strictly-private inherited member on workspace or external superclasses.
+        for (const wsAnc of ancestors.workspaceAncestors) {
+            const ancMethod = wsAnc.classInfo.functionScopes.get(newName)
+            if (ancMethod != null && !ancMethod.isConstructor) {
+                const ancAttrs = getWorkspaceMethodAttributes(wsAnc, ancMethod)
+                if (ancAttrs.isStrictlyPrivateAccess === 'unknown') {
+                    return block(
+                        'partial',
+                        'unknown_superclass_method_attributes',
+                        `Superclass "${wsAnc.qualifiedName}.${newName}" has undetermined method access attributes.`
+                    )
+                }
+                if (!ancAttrs.isStrictlyPrivateAccess) {
+                    return block(
+                        'unsupported',
+                        'superclass_member_collision',
+                        `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with superclass method "${wsAnc.qualifiedName}.${newName}".`
+                    )
+                }
+            }
+            if (wsAnc.classInfo.properties.has(newName)) {
+                const ancPropAttrs = hierarchy.getWorkspacePropertyAttributes(wsAnc, newName)
+                if (ancPropAttrs == null || ancPropAttrs.isStrictlyPrivateAccess === 'unknown') {
+                    return block(
+                        'partial',
+                        'unknown_superclass_property_attributes',
+                        `Superclass "${wsAnc.qualifiedName}.${newName}" has undetermined property access attributes.`
+                    )
+                }
+                if (!ancPropAttrs.isStrictlyPrivateAccess) {
+                    return block(
+                        'unsupported',
+                        'superclass_member_collision',
+                        `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with superclass property "${wsAnc.qualifiedName}.${newName}".`
+                    )
+                }
+            }
+            if (wsAnc.events.some(e => e.name === newName) || wsAnc.classInfo.enumerations.has(newName)) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with superclass member "${wsAnc.qualifiedName}.${newName}".`
+                )
+            }
+        }
+        for (const extAnc of ancestors.externalAncestors) {
+            const meta = extAnc.metadata
+            if (meta == null) {
+                continue
+            }
+            const extLeaf = extAnc.qualifiedName.split('.').pop()
+            const extMethod = meta.methods?.find(m => m.name === newName && m.name !== extLeaf)
+            if (extMethod != null && extMethod.access !== 'private') {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with external superclass method "${extAnc.qualifiedName}.${newName}".`
+                )
+            }
+            const extProp = meta.properties?.find(p => p.name === newName)
+            if (extProp != null && (extProp.getAccess !== 'private' || extProp.setAccess !== 'private')) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with external superclass property "${extAnc.qualifiedName}.${newName}".`
+                )
+            }
         }
     }
 
@@ -1106,6 +1190,7 @@ export function evaluateMatlabContractGuards (input: ContractGuardInput): Contra
             operation,
             target.canonicalDefKey,
             target.selectedDeclarationKind,
+            newName,
             hierarchy
         )
     }

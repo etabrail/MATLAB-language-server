@@ -474,6 +474,7 @@ export interface ScopeFieldIR {
 
 export interface BoundScopeFieldIR extends ScopeFieldIR {
     readonly persistentClassifications: ReadonlyMap<string, PersistentVarClassification>
+    readonly hasSelfWorkspaceMutation: boolean
     readonly hasCallerWorkspaceMutation: boolean
     readonly hasBaseWorkspaceMutation: boolean
 }
@@ -867,7 +868,7 @@ function scanRawStatements (
                 i = bodyEnd
                 break
             }
-            i = afterCont + 1
+            i = skipContinuationLines(text, afterCont + 1, bodyEnd)
             continue
         }
 
@@ -970,6 +971,44 @@ function isUnshadowedBuiltin (name: string, ctx: ParseContext): boolean {
     return !ctx.shadowedBuiltins.has(name) && !ctx.lambdaParams.has(name)
 }
 
+function skipCommentAt (text: string, offset: number, end: number): number {
+    const lineStart = text.lastIndexOf('\n', offset - 1) + 1
+    const marker = getBlockCommentMarkerOnLine(text, lineStart)
+    return Math.min(end, marker?.kind === 'open'
+        ? skipBlockCommentFromLineStart(text, lineStart)
+        : skipLineComment(text, offset))
+}
+
+function skipContinuationLines (text: string, start: number, end: number): number {
+    let i = start
+    while (i < end) {
+        const marker = getBlockCommentMarkerOnLine(text, i)
+        if (marker?.kind === 'open') {
+            i = Math.min(end, skipBlockCommentFromLineStart(text, i))
+            continue
+        }
+        let j = i
+        while (j < end && (text[j] === ' ' || text[j] === '\t')) {
+            j += 1
+        }
+        if (j < end && text[j] === '%') {
+            const nl = skipLineComment(text, j)
+            i = Math.min(end, nl < end && text[nl] === '\n' ? nl + 1 : nl)
+            continue
+        }
+        if (j < end && text[j] === '\r' && j + 1 < end && text[j + 1] === '\n') {
+            i = j + 2
+            continue
+        }
+        if (j < end && text[j] === '\n') {
+            i = j + 1
+            continue
+        }
+        return j
+    }
+    return i
+}
+
 function findTopLevelAssignmentEquals (text: string, start: number, end: number): number {
     let depth = 0
     let i = start
@@ -984,12 +1023,12 @@ function findTopLevelAssignmentEquals (text: string, start: number, end: number)
             continue
         }
         if (ch === '%') {
-            i = Math.min(end, skipLineComment(text, i))
+            i = skipCommentAt(text, i, end)
             continue
         }
         if (text.startsWith('...', i)) {
             const nl = skipLineComment(text, i + 3)
-            i = Math.min(end, nl + 1)
+            i = skipContinuationLines(text, Math.min(end, nl + 1), end)
             continue
         }
         if (ch === '(' || ch === '[' || ch === '{') {
@@ -1324,7 +1363,7 @@ function splitTopLevelMatrixRows (text: string, start: number, end: number): Tex
         }
         if (textStartsWithContinuation(text, i)) {
             const nl = skipLineComment(text, i + 3)
-            i = Math.min(end, nl + 1)
+            i = skipContinuationLines(text, Math.min(end, nl + 1), end)
             continue
         }
         if (ch === '(' || ch === '[' || ch === '{') {
@@ -1379,9 +1418,13 @@ function splitWhitespaceMatrixItems (text: string, start: number, end: number): 
             prevNonSpaceCh = ch
             continue
         }
+        if (ch === '%') {
+            i = skipCommentAt(text, i, end)
+            continue
+        }
         if (text.startsWith('...', i)) {
             const nl = skipLineComment(text, i + 3)
-            i = Math.min(end, nl + 1)
+            i = skipContinuationLines(text, Math.min(end, nl + 1), end)
             continue
         }
         if (ch === '(' || ch === '[' || ch === '{') {
@@ -1860,7 +1903,7 @@ function parsePostfixChainFromAtom (
         }
 
         // Parenthesized call or indexing `(...)` or cell indexing `{...}`
-        if ((ch === '(' || ch === '{') && ws.offset === cur) {
+        if (ch === '(' || ch === '{') {
             const closeOff = skipBalancedDelimited(text, ws.offset)
             if (closeOff < 0 || closeOff > endOffset) {
                 const range = ctx.sourceIndex.rangeFromOffsets(atomStartOffset, endOffset)
@@ -2426,11 +2469,11 @@ function parseExpression (
         }
         if (textStartsWithContinuation(ctx.text, i)) {
             const nl = skipLineComment(ctx.text, i + 3)
-            i = Math.min(trimmed.endOffset, nl + 1)
+            i = skipContinuationLines(ctx.text, Math.min(trimmed.endOffset, nl + 1), trimmed.endOffset)
             continue
         }
         if (ch === '%') {
-            i = Math.min(trimmed.endOffset, skipLineComment(ctx.text, i))
+            i = skipCommentAt(ctx.text, i, trimmed.endOffset)
             continue
         }
         if (ch === '"') {
@@ -2576,12 +2619,12 @@ function splitTopLevelShortCircuit (
             continue
         }
         if (ch === '%') {
-            i = Math.min(end, skipLineComment(text, i))
+            i = skipCommentAt(text, i, end)
             continue
         }
         if (textStartsWithContinuation(text, i)) {
             const nl = skipLineComment(text, i + 3)
-            i = Math.min(end, nl + 1)
+            i = skipContinuationLines(text, Math.min(end, nl + 1), end)
             continue
         }
         if (depth === 0 && ch === '@') {
@@ -3109,13 +3152,13 @@ function expandInlineBlockKeywords (
             const tail = trimCodeSpan(text, lead.endOffset, raw.endOffset)
             if (tail != null) {
                 const cId = readIdentifierAt(text, tail.startOffset)
-                if (cId != null && cId.endOffset === tail.endOffset) {
+                if (cId != null && !MATLAB_KEYWORDS.has(cId.name) && cId.endOffset === tail.endOffset) {
                     out.push(raw)
                     return
                 }
                 const afterId = cId != null ? trimCodeSpan(text, cId.endOffset, tail.endOffset) : null
                 const afterCh = afterId != null ? text[afterId.startOffset] : ''
-                if (cId == null || (afterId != null && !IDENT_START_RE.test(afterCh))) {
+                if (cId == null || MATLAB_KEYWORDS.has(cId.name) || (afterId != null && !IDENT_START_RE.test(afterCh))) {
                     out.push({ startOffset: raw.startOffset, endOffset: lead.endOffset })
                     pushWithSplit({ startOffset: tail.startOffset, endOffset: tail.endOffset }, depth + 1)
                     return
@@ -4336,6 +4379,7 @@ function collapseCanonicalStructMerges (
                     !ctx.outputParams.has(idx) &&
                     !ctx.nestedMutatedVars.has(idx) &&
                     !ctx.persistentVars.has(matchedDst) &&
+                    !ctx.globalVars.has(matchedDst) &&
                     !ctx.nestedMutatedVars.has(matchedDst)
                 ) {
                     const afterPair = suffixMentionIndex.following(last, followingMentions)

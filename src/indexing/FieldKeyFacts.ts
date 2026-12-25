@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { FieldSelectorDomains } from './FieldSelectorDomains'
+import { FieldSelectorDomains, mayExpandAsCslArg } from './FieldSelectorDomains'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { CacheTupleFacts } from './CacheTuple'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
@@ -72,7 +72,11 @@ export class FieldKeyFacts {
     }
 
     canBindSlots (sc: BoundScopeFieldIR): boolean {
-        return sc.hasVarargin && !this.hasDynamicFeval && !this.escapedHandles.has(sc.scopeKey) && this.rest.get(sc.scopeKey)?.has(0) !== true
+        return sc.hasVarargin && !sc.hasSelfWorkspaceMutation && !sc.hasCallerWorkspaceMutation && !this.hasDynamicFeval && !this.escapedHandles.has(sc.scopeKey) && this.rest.get(sc.scopeKey)?.has(0) !== true
+    }
+
+    isScopeOpenToIndirectCalls (scopeKey: string): boolean {
+        return this.hasDynamicFeval || this.escapedHandles.has(scopeKey)
     }
 
     fields (sc: BoundScopeFieldIR, name: string): Names | undefined {
@@ -82,7 +86,7 @@ export class FieldKeyFacts {
     /** A persistent dictionary can hold arbitrary values even when all of its
      * top-level names are fixed by the indexed writes. */
     private persistentFields (sc: BoundScopeFieldIR, name: string): Names | undefined {
-        if (sc.nestedMutatedVars.has(name) || sc.hasCallerWorkspaceMutation) return undefined
+        if (sc.nestedMutatedVars.has(name) || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation) return undefined
         const keys = new Set<string>()
         let initialized = false
         const unknownWrite = (stmts: readonly FieldStmt[]): boolean => stmts.some(stmt => {
@@ -118,7 +122,7 @@ export class FieldKeyFacts {
     /** Bound an unlinked selector by its workspace call sites. Do not
      * substitute this union into the body of a particular invocation. */
     argumentNames (sc: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
-        if (expr.kind !== 'var' || sc.hasCallerWorkspaceMutation || this.hasDynamicFeval || this.escapedHandles.has(sc.scopeKey)) return
+        if (expr.kind !== 'var' || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation || this.hasDynamicFeval || this.escapedHandles.has(sc.scopeKey)) return
         const names = this.argumentsByKey.get(sc.scopeKey)?.get(expr.name)
         if (names == null) return
         const changed = new Set<string>()
@@ -130,7 +134,7 @@ export class FieldKeyFacts {
      * supplies a literal member and the callee leaves the input intact. */
     selector (sc: BoundScopeFieldIR, expr: FieldExpr): Names | undefined {
         const known = this.selections.get(expr)
-        if (known != null || expr.kind !== 'dotted_access' || expr.path.length !== 1 || sc.hasCallerWorkspaceMutation ||
+        if (known != null || expr.kind !== 'dotted_access' || expr.path.length !== 1 || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation ||
             this.hasDynamicFeval || this.escapedHandles.has(sc.scopeKey)) return known
         const index = sc.inputParams.indexOf(expr.rootName)
         if (index < 0 || !isTrackableLocalVar(sc, expr.rootName)) return
@@ -153,11 +157,15 @@ export class FieldKeyFacts {
             if (seen && previous == null) continue
             const choices = new Map<string, Set<string>>()
             if (record?.kind === 'struct_literal' && record.operands.every(op => op.knownKey != null) &&
-                !args.slice(0, index).some(a => a.kind === 'indexed_access' && a.indexKind === 'brace')) {
+                !args.slice(0, index).some(a => mayExpandAsCslArg(a, locals))) {
                 for (const op of record.operands) {
                     const field = op.knownKey?.key
+                    if (field == null) continue
                     const names = op.valueExpr == null ? undefined : this.get(op.valueExpr) ?? this.selections.get(op.valueExpr)
-                    if (field == null || names == null || op.valueWrapper !== 'direct' || (seen && previous?.has(field) !== true)) continue
+                    if (names == null || op.valueWrapper !== 'direct' || (seen && previous?.has(field) !== true)) {
+                        choices.delete(field)
+                        continue
+                    }
                     choices.set(field, new Set([...(previous?.get(field) ?? []), ...names]))
                 }
             }
@@ -170,7 +178,7 @@ export class FieldKeyFacts {
      * Link the check to each supplying call. A union would attribute one
      * record's optional fields to every other record using the helper. */
     private membershipCheck (sc: BoundScopeFieldIR): FieldExpr | undefined {
-        if (sc.isPrimaryFunction || sc.isClassMethod || sc.isScriptGlobal || sc.hasCallerWorkspaceMutation ||
+        if (sc.isPrimaryFunction || sc.isClassMethod || sc.isScriptGlobal || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation ||
             sc.outputParams.length !== 0) return
         const [value, required, optional] = sc.inputParams
         if (sc.statements.length === 3) {
@@ -221,7 +229,7 @@ export class FieldKeyFacts {
         // Resolve a named list at this call. Branch and indexed mutations
         // invalidate the reaching definition in visitBlock.
         const resolveList = (expr: FieldExpr | undefined): FieldExpr | undefined =>
-            expr?.kind === 'var' && isTrackableLocalVar(scope, expr.name) && !scope.hasCallerWorkspaceMutation
+            expr?.kind === 'var' && isTrackableLocalVar(scope, expr.name) && !scope.hasSelfWorkspaceMutation && !scope.hasCallerWorkspaceMutation
                 ? locals.get(expr.name)
                 : expr
         const value = call.args[0]
@@ -237,7 +245,7 @@ export class FieldKeyFacts {
         check.calls.set(call, [...new Set([...must, ...may])])
     }
 
-    private recordArguments (callee: BoundScopeFieldIR, args: readonly FieldExpr[]): void {
+    private recordArguments (callee: BoundScopeFieldIR, args: readonly FieldExpr[], locals: ReadonlyMap<string, FieldExpr>): void {
         for (const index of callee.keyParamIndices) {
             const param = callee.inputParams[index]
             const arg = args[index]
@@ -245,7 +253,7 @@ export class FieldKeyFacts {
             const slots = this.argumentsByKey.get(callee.scopeKey) ?? new Map<string, Set<string> | null>()
             this.argumentsByKey.set(callee.scopeKey, slots)
             const names = this.get(arg) ?? this.selections.get(arg)
-            if (names == null || args.slice(0, index).some(a => a.kind === 'indexed_access' && a.indexKind === 'brace')) slots.set(param, null)
+            if (names == null || args.slice(0, index).some(a => mayExpandAsCslArg(a, locals))) slots.set(param, null)
             else if (slots.get(param) !== null) slots.set(param, new Set([...(slots.get(param) ?? []), ...names]))
         }
         if (!callee.hasVarargin) return
@@ -258,7 +266,7 @@ export class FieldKeyFacts {
         }
         for (let i = 0; i < args.length; i++) {
             const arg = args[i]
-            if (arg.kind === 'indexed_access' && arg.indexKind === 'brace' && arg.indexExprs.some(index => index.kind !== 'literal')) {
+            if (mayExpandAsCslArg(arg, locals)) {
                 // A comma-separated list can shift every subsequent argument.
                 slots.set(0, null)
                 break
@@ -309,10 +317,10 @@ export class FieldKeyFacts {
                     key.kind !== 'indexed_access' || key.indexKind !== 'brace' || key.base.kind !== 'var' ||
                     key.base.name !== stmt.lhs.name || key.trailingSegments.length > 0 ||
                     key.indexExprs.length !== 1 || key.indexExprs[0].kind !== 'var' ||
-                    key.indexExprs[0].name !== next.loopVar || sc.hasCallerWorkspaceMutation) return
+                    key.indexExprs[0].name !== next.loopVar || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation) return
                 const fn = this.calls.getBound(sc, call.calleeName)
                 if (typeof fn !== 'object' || fn.isPrimaryFunction || fn.isClassMethod || fn.inputParams.length !== 2 ||
-                    fn.hasCallerWorkspaceMutation || fn.statements.length !== 1 || !this.domains.onlyCall(fn, call)) return
+                    fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || fn.statements.length !== 1 || !this.domains.onlyCall(fn, call)) return
                 const guard = fn.statements[0]
                 const test = guard.kind === 'branch' && guard.branchKind === 'if' ? guard.branches[0]?.condExpr : undefined
                 const read = test?.kind === 'unary_not' && test.operand.kind === 'call' &&
@@ -354,7 +362,7 @@ export class FieldKeyFacts {
                 key.base.name !== stmt.lhs.name || key.trailingSegments.length !== 0) return
             const written = new Set<string>()
             collectWrittenVarsInStmts(first.body, written)
-            if (written.has(key.base.name) || written.has(read.base.name) || sc.hasCallerWorkspaceMutation) return
+            if (written.has(key.base.name) || written.has(read.base.name) || sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation) return
             this.excluded.set(fields, keys)
             this.excluded.set(read, keys)
         }
@@ -390,7 +398,7 @@ export class FieldKeyFacts {
                     const target = this.calls.getBound(sc, expr.calleeName)
                     if (collect && typeof target === 'object') {
                         this.recordCheck(sc, target, expr, locals)
-                        this.recordArguments(target, expr.args)
+                        this.recordArguments(target, expr.args, locals)
                         this.recordMembers(target, expr.args, locals)
                     } else if (collect && expr.calleeName === 'feval' && !this.calls.isBuiltinShadowedInWorkspace(sc, 'feval')) {
                         const first = expr.args[0]
@@ -400,7 +408,7 @@ export class FieldKeyFacts {
                             if (typeof fn === 'object') {
                                 const syntheticCall = { ...expr, calleeName: targetName, args: expr.args.slice(1) }
                                 this.recordCheck(sc, fn, syntheticCall, locals)
-                                this.recordArguments(fn, syntheticCall.args)
+                                this.recordArguments(fn, syntheticCall.args, locals)
                                 this.recordMembers(fn, syntheticCall.args, locals)
                             }
                         } else {
@@ -410,7 +418,7 @@ export class FieldKeyFacts {
                         const fn = this.calls.getBound(sc, expr.capturedCall.calleeName)
                         if (typeof fn === 'object') {
                             this.recordCheck(sc, fn, expr.capturedCall, locals)
-                            this.recordArguments(fn, expr.capturedCall.args)
+                            this.recordArguments(fn, expr.capturedCall.args, locals)
                             this.recordMembers(fn, expr.capturedCall.args, locals)
                         }
                     }
@@ -441,7 +449,7 @@ export class FieldKeyFacts {
                                 rawText: expr.rawText
                             }
                             this.recordCheck(sc, indirect, syntheticCall, locals)
-                            this.recordArguments(indirect, expr.indexExprs)
+                            this.recordArguments(indirect, expr.indexExprs, locals)
                             this.recordMembers(indirect, expr.indexExprs, locals)
                         }
                     }

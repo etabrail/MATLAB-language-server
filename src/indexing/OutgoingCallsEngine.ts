@@ -603,7 +603,8 @@ function analyzeCallerVariableProvenance (
         }
     }
 
-    // 3. Check struct-introspection calls (`isfield(v, ...)`, `isstruct(v)`, `rmfield(v, ...)`, etc.)
+    // 3. Check struct-introspection calls (`isfield(v, ...)`, `rmfield(v, ...)`, etc.),
+    //    skipping negated `~isfield(v, ...)` checks which can be true for non-struct objects.
     for (const fnName of STRUCT_PROVENANCE_FUNCTIONS) {
         const refInfo = scope.functionOrUnboundReferences.get(fnName)
         if (refInfo == null) {
@@ -612,6 +613,15 @@ function analyzeCallerVariableProvenance (
         for (const ref of refInfo.references) {
             if (!isOwnedRange(ref.range) || ref.components.length !== 1) {
                 continue
+            }
+            if (fnName === 'isfield' && sourceIndex != null) {
+                let prevIdx = sourceIndex.positionToOffset(ref.range.start) - 1
+                while (prevIdx >= 0 && (sourceIndex.text[prevIdx] === ' ' || sourceIndex.text[prevIdx] === '\t')) {
+                    prevIdx--
+                }
+                if (prevIdx >= 0 && sourceIndex.text[prevIdx] === '~') {
+                    continue
+                }
             }
             if (ref.firstArgIdName != null && ref.firstArgIdName.length > 0) {
                 knownStructVars.add(ref.firstArgIdName)
@@ -768,24 +778,76 @@ function extractArgumentsBlockCalls (
     for (const block of scope.argumentsBlocks) {
         const blockStart = sourceIndex.positionToOffset(block.start)
         const blockEnd = sourceIndex.positionToOffset(block.end)
-        // Skip opening `arguments ...` header line
-        const firstNl = text.indexOf('\n', blockStart)
-        if (firstNl < 0 || firstNl >= blockEnd) {
-            continue
+        // Advance past opening `arguments` keyword and optional `(...)` attribute list
+        // so single-line `arguments; x (1,1) {validator} = makeDefault(); end` blocks are scanned.
+        let cursor = blockStart
+        while (cursor < blockEnd && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r' || text[cursor] === '\n')) {
+            cursor++
         }
-        let cursor = firstNl + 1
-        while (cursor < blockEnd) {
+        if (text.slice(cursor, cursor + 9) === 'arguments' && (cursor + 9 >= blockEnd || !IDENT_CONT_RE.test(text[cursor + 9]))) {
+            cursor += 9
+        }
+        const skipHeaderWsAndCont = (pos: number): number => {
+            let p = pos
+            while (p < blockEnd) {
+                if (text[p] === ' ' || text[p] === '\t') {
+                    p++
+                } else if (text.startsWith('...', p)) {
+                    const nl = text.indexOf('\n', p + 3)
+                    p = nl < 0 ? blockEnd : nl + 1
+                } else {
+                    break
+                }
+            }
+            return p
+        }
+        cursor = skipHeaderWsAndCont(cursor)
+        if (cursor < blockEnd && text[cursor] === '(') {
+            let depth = 0
+            while (cursor < blockEnd) {
+                if (text[cursor] === '(') {
+                    depth++
+                } else if (text[cursor] === ')') {
+                    depth--
+                    if (depth === 0) {
+                        cursor++
+                        break
+                    }
+                }
+                cursor++
+            }
+            cursor = skipHeaderWsAndCont(cursor)
+        }
+        if (cursor < blockEnd && (text[cursor] === ';' || text[cursor] === ',')) {
+            cursor++
+        } else if (cursor < blockEnd && text[cursor] === '%') {
+            const nl = text.indexOf('\n', cursor)
+            cursor = nl < 0 ? blockEnd : nl + 1
+        }
+        // Trim trailing `end` keyword of the arguments block so single-line blocks terminate cleanly
+        let effectiveBlockEnd = blockEnd
+        while (effectiveBlockEnd > cursor && (text[effectiveBlockEnd - 1] === ' ' || text[effectiveBlockEnd - 1] === '\t' || text[effectiveBlockEnd - 1] === '\r' || text[effectiveBlockEnd - 1] === '\n' || text[effectiveBlockEnd - 1] === ';')) {
+            effectiveBlockEnd--
+        }
+        if (
+            effectiveBlockEnd - 3 >= cursor &&
+            text.slice(effectiveBlockEnd - 3, effectiveBlockEnd) === 'end' &&
+            (effectiveBlockEnd - 4 < cursor || !IDENT_CONT_RE.test(text[effectiveBlockEnd - 4]))
+        ) {
+            effectiveBlockEnd -= 3
+        }
+        while (cursor < effectiveBlockEnd) {
             // Collect one logical statement (joining `...` continuations, stopping at `\n` or `;`)
             let stmtStart = cursor
-            while (stmtStart < blockEnd && (text[stmtStart] === ' ' || text[stmtStart] === '\t' || text[stmtStart] === '\r' || text[stmtStart] === '\n')) {
+            while (stmtStart < effectiveBlockEnd && (text[stmtStart] === ' ' || text[stmtStart] === '\t' || text[stmtStart] === '\r' || text[stmtStart] === '\n')) {
                 stmtStart++
             }
-            if (stmtStart >= blockEnd) {
+            if (stmtStart >= effectiveBlockEnd) {
                 break
             }
             if (text[stmtStart] === '%') {
                 const nl = text.indexOf('\n', stmtStart)
-                cursor = nl < 0 ? blockEnd : nl + 1
+                cursor = nl < 0 ? effectiveBlockEnd : nl + 1
                 continue
             }
             let stmtEnd = stmtStart
@@ -794,11 +856,11 @@ function extractArgumentsBlockCalls (
             let bracketDepth = 0
             let inSingle = false
             let inDouble = false
-            while (stmtEnd < blockEnd) {
+            while (stmtEnd < effectiveBlockEnd) {
                 const ch = text[stmtEnd]
                 if (inDouble) {
                     if (ch === '"') {
-                        if (stmtEnd + 1 < blockEnd && text[stmtEnd + 1] === '"') {
+                        if (stmtEnd + 1 < effectiveBlockEnd && text[stmtEnd + 1] === '"') {
                             stmtEnd += 2
                             continue
                         }
@@ -809,7 +871,7 @@ function extractArgumentsBlockCalls (
                 }
                 if (inSingle) {
                     if (ch === '\'') {
-                        if (stmtEnd + 1 < blockEnd && text[stmtEnd + 1] === '\'') {
+                        if (stmtEnd + 1 < effectiveBlockEnd && text[stmtEnd + 1] === '\'') {
                             stmtEnd += 2
                             continue
                         }
@@ -833,12 +895,12 @@ function extractArgumentsBlockCalls (
                 }
                 if (text.startsWith('...', stmtEnd)) {
                     const nl = text.indexOf('\n', stmtEnd + 3)
-                    stmtEnd = nl < 0 ? blockEnd : Math.min(blockEnd, nl + 1)
+                    stmtEnd = nl < 0 ? effectiveBlockEnd : Math.min(effectiveBlockEnd, nl + 1)
                     continue
                 }
                 if (ch === '%') {
                     const nl = text.indexOf('\n', stmtEnd)
-                    stmtEnd = nl < 0 ? blockEnd : nl
+                    stmtEnd = nl < 0 ? effectiveBlockEnd : Math.min(effectiveBlockEnd, nl)
                     break
                 }
                 if (ch === '{') braceDepth++

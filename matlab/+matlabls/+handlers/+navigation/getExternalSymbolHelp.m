@@ -189,7 +189,7 @@ function fsPath = extractFilesystemPathFromWhich (whichOut)
     end
 
     % Strip trailing `  % ClassName method` comment suffix emitted by `which Class.method`
-    pctIdx = strfind(whichOut, '%');
+    pctIdx = regexp(whichOut, '\s+%\s', 'once');
     candidate = whichOut;
     if ~isempty(pctIdx)
         candidate = strtrim(whichOut(1:pctIdx(1) - 1));
@@ -329,7 +329,7 @@ function helpTxt = readHelpBlockFromMatlabFile (fsPathChar)
     % contiguous pre-declaration help immediately above the header, and supports scripts, atomic
     % nested `%{ ... %}` blocks, and `Copyright` termination.
     helpTxt = '';
-    if ~isfile(fsPathChar)
+    if ~isfile(fsPathChar) || ~endsWith(lower(fsPathChar), '.m')
         return;
     end
     rawSrc = readUtf8FileWithoutBom(fsPathChar);

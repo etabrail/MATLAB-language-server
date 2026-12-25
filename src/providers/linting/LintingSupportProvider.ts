@@ -548,7 +548,8 @@ class LintingSupportProvider {
                 message: `Failed to read configuration for linting: ${String(err)}`
             }
         }
-        if (analysisLimit > 0 && code.length > analysisLimit) {
+        const codeWithoutBom = code.startsWith('\uFEFF') ? code.slice(1) : code
+        if (analysisLimit > 0 && codeWithoutBom.length > analysisLimit) {
             return { status: 'skipped_size_limit', analysisLimit }
         }
 
@@ -566,10 +567,10 @@ class LintingSupportProvider {
         let rawResult: RawLintResult
         if (isMatlabAvailable) {
             // Use MATLAB-based linting for unsaved-buffer support, richer results, and fixes
-            rawResult = await this.getLintResultsFromMatlab(code, fileName)
+            rawResult = await this.getLintResultsFromMatlab(codeWithoutBom, fileName)
         } else if (FileNameUtils.isMFile(uri)) {
             // Disconnected fallback: mlint executable analyzes the saved file on disk
-            rawResult = await this.getLintResultsFromExecutable(uri, fileName, code)
+            rawResult = await this.getLintResultsFromExecutable(uri, fileName, codeWithoutBom)
         } else {
             rawResult = {
                 status: 'unavailable',

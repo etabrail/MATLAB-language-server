@@ -371,6 +371,7 @@ function executeIterativeLoop<TEnv, TValue> (
     let stoppedByReturn = false
     let bodyEntry = ops.cloneEnv(spec.preLoopEnv)
     let subsequentEntry: TEnv | null = null
+    const intermediateEnvs: TEnv[] = []
 
     ops.withUnspecializedLoopVars(() => {
         for (let lIter = 0; lIter < maxIters; lIter++) {
@@ -378,10 +379,12 @@ function executeIterativeLoop<TEnv, TValue> (
             const bodyConditional = (spec.certainEntry && lIter === 0) ? spec.incomingConditional : true
             const bodyStart = ops.cloneEnv(bodyEntry)
             spec.prepareBodyStart?.(bodyStart)
+            intermediateEnvs.push(bodyStart)
             const bodyRes = ops.execBody(spec.body, bodyStart, bodyConditional, spec.captureThrowPoints)
             spec.throwEnvs.push(...bodyRes.throwEnvs)
             spec.returnEnvs.push(...bodyRes.returnEnvs)
             loopBreakEnvs.push(...bodyRes.breakEnvs)
+            intermediateEnvs.push(...bodyRes.breakEnvs)
             if (bodyRes.hasNormalReturn) {
                 loopHadNormalReturn = true
             }
@@ -390,6 +393,7 @@ function executeIterativeLoop<TEnv, TValue> (
             if (bodyRes.canFallThrough) {
                 backEdges.push(bodyRes.env)
             }
+            intermediateEnvs.push(...backEdges)
             if (backEdges.length === 0) {
                 loopConverged = true
                 if (spec.certainEntry && lIter === 0 && loopBreakEnvs.length === 0) {
@@ -462,12 +466,13 @@ function executeIterativeLoop<TEnv, TValue> (
     if (outcome.canFallThrough) {
         affectedEnvs.push(outcome.env)
     }
-    if (affectedEnvs.length > 0) {
+    const nonConvergedEnvs: TEnv[] = [...affectedEnvs, ...intermediateEnvs]
+    if (nonConvergedEnvs.length > 0) {
         if (spec.forceSinglePass) {
-            ops.onUnrollBudgetExceeded(spec.preLoopEnv, affectedEnvs)
+            ops.onUnrollBudgetExceeded(spec.preLoopEnv, nonConvergedEnvs)
         }
         if (!loopConverged) {
-            ops.onNonConverged(spec.preLoopEnv, affectedEnvs)
+            ops.onNonConverged(spec.preLoopEnv, nonConvergedEnvs)
         }
     }
 

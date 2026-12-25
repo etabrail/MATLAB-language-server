@@ -111,10 +111,10 @@ export async function setLicensingInfo (req: Request, res: Response): Promise<vo
 
         await licensing.setLicensingInfo(jsonData);
 
-        if (licensing.error == null) {
-            // Start licensed MATLAB if there's no error related to licensing
+        if (licensing.error == null && licensing.isLicensed()) {
+            // Start licensed MATLAB once licensing is complete (for MHLM, after entitlement selection)
             matlabLifecycleManager?.eventEmitter.emit('StartLicensedMatlab');
-        } else {
+        } else if (licensing.error != null) {
             // When there is a licensing error, unset the matlabVersion in config
             // if it was sent by the front-end
             if ('matlabVersion' in jsonData) {
@@ -164,7 +164,7 @@ export async function updateEntitlement (req: Request, res: Response): Promise<v
         const entitlementId = req.body.entitlement_id;
 
         await licensing.updateUserSelectedEntitlementInfo(entitlementId);
-        if (licensing.error == null) {
+        if (licensing.error == null && licensing.isLicensed()) {
             // Start licensed MATLAB if there's no error related to licensing
             matlabLifecycleManager?.eventEmitter.emit('StartLicensedMatlab');
         }

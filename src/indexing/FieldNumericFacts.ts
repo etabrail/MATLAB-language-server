@@ -51,7 +51,7 @@ export class FieldNumericFacts {
     validatedMember (scope: BoundScopeFieldIR, call: FieldExpr): Extract<FieldExpr, { kind: 'var' }> | undefined {
         if (call.kind !== 'call' || call.args[0]?.kind !== 'struct_literal') return
         const fn = this.calls.getBound(scope, call.calleeName)
-        if (typeof fn !== 'object' || fn.hasCallerWorkspaceMutation || fn.inputParams[0] == null) return
+        if (typeof fn !== 'object' || fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || fn.inputParams[0] == null) return
         const input = fn.inputParams[0]
         const guard = fn.statements[fn.statements.length - 1]
         const forward = fn.statements[fn.statements.length - 2]
@@ -88,7 +88,7 @@ export class FieldNumericFacts {
         if (call.kind !== 'call' || call.args[0]?.kind !== 'var') return false
         const callee = this.calls.getBound(scope, call.calleeName)
         if (typeof callee !== 'object' || callee.inputParams[0] == null || seen.has(callee.scopeKey) ||
-            callee.hasCallerWorkspaceMutation) return false
+            callee.hasSelfWorkspaceMutation || callee.hasCallerWorkspaceMutation) return false
         seen.add(callee.scopeKey)
         // Optional defaults and reads from a separate bounds argument
         // leave the value that reaches the numeric guard unchanged.
@@ -125,7 +125,7 @@ export class FieldNumericFacts {
         if (memo != null) return memo
         const empty: Summary = { outputs: [], required: [] }
         this.summaries.set(sc.scopeKey, empty)
-        if (sc.hasCallerWorkspaceMutation) return empty
+        if (sc.hasSelfWorkspaceMutation || sc.hasCallerWorkspaceMutation) return empty
         const builtin = (name: string): boolean => this.calls.getBound(sc, name) === 'external' &&
             !this.calls.isBuiltinShadowedInWorkspace(sc, name)
         const exits: Array<Set<string>> = []
@@ -196,9 +196,10 @@ export class FieldNumericFacts {
                     for (const [i, lhs] of targets.entries()) {
                         const root = collectLhsRootVar(lhs)
                         if (root == null) continue
-                        // Parenthesis assignment preserves an existing numeric array.
+                        // Parenthesis assignment preserves an existing numeric array only when the RHS is also non-cell
+                        // (an empty numeric array like `[]` converts to cell upon `a(1:2) = {1, 2}`).
                         if (lhs.kind === 'indexed' && lhs.indexKind === 'paren' && lhs.staticPrefix.length === 0 &&
-                            lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && facts.has(root)) continue
+                            lhs.trailingStatic.length === 0 && !lhs.hasTrailingDynamic && facts.has(root) && outputs[i]) continue
                         forget(root)
                         if (lhs.kind === 'var' && outputs[i] && isTrackableLocalVar(sc, root)) facts.add(root)
                     }
