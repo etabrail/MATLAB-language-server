@@ -49,6 +49,7 @@ export async function raceWithCancellation<T> (
     // Re-check after subscribing in case cancellation flipped synchronously.
     if (token.isCancellationRequested) {
         disposable?.dispose()
+        cancelPromise.catch(() => undefined)
         promise.catch(() => undefined)
         throw makeRequestCancelledError()
     }

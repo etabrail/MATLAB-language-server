@@ -34,6 +34,7 @@ import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManage
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import MVM from '../../../src/mvm/impl/MVM'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
+import { raceWithCancellation } from '../../../src/indexing/FieldCancellation'
 import WorkspaceSymbolProvider from '../../../src/providers/navigation/WorkspaceSymbolProvider'
 import { canonicalFileKey } from '../../../src/utils/CanonicalUriUtils'
 
@@ -1320,5 +1321,21 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         rejectSlowIndex(new WorkspaceIndexTimeoutError('late timeout after cancel'))
         await new Promise<void>(resolve => setImmediate(resolve))
         cts.dispose()
+
+        // Synchronous cancellation inside onCancellationRequested must not leak an unhandled rejection on cancelPromise
+        let flipped = false
+        const syncFlipToken = {
+            get isCancellationRequested () { return flipped },
+            onCancellationRequested (listener: () => void) {
+                flipped = true
+                listener()
+                return { dispose: () => {} }
+            }
+        }
+        await assert.rejects(
+            async () => { await raceWithCancellation(new Promise(() => {}), syncFlipToken) },
+            (err: unknown) => err instanceof ResponseError && err.code === LSPErrorCodes.RequestCancelled
+        )
+        await new Promise<void>(resolve => setImmediate(resolve))
     })
 })

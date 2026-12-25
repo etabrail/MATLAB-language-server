@@ -103,15 +103,26 @@ async function startMatlabSession (
     environmentVariables: NodeJS.ProcessEnv,
     onSessionCreated?: (session: MatlabSession) => void
 ): Promise<MatlabSession> {
-    // eslint-disable-next-line no-async-promise-executor
-    return await new Promise<MatlabSession>(async (resolve, reject) => {
+    return await new Promise<MatlabSession>((resolve, reject) => {
+        let settled = false
+        const resolveOnce = (session: MatlabSession): void => {
+            if (settled) return
+            settled = true
+            resolve(session)
+        }
+        const rejectOnce = (err: unknown): void => {
+            if (settled) return
+            settled = true
+            reject(err)
+        }
+
         // Setup file watch for MATLAB starting
         const outFile = path.join(Logger.logDir, 'matlabls_conn.json')
         const matlabSession = new LocalMatlabSession()
         onSessionCreated?.(matlabSession as MatlabSession)
 
         if (!matlabSession.isActive()) {
-            reject(new Error('MATLAB startup cancelled'))
+            rejectOnce(new Error('MATLAB startup cancelled'))
             return
         }
 
@@ -122,128 +133,145 @@ async function startMatlabSession (
 
         matlabSession.eventEmitter.once('shutdown', () => {
             void watcher.close()
-            reject(new Error('MATLAB startup cancelled'))
+            rejectOnce(new Error('MATLAB startup cancelled'))
         })
 
         // This callback will be triggered when MATLAB has launched and writes the watched file.
-        watcher.on('add', async () => {
-            if (!matlabSession.isActive()) {
+        watcher.on('add', () => {
+            void (async () => {
+                try {
+                    if (!matlabSession.isActive()) {
+                        void watcher.close()
+                        return
+                    }
+                    Logger.log(`Started MATLAB (session ${matlabSession.sessionId})`)
+
+                    // First change detected - close watcher
+                    void watcher.close()
+
+                    // Read startup info from file
+                    const connectionInfo = await readStartupInfo(outFile)
+                    const { pid, release, port, certFile, sessionKey } = connectionInfo
+
+                    // If shutdown arrived while reading startup info, record the spawned MATLAB PID and abort immediately
+                    if (!matlabSession.isActive()) {
+                        matlabSession.recordMatlabPid(pid)
+                        await matlabSession.shutdownAndWait()
+                        void fsPromises.rm(outFile, { force: true })
+                        return
+                    }
+
+                    // Check if the launched MATLAB is supported. We do not abort the connection, as this may
+                    // be the user's desire and some functionality may work (although it is not guaranteed).
+                    checkIfMatlabDeprecated(release)
+
+                    // outFile is no longer needed - delete
+                    void fsPromises.rm(outFile, { force: true })
+
+                    await matlabSession.startConnection(port, certFile, pid, release)
+                    if (!matlabSession.isActive()) {
+                        await matlabSession.shutdownAndWait()
+                        rejectOnce(new Error('MATLAB startup cancelled'))
+                        return
+                    }
+                    LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTED)
+                    Logger.log(`MATLAB session ${matlabSession.sessionId} connected to ${release}`)
+                    reportTelemetryAction(Actions.StartMatlab, release)
+                    reportTelemetryAction(Actions.MatlabSessionKey, sessionKey)
+                    resolveOnce(matlabSession as MatlabSession)
+                } catch (reason: unknown) {
+                    Logger.error(`MATLAB session ${matlabSession.sessionId} failed to connect`)
+                    void watcher.close()
+                    void fsPromises.rm(outFile, { force: true })
+                    rejectOnce(reason)
+                    matlabSession.shutdown()
+                    reportTelemetryAction(Actions.StartMatlab, 'Failed to connect to MATLAB')
+                }
+            })()
+        })
+
+        void (async () => {
+            try {
+                // Get launch directory for MATLAB
+                const clientConnection = ClientConnection.getConnection()
+                let workspaceFolders: WorkspaceFolder[] | null = null
+                if (ClientCapabilitiesManager.hasWorkspaceFolders()) {
+                    workspaceFolders = await clientConnection.workspace.getWorkspaceFolders()
+                }
+
+                let launchDirectory: string | null = null
+                if (workspaceFolders != null && workspaceFolders.length > 0) {
+                    launchDirectory = normalizeFileSystemPath(workspaceFolders[0].uri)
+                }
+
+                // Launch MATLAB process
+                Logger.log('Launching MATLAB...')
+                const { command, args } = await getMatlabLaunchCommand(outFile, launchDirectory)
+                if (!matlabSession.isActive()) {
+                    void watcher.close()
+                    rejectOnce(new Error('MATLAB startup cancelled'))
+                    return
+                }
+                const envVars: NodeJS.ProcessEnv = {
+                    ...environmentVariables, // Environment variables that we want to pass to MATLAB
+                    ...getProxyEnvironmentVariables() // Proxy specific environment variables.
+                }
+
+                const matlabProcessInfo = MatlabCommunicationManager.launchNewMatlab(command, args, Logger.logDir, envVars)
+                if (matlabProcessInfo == null) {
+                    // Error occurred while spawning MATLAB process
+                    rejectOnce(new Error('Failed to launch local MATLAB'))
+                    matlabSession.shutdown('Error spawning MATLAB process')
+                    void watcher.close()
+
+                    Logger.error(`Error launching MATLAB with command: ${command}`)
+
+                    LifecycleNotificationHelper.didMatlabLaunchFail = true
+                    NotificationService.sendNotification(Notification.MatlabLaunchFailed)
+                    return
+                }
+
+                // Initialize the new session
+                const { matlabConnection, matlabProcess } = matlabProcessInfo
+                matlabSession.initialize(matlabConnection, matlabProcess)
+                if (!matlabSession.isActive()) {
+                    void watcher.close()
+                    await matlabSession.shutdownAndWait()
+                    return
+                }
+
+                // Handles additional errors with launching the MATLAB process
+                matlabProcess?.on('error', error => {
+                    rejectOnce(new Error('Error from MATLAB child process'))
+
+                    // Error occurred in child process
+                    matlabSession.shutdown('Error launching MATLAB')
+                    void watcher.close()
+
+                    Logger.error(`Error launching MATLAB: (${error.name}) ${error.message}`)
+                    if (error.stack != null) {
+                        Logger.error(`Error stack:\n${error.stack}`)
+                    }
+
+                    LifecycleNotificationHelper.didMatlabLaunchFail = true
+                    NotificationService.sendNotification(Notification.MatlabLaunchFailed)
+                })
+
+                // Handles the MATLAB process being terminated unexpectedly/externally.
+                // This could include the user killing the process.
+                matlabProcess.on('close', () => {
+                    // Close connection
+                    rejectOnce(new Error('MATLAB process terminated unexpectedly'))
+
+                    Logger.log(`MATLAB process (session ${matlabSession.sessionId}) terminated`)
+                    matlabSession.shutdown()
+                })
+            } catch (err: unknown) {
                 void watcher.close()
-                return
+                rejectOnce(err)
+                matlabSession.shutdown('Error launching MATLAB')
             }
-            Logger.log(`Started MATLAB (session ${matlabSession.sessionId})`)
-
-            // First change detected - close watcher
-            void watcher.close()
-
-            // Read startup info from file
-            const connectionInfo = await readStartupInfo(outFile)
-            const { pid, release, port, certFile, sessionKey } = connectionInfo
-
-            // If shutdown arrived while reading startup info, record the spawned MATLAB PID and abort immediately
-            if (!matlabSession.isActive()) {
-                matlabSession.recordMatlabPid(pid)
-                await matlabSession.shutdownAndWait()
-                void fsPromises.rm(outFile, { force: true })
-                return
-            }
-
-            // Check if the launched MATLAB is supported. We do not abort the connection, as this may
-            // be the user's desire and some functionality may work (althought it is not guaranteed).
-            checkIfMatlabDeprecated(release)
-
-            matlabSession.startConnection(port, certFile, pid, release).then(() => {
-                LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTED)
-                Logger.log(`MATLAB session ${matlabSession.sessionId} connected to ${release}`)
-                reportTelemetryAction(Actions.StartMatlab, release)
-                reportTelemetryAction(Actions.MatlabSessionKey, sessionKey)
-                resolve(matlabSession as MatlabSession)
-            }).catch(reason => {
-                Logger.error(`MATLAB session ${matlabSession.sessionId} failed to connect`)
-                matlabSession.shutdown()
-                reportTelemetryAction(Actions.StartMatlab, 'Failed to connect to MATLAB')
-                reject(reason)
-            })
-
-            // outFile is no longer needed - delete
-            void fsPromises.rm(outFile, { force: true })
-        })
-
-        // Get launch directory for MATLAB
-        const clientConnection = ClientConnection.getConnection()
-        let workspaceFolders: WorkspaceFolder[] | null = null
-        if (ClientCapabilitiesManager.hasWorkspaceFolders()) {
-            workspaceFolders = await clientConnection.workspace.getWorkspaceFolders()
-        }
-
-        let launchDirectory: string | null = null
-        if (workspaceFolders != null && workspaceFolders.length > 0) {
-            launchDirectory = normalizeFileSystemPath(workspaceFolders[0].uri)
-        }
-
-        // Launch MATLAB process
-        Logger.log('Launching MATLAB...')
-        const { command, args } = await getMatlabLaunchCommand(outFile, launchDirectory)
-        if (!matlabSession.isActive()) {
-            void watcher.close()
-            reject(new Error('MATLAB startup cancelled'))
-            return
-        }
-        const envVars: NodeJS.ProcessEnv = {
-            ...environmentVariables, // Environment variables that we want to to pass to MATLAB
-            ...getProxyEnvironmentVariables() // Proxy specific environment variables.
-        }
-
-        const matlabProcessInfo = MatlabCommunicationManager.launchNewMatlab(command, args, Logger.logDir, envVars)
-        if (matlabProcessInfo == null) {
-            // Error occurred while spawning MATLAB process
-            matlabSession.shutdown('Error spawning MATLAB process')
-            void watcher.close()
-
-            Logger.error(`Error launching MATLAB with command: ${command}`)
-
-            LifecycleNotificationHelper.didMatlabLaunchFail = true
-            NotificationService.sendNotification(Notification.MatlabLaunchFailed)
-
-            reject(new Error('Failed to launch local MATLAB'))
-            return
-        }
-
-        // Initialize the new session
-        const { matlabConnection, matlabProcess } = matlabProcessInfo
-        matlabSession.initialize(matlabConnection, matlabProcess)
-        if (!matlabSession.isActive()) {
-            void watcher.close()
-            await matlabSession.shutdownAndWait()
-            return
-        }
-
-        // Handles additional errors with launching the MATLAB process
-        matlabProcess?.on('error', error => {
-            reject(new Error('Error from MATLAB child process'))
-
-            // Error occurred in child process
-            matlabSession.shutdown('Error launching MATLAB')
-            void watcher.close()
-
-            Logger.error(`Error launching MATLAB: (${error.name}) ${error.message}`)
-            if (error.stack != null) {
-                Logger.error(`Error stack:\n${error.stack}`)
-            }
-
-            LifecycleNotificationHelper.didMatlabLaunchFail = true
-            NotificationService.sendNotification(Notification.MatlabLaunchFailed)
-        })
-
-        // Handles the MATLAB process being terminated unexpectedly/externally.
-        // This could include the user killing the process.
-        matlabProcess.on('close', () => {
-            // Close connection
-            reject(new Error('MATLAB process terminated unexpectedly'))
-
-            Logger.log(`MATLAB process (session ${matlabSession.sessionId}) terminated`)
-            matlabSession.shutdown()
-        })
+        })()
     })
 }
 

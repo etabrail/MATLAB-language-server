@@ -7,6 +7,8 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import sinon from 'sinon'
+import ClientConnection from '../../src/ClientConnection'
+import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesManager'
 import ConfigurationManager, { Argument } from '../../src/lifecycle/ConfigurationManager'
 import MatlabCommunicationManager, { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import LifecycleNotificationHelper from '../../src/lifecycle/LifecycleNotificationHelper'
@@ -233,5 +235,19 @@ describe('LocalMatlabSession & MatlabLifecycleManager bounded shutdown', () => {
         const active = await secondConnect
         assert.strictEqual(active.getConnection(), secondConn)
         assert.strictEqual(manager.hasEstablishedMatlabSession(), true)
+    })
+
+    it('rejects launchNewMatlab cleanly without hanging when launch setup throws mid-boot', async () => {
+        sinon.stub(ClientConnection, 'getConnection').returns({} as ReturnType<typeof ClientConnection.getConnection>)
+        sinon.stub(ClientCapabilitiesManager, 'hasWorkspaceFolders').returns(false)
+        const configStub = sinon.stub(ConfigurationManager, 'getConfiguration')
+        configStub.onFirstCall().resolves({ signIn: false } as Awaited<ReturnType<typeof ConfigurationManager.getConfiguration>>)
+        configStub.onSecondCall().rejects(new Error('Simulated launch configuration failure'))
+
+        const manager = new MatlabLifecycleManager()
+        const launchPromise = manager.connectToMatlab()
+        await assert.rejects(launchPromise, /Simulated launch configuration failure/)
+        assert.strictEqual(manager.isMatlabConnected(), false)
+        assert.strictEqual(manager.hasEstablishedMatlabSession(), false)
     })
 })
