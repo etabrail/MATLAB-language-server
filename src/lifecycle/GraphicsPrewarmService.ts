@@ -13,7 +13,11 @@ export default class GraphicsPrewarmService {
 
     constructor (private readonly mvm: MVM, private readonly configurationManager: ConfigurationManager) {
         // Listen to MATLAB state changes to trigger prewarm when ready
-        this.mvm.on(IMVM.Events.stateChange, state => this.handleMvmStateChange(state))
+        this.mvm.on(IMVM.Events.stateChange, state => {
+            void this.handleMvmStateChange(state).catch(err => {
+                Logger.error(`Error handling MVM state change in GraphicsPrewarmService: ${String(err)}`)
+            })
+        })
 
         // Listen to changes to the prewarmGraphics configuration
         this.configurationManager.addSettingCallback(
@@ -71,6 +75,11 @@ export default class GraphicsPrewarmService {
      * For MATLAB releases earlier than R2025a, this is a no-op.
      */
     private prewarmGraphics (): void {
+        const readyState: unknown = this.mvm.isReady()
+        if (readyState === false) {
+            return
+        }
+
         const matlabRelease = this.mvm.getMatlabRelease()
         if (matlabRelease == null || matlabRelease === '') {
             // Not currently connected to MATLAB or unable
@@ -80,7 +89,9 @@ export default class GraphicsPrewarmService {
 
         if (matlabRelease >= 'R2025a') {
             // This is only needed in R2025a and later
-            void this.mvm.feval('matlab.desktop.internal.webdesktop', 0, ['-hidden'])
+            void Promise.resolve(this.mvm.feval('matlab.desktop.internal.webdesktop', 0, ['-hidden'])).catch(err => {
+                Logger.error(`Error prewarming graphics: ${String(err)}`)
+            })
             Logger.log('Prewarming graphics')
         }
         this.hasPrewarmed = true

@@ -1,7 +1,17 @@
 // Copyright 2024-2026 The MathWorks, Inc.
 
+import Logger from '../logging/Logger'
 import NotificationService, { Notification } from '../notifications/NotificationService'
 import MVM, { IMVM, MatlabMVMConnectionState, EvalRequest, EvalResponse, FEvalRequest, FEvalResponse, BreakpointRequest, PromptState } from './impl/MVM'
+
+function formatMvmError (id: string, err: unknown): { error: { id: string, msg: string } } {
+    return {
+        error: {
+            id,
+            msg: err instanceof Error ? err.message : String(err ?? 'MVM request failed')
+        }
+    };
+}
 
 /**
  * Provides an interface for sending evals and fevals and listening to the results.
@@ -48,6 +58,12 @@ export default class MVMServer {
             this._notificationService.sendNotification(Notification.MVMEvalComplete, {
                 requestId
             } as EvalResponse)
+        }, (err: unknown) => {
+            Logger.error(`MVM eval request ${String(requestId)} failed: ${String(err)}`);
+            this._notificationService.sendNotification(Notification.MVMEvalComplete, {
+                requestId,
+                ...formatMvmError('matlabls:mvm:evalFailed', err)
+            } as EvalResponse);
         });
     }
 
@@ -60,6 +76,12 @@ export default class MVMServer {
             this._notificationService.sendNotification(Notification.MVMFevalComplete, {
                 requestId,
                 result
+            } as FEvalResponse);
+        }, (err: unknown) => {
+            Logger.error(`MVM feval request ${String(requestId)} failed: ${String(err)}`);
+            this._notificationService.sendNotification(Notification.MVMFevalComplete, {
+                requestId,
+                result: formatMvmError('matlabls:mvm:fevalFailed', err)
             } as FEvalResponse);
         });
     }
@@ -74,6 +96,12 @@ export default class MVMServer {
                 requestId,
                 result
             });
+        }, (err: unknown) => {
+            Logger.error(`MVM setBreakpoint request ${String(requestId)} failed: ${String(err)}`);
+            this._notificationService.sendNotification(Notification.MVMSetBreakpointComplete, {
+                requestId,
+                result: formatMvmError('matlabls:mvm:setBreakpointFailed', err)
+            });
         });
     }
 
@@ -86,6 +114,12 @@ export default class MVMServer {
             this._notificationService.sendNotification(Notification.MVMClearBreakpointComplete, {
                 requestId,
                 result
+            });
+        }, (err: unknown) => {
+            Logger.error(`MVM clearBreakpoint request ${String(requestId)} failed: ${String(err)}`);
+            this._notificationService.sendNotification(Notification.MVMClearBreakpointComplete, {
+                requestId,
+                result: formatMvmError('matlabls:mvm:clearBreakpointFailed', err)
             });
         });
     }

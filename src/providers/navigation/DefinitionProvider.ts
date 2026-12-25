@@ -1170,8 +1170,6 @@ class DefinitionProvider {
         const preR2019bOwnedScopes = releaseMode === 'unknown'
             ? collectOwnedScopes(codeInfo, sourceIndex, false)
             : null
-        let ownedScopes = primaryOwnedScopes
-        let enclosingCtx = primaryOwnedScopes[0]
 
         // Per-session memoization caches so multi-site consumers avoid redundant MVM/filesystem work
         const privateFileCache = new Map<string, string | null>()
@@ -1254,7 +1252,7 @@ class DefinitionProvider {
         // =====================================================================
         // Helper: Resolve a class name -> workspace_class | external_class | ambiguous | not_found
         // =====================================================================
-        const classResolutionDeps = {
+        const baseClassResolutionDeps = {
             fileInfoIndex: this.deps.fileInfoIndex,
             trackedView,
             pathResolver: this.deps.pathResolver,
@@ -1264,15 +1262,25 @@ class DefinitionProvider {
             isUriInWorkspace,
             ensureFileIndexed,
             resolvePrivateFile,
-            resolveExpressionFile,
-            inheritNestedImports
+            resolveExpressionFile
         }
+        const r2019bClassResolutionDeps = { ...baseClassResolutionDeps, inheritNestedImports: true }
+        const preR2019bClassResolutionDeps = { ...baseClassResolutionDeps, inheritNestedImports: false }
+        const getClassResolutionDeps = (useR2019bSemantics: boolean): typeof r2019bClassResolutionDeps =>
+            useR2019bSemantics ? r2019bClassResolutionDeps : preR2019bClassResolutionDeps
+
         const resolveClassByName = async (
             rawClassName: string,
             contextUri: string,
-            activeImports?: ActiveImportsSnapshot
+            activeImports?: ActiveImportsSnapshot,
+            useR2019bSemantics: boolean = inheritNestedImports
         ): Promise<ResolvedClassHandle> => {
-            return await resolveSharedClassByName(rawClassName, contextUri, activeImports, classResolutionDeps)
+            return await resolveSharedClassByName(
+                rawClassName,
+                contextUri,
+                activeImports,
+                getClassResolutionDeps(useR2019bSemantics)
+            )
         }
 
         // =====================================================================
@@ -1350,20 +1358,13 @@ class DefinitionProvider {
                 return (definingClassKey != null && ancestors.keys.has(definingClassKey)) ||
                     ancestors.names.has(definingClassQualifiedName)
             }
-            // Access = {?Friend1, ?Friend2}: defining class, listed friend classes, and subclasses of friend classes
-            if (ancestors.names.has(definingClassQualifiedName)) {
+            // Access = {?Friend1, ?Friend2}: grants access ONLY to the defining class and exact listed friend classes (not subclasses)
+            if (callerClassQualifiedName != null && callerClassQualifiedName === definingClassQualifiedName) {
                 return true
             }
             for (const friend of access.allowedClasses) {
-                if (ancestors.names.has(friend)) {
+                if (callerClassQualifiedName != null && friend === callerClassQualifiedName) {
                     return true
-                }
-                const friendShort = friend.split('.').pop()
-                if (friendShort != null && callerClassQualifiedName != null) {
-                    const callerShort = callerClassQualifiedName.split('.').pop()
-                    if (friend === callerClassQualifiedName || (!friend.includes('.') && friendShort === callerShort)) {
-                        return true
-                    }
                 }
             }
             return false
@@ -1522,184 +1523,275 @@ class DefinitionProvider {
         }
 
         // =====================================================================
-        // Helper: Upward Class Hierarchy Member Lookup (handles overrides, diamond, external)
+        // Helper: Collect strict ancestor keys/names of a class in O(V + E) for diamond dominance pruning
+        // =====================================================================
+        const collectTransitiveAncestorsOfClass = async (
+            cls: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>
+        ): Promise<{ keys: Set<string>, names: Set<string> }> => {
+            const keys = new Set<string>()
+            const names = new Set<string>()
+            const startKey = cls.kind === 'workspace_class' ? cls.canonicalKey : `ext:${cls.qualifiedName}`
+            const visited = new Set<string>([startKey])
+            const queue: Array<Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>> = [cls]
+
+            while (queue.length > 0) {
+                const cur = queue.shift() as Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>
+                if (cur.kind === 'external_class') {
+                    for (const sup of cur.metadata.transitiveSuperclasses) {
+                        names.add(sup)
+                    }
+                    continue
+                }
+                for (const baseRef of cur.classdefInfo.baseClasses) {
+                    const resolvedBase = await resolveClassByName(baseRef.name, cur.uri, undefined)
+                    if (resolvedBase.kind === 'workspace_class') {
+                        keys.add(resolvedBase.canonicalKey)
+                        names.add(resolvedBase.qualifiedName)
+                        if (!visited.has(resolvedBase.canonicalKey)) {
+                            visited.add(resolvedBase.canonicalKey)
+                            queue.push(resolvedBase)
+                        }
+                    } else if (resolvedBase.kind === 'external_class') {
+                        const extKey = `ext:${resolvedBase.qualifiedName}`
+                        keys.add(extKey)
+                        names.add(resolvedBase.qualifiedName)
+                        for (const sup of resolvedBase.metadata.transitiveSuperclasses) {
+                            names.add(sup)
+                        }
+                        if (!visited.has(extKey)) {
+                            visited.add(extKey)
+                            queue.push(resolvedBase)
+                        }
+                    }
+                }
+            }
+            return { keys, names }
+        }
+
+        // =====================================================================
+        // Helper: Upward Class Hierarchy Member Lookup (O(V + E) with cyclic-diamond & override handling)
         // =====================================================================
         const resolveMemberInClassHierarchy = async (
             startClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>,
             memberName: string,
-            visited: Set<string> = new Set(),
-            instanceDispatchOnly: boolean = false,
-            memo: Map<string, ResolvedMemberOutcome> = new Map(),
-            cycleState?: { hitCycle: boolean }
+            _unusedVisited: Set<string> = new Set(),
+            instanceDispatchOnly: boolean = false
         ): Promise<ResolvedMemberOutcome> => {
-            const visitKey = startClass.kind === 'workspace_class'
-                ? startClass.canonicalKey
-                : `ext:${startClass.qualifiedName}`
-            if (visited.has(visitKey)) {
-                if (cycleState != null) {
-                    cycleState.hitCycle = true
-                }
-                return { kind: 'not_found' }
-            }
-            const memoKey = `${visitKey}|${memberName}|${instanceDispatchOnly ? '1' : '0'}`
-            const cachedOutcome = memo.get(memoKey)
-            if (cachedOutcome != null) {
-                return cachedOutcome
-            }
-            visited.add(visitKey)
-            const localCycleState = { hitCycle: false }
-            const finish = (outcome: ResolvedMemberOutcome): ResolvedMemberOutcome => {
-                if (!localCycleState.hitCycle) {
-                    memo.set(memoKey, outcome)
-                } else if (cycleState != null) {
-                    cycleState.hitCycle = true
-                }
-                return outcome
-            }
-
-            if (startClass.kind === 'external_class') {
-                const meta = startClass.metadata
-                const buildExternalMemberOutcome = async (
-                    defining: string,
-                    memberKind: ExternalMetadataTargetKind
-                ): Promise<ResolvedMemberOutcome> => {
-                    const qualifiedName = `${defining}.${memberName}`
-                    const resolvedExt = await resolveExpressionFile(defining, canonicalUri)
-                    if (resolvedExt.status === 'resolved' && isUriInWorkspace(resolvedExt.uri)) {
-                        if (!FileNameUtils.isMFile(resolvedExt.fsPath)) {
-                            return {
-                                kind: 'unsupported',
-                                unsupportedCause: 'unverified_target',
-                                reason: `Workspace defining class "${defining}" resolves to non-.m file "${resolvedExt.fsPath}" which has no representable MATLAB source declaration.`
-                            }
-                        }
-                        const wsDefiningClass = await resolveClassByName(defining, canonicalUri, undefined)
-                        if (wsDefiningClass.kind === 'workspace_class') {
-                            return await resolveMemberInClassHierarchy(
-                                wsDefiningClass,
-                                memberName,
-                                new Set(visited),
-                                instanceDispatchOnly,
-                                memo,
-                                localCycleState
-                            )
-                        }
-                        return { kind: 'not_found' }
-                    }
-                    const isSameClass = defining === meta.name
-                    let extUri: string | undefined
-                    let extFsPath: string | undefined
-                    if (resolvedExt.status === 'resolved') {
-                        extUri = resolvedExt.uri
-                        extFsPath = resolvedExt.fsPath
-                    } else if (isSameClass && startClass.uri != null && !isUriInWorkspace(startClass.uri)) {
-                        extUri = startClass.uri
-                        extFsPath = startClass.fsPath
-                    }
-                    let locations: Location[] = []
-                    let finalUri = extUri
-                    if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
-                        const exact = await resolveExternalMFileLocation(extUri, extFsPath, memberName, true)
-                        locations = [exact.location]
-                        finalUri = exact.location.uri
-                    }
-                    const externalTarget = finalUri != null
-                        ? createFileExternalTarget(qualifiedName, memberKind, finalUri)
-                        : createMetadataExternalTarget(qualifiedName, memberKind)
-                    return {
-                        kind: 'external',
-                        externalTarget,
-                        locations,
-                        reason: `${memberKind === 'method' ? 'Method' : 'Property'} "${qualifiedName}" is declared in external MATLAB class "${defining}".`
-                    }
-                }
-
-                const extMethod = meta.methods.find(m => m.name === memberName)
-                if (extMethod != null) {
-                    const defining = extMethod.definingClass.length > 0 ? extMethod.definingClass : meta.name
-                    if (instanceDispatchOnly) {
-                        const definingShort = defining.split('.').pop()
-                        if (extMethod.isStatic || extMethod.name === definingShort) {
-                            return finish({ kind: 'not_found' })
-                        }
-                        if (!(await isAccessAllowedFromCaller(extMethod.access, null, defining))) {
-                            return finish({ kind: 'not_found' })
+            const buildExternalMemberOutcome = async (
+                extClass: Extract<ResolvedClassHandle, { kind: 'external_class' }>,
+                defining: string,
+                memberKind: ExternalMetadataTargetKind
+            ): Promise<{ kind: 'delegate_ws', wsClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' }> } | ResolvedMemberOutcome> => {
+                const meta = extClass.metadata
+                const qualifiedName = `${defining}.${memberName}`
+                const resolvedExt = await resolveExpressionFile(defining, canonicalUri)
+                if (resolvedExt.status === 'resolved' && isUriInWorkspace(resolvedExt.uri)) {
+                    if (!FileNameUtils.isMFile(resolvedExt.fsPath)) {
+                        return {
+                            kind: 'unsupported',
+                            unsupportedCause: 'unverified_target',
+                            reason: `Workspace defining class "${defining}" resolves to non-.m file "${resolvedExt.fsPath}" which has no representable MATLAB source declaration.`
                         }
                     }
-                    return finish(await buildExternalMemberOutcome(defining, 'method'))
-                }
-                if (!instanceDispatchOnly) {
-                    const extProp = meta.properties.find(p => p.name === memberName)
-                    if (extProp != null) {
-                        const defining = extProp.definingClass.length > 0 ? extProp.definingClass : meta.name
-                        return finish(await buildExternalMemberOutcome(defining, 'property'))
+                    const wsDefiningClass = await resolveClassByName(defining, canonicalUri, undefined)
+                    if (wsDefiningClass.kind === 'workspace_class') {
+                        return { kind: 'delegate_ws', wsClass: wsDefiningClass }
                     }
+                    return { kind: 'not_found' }
                 }
-                return finish({ kind: 'not_found' })
+                const isSameClass = defining === meta.name
+                let extUri: string | undefined
+                let extFsPath: string | undefined
+                if (resolvedExt.status === 'resolved') {
+                    extUri = resolvedExt.uri
+                    extFsPath = resolvedExt.fsPath
+                } else if (isSameClass && extClass.uri != null && !isUriInWorkspace(extClass.uri)) {
+                    extUri = extClass.uri
+                    extFsPath = extClass.fsPath
+                }
+                let locations: Location[] = []
+                let finalUri = extUri
+                if (extUri != null && extFsPath != null && FileNameUtils.isMFile(extFsPath)) {
+                    const exact = await resolveExternalMFileLocation(extUri, extFsPath, memberName, true)
+                    locations = [exact.location]
+                    finalUri = exact.location.uri
+                }
+                const externalTarget = finalUri != null
+                    ? createFileExternalTarget(qualifiedName, memberKind, finalUri)
+                    : createMetadataExternalTarget(qualifiedName, memberKind)
+                return {
+                    kind: 'external',
+                    externalTarget,
+                    locations,
+                    reason: `${memberKind === 'method' ? 'Method' : 'Property'} "${qualifiedName}" is declared in external MATLAB class "${defining}".`
+                }
             }
 
-            // Check defining class first (overrides win over superclasses)
-            const directLoc = await findDirectMemberInWorkspaceClass(startClass, memberName, instanceDispatchOnly)
-            if (directLoc != null) {
-                return finish({ kind: 'workspace', locations: [directLoc] })
+            interface WorkspaceMemberHit {
+                readonly kind: 'workspace'
+                readonly definingClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' }>
+                readonly loc: Location
+                readonly label: string
             }
+            interface ExternalMemberHit {
+                readonly kind: 'external'
+                readonly definingClass: Extract<ResolvedClassHandle, { kind: 'external_class' }>
+                readonly definingQualifiedName: string
+                readonly outcome: Extract<ResolvedMemberOutcome, { kind: 'external' }>
+            }
+            type MemberHit = WorkspaceMemberHit | ExternalMemberHit
 
-            // Walk upward through direct superclasses
-            const workspaceHits = new Map<string, { loc: Location, label: string }>()
-            const externalHits = new Map<string, Extract<ResolvedMemberOutcome, { kind: 'external' }>>()
+            const visited = new Set<string>()
+            const queue: Array<Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>> = [startClass]
+            const workspaceHits = new Map<string, WorkspaceMemberHit>()
+            const externalHits = new Map<string, ExternalMemberHit>()
             const ambiguousCodes = new Set<AmbiguityCode>()
             const ambiguousCandidates: DefinitionCandidateInfo[] = []
             let firstUnsupported: Extract<ResolvedMemberOutcome, { kind: 'unsupported' }> | undefined
 
-            for (const baseRef of startClass.classdefInfo.baseClasses) {
-                const resolvedBase = await resolveClassByName(baseRef.name, startClass.uri, undefined)
-                if (resolvedBase.kind === 'ambiguous') {
-                    for (const code of resolvedBase.ambiguityCodes) {
-                        ambiguousCodes.add(code)
+            while (queue.length > 0) {
+                const cur = queue.shift() as Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>
+                const visitKey = cur.kind === 'workspace_class' ? cur.canonicalKey : `ext:${cur.qualifiedName}`
+                if (visited.has(visitKey)) {
+                    continue
+                }
+                visited.add(visitKey)
+
+                if (cur.kind === 'external_class') {
+                    const meta = cur.metadata
+                    const extMethod = meta.methods.find(m => m.name === memberName)
+                    if (extMethod != null) {
+                        const defining = extMethod.definingClass.length > 0 ? extMethod.definingClass : meta.name
+                        if (instanceDispatchOnly) {
+                            const definingShort = defining.split('.').pop()
+                            if (extMethod.isStatic || extMethod.name === definingShort) {
+                                continue
+                            }
+                            if (!(await isAccessAllowedFromCaller(extMethod.access, null, defining))) {
+                                continue
+                            }
+                        }
+                        const extOutcome = await buildExternalMemberOutcome(cur, defining, 'method')
+                        if (extOutcome.kind === 'delegate_ws') {
+                            if (!visited.has(extOutcome.wsClass.canonicalKey)) {
+                                queue.push(extOutcome.wsClass)
+                            }
+                        } else if (extOutcome.kind === 'external') {
+                            const k = externalTargetKey(extOutcome.externalTarget)
+                            if (!externalHits.has(k)) {
+                                externalHits.set(k, {
+                                    kind: 'external',
+                                    definingClass: cur,
+                                    definingQualifiedName: defining,
+                                    outcome: extOutcome
+                                })
+                            }
+                        } else if (extOutcome.kind === 'unsupported' && firstUnsupported == null) {
+                            firstUnsupported = extOutcome
+                        }
+                        continue
                     }
-                    ambiguousCandidates.push(...resolvedBase.candidates)
-                    continue
-                }
-                if (resolvedBase.kind === 'not_found' || resolvedBase.kind === 'primitive_type') {
-                    continue
-                }
-                const subRes = await resolveMemberInClassHierarchy(
-                    resolvedBase,
-                    memberName,
-                    new Set(visited),
-                    instanceDispatchOnly,
-                    memo,
-                    localCycleState
-                )
-                if (subRes.kind === 'workspace') {
-                    for (const loc of subRes.locations) {
-                        const k = `${canonicalFileKey(loc.uri)}|${loc.range.start.line}:${loc.range.start.character}`
-                        if (!workspaceHits.has(k)) {
-                            workspaceHits.set(k, { loc, label: `${resolvedBase.qualifiedName}.${memberName}` })
+                    if (!instanceDispatchOnly) {
+                        const extProp = meta.properties.find(p => p.name === memberName)
+                        if (extProp != null) {
+                            const defining = extProp.definingClass.length > 0 ? extProp.definingClass : meta.name
+                            const extOutcome = await buildExternalMemberOutcome(cur, defining, 'property')
+                            if (extOutcome.kind === 'delegate_ws') {
+                                if (!visited.has(extOutcome.wsClass.canonicalKey)) {
+                                    queue.push(extOutcome.wsClass)
+                                }
+                            } else if (extOutcome.kind === 'external') {
+                                const k = externalTargetKey(extOutcome.externalTarget)
+                                if (!externalHits.has(k)) {
+                                    externalHits.set(k, {
+                                        kind: 'external',
+                                        definingClass: cur,
+                                        definingQualifiedName: defining,
+                                        outcome: extOutcome
+                                    })
+                                }
+                            } else if (extOutcome.kind === 'unsupported' && firstUnsupported == null) {
+                                firstUnsupported = extOutcome
+                            }
                         }
                     }
-                } else if (subRes.kind === 'external') {
-                    externalHits.set(externalTargetKey(subRes.externalTarget), subRes)
-                } else if (subRes.kind === 'ambiguous') {
-                    for (const code of subRes.ambiguityCodes) {
-                        ambiguousCodes.add(code)
+                    continue
+                }
+
+                // Check defining class first; overrides win over superclasses so do not walk past a defining class
+                const directLoc = await findDirectMemberInWorkspaceClass(cur, memberName, instanceDispatchOnly)
+                if (directLoc != null) {
+                    if (cur === startClass) {
+                        return { kind: 'workspace', locations: [directLoc] }
                     }
-                    ambiguousCandidates.push(...subRes.candidates)
-                } else if (subRes.kind === 'unsupported' && firstUnsupported == null) {
-                    firstUnsupported = subRes
+                    const k = `${canonicalFileKey(directLoc.uri)}|${directLoc.range.start.line}:${directLoc.range.start.character}`
+                    if (!workspaceHits.has(k)) {
+                        workspaceHits.set(k, {
+                            kind: 'workspace',
+                            definingClass: cur,
+                            loc: directLoc,
+                            label: `${cur.qualifiedName}.${memberName}`
+                        })
+                    }
+                    continue
+                }
+
+                for (const baseRef of cur.classdefInfo.baseClasses) {
+                    const resolvedBase = await resolveClassByName(baseRef.name, cur.uri, undefined)
+                    if (resolvedBase.kind === 'ambiguous') {
+                        for (const code of resolvedBase.ambiguityCodes) {
+                            ambiguousCodes.add(code)
+                        }
+                        ambiguousCandidates.push(...resolvedBase.candidates)
+                        continue
+                    }
+                    if (resolvedBase.kind === 'not_found' || resolvedBase.kind === 'primitive_type') {
+                        continue
+                    }
+                    const nextKey = resolvedBase.kind === 'workspace_class'
+                        ? resolvedBase.canonicalKey
+                        : `ext:${resolvedBase.qualifiedName}`
+                    if (!visited.has(nextKey)) {
+                        queue.push(resolvedBase)
+                    }
                 }
             }
 
-            const wsValues = Array.from(workspaceHits.values())
-            const extValues = Array.from(externalHits.values())
+            // Prune hits strictly dominated by a subclass override (handles diamond single-branch overrides
+            // while preserving true ambiguity in mutual inheritance cycles).
+            let survivingHits: MemberHit[] = [
+                ...Array.from(workspaceHits.values()),
+                ...Array.from(externalHits.values())
+            ]
+            if (survivingHits.length > 1) {
+                const ancestorsByHit = await Promise.all(
+                    survivingHits.map(async h => await collectTransitiveAncestorsOfClass(h.definingClass))
+                )
+                const reaches = (i: number, j: number): boolean => {
+                    const anc = ancestorsByHit[i]
+                    const target = survivingHits[j]
+                    if (target.kind === 'workspace') {
+                        return anc.keys.has(target.definingClass.canonicalKey) ||
+                            anc.names.has(target.definingClass.qualifiedName)
+                    }
+                    return anc.keys.has(`ext:${target.definingQualifiedName}`) ||
+                        anc.names.has(target.definingQualifiedName)
+                }
+                survivingHits = survivingHits.filter((_, j) =>
+                    !survivingHits.some((__, i) => i !== j && reaches(i, j) && !reaches(j, i))
+                )
+            }
+
+            const wsValues = survivingHits.filter((h): h is WorkspaceMemberHit => h.kind === 'workspace')
+            const extValues = survivingHits.filter((h): h is ExternalMemberHit => h.kind === 'external')
             const totalDistinct = wsValues.length + extValues.length
             const directCandidates: DefinitionCandidateInfo[] = totalDistinct > 1
                 ? [
                         ...wsValues.map((w): DefinitionCandidateInfo => ({ kind: 'local', label: w.label, uri: w.loc.uri, range: w.loc.range })),
                         ...extValues.map((e): DefinitionCandidateInfo => ({
                             kind: 'external',
-                            label: e.externalTarget.qualifiedName,
-                            externalTarget: e.externalTarget
+                            label: e.outcome.externalTarget.qualifiedName,
+                            externalTarget: e.outcome.externalTarget
                         }))
                     ]
                 : []
@@ -1708,105 +1800,126 @@ class DefinitionProvider {
                 ambiguousCodes.add('inherited_member')
             }
             if (ambiguousCodes.size > 0) {
-                return finish({
+                return {
                     kind: 'ambiguous',
                     ambiguityCodes: normalizeAmbiguityCodes([...ambiguousCodes]),
                     candidates: [...ambiguousCandidates, ...directCandidates]
-                })
+                }
             }
 
             if (wsValues.length === 1) {
-                return finish({ kind: 'workspace', locations: [wsValues[0].loc] })
+                return { kind: 'workspace', locations: [wsValues[0].loc] }
             }
             if (extValues.length === 1) {
-                return finish(extValues[0])
+                return extValues[0].outcome
             }
             if (firstUnsupported != null) {
-                return finish(firstUnsupported)
+                return firstUnsupported
             }
 
-            return finish({ kind: 'not_found' })
+            return { kind: 'not_found' }
         }
 
         // =====================================================================
-        // Helper: Resolve property declared type along a class hierarchy (for chained `a.b.c`)
+        // Helper: Resolve property declared type along a class hierarchy (O(V + E), cyclic-diamond safe)
         // =====================================================================
         const resolveTypedPropertyClass = async (
             ownerClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>,
-            propName: string,
-            visited: Set<string> = new Set(),
-            memo: Map<string, ResolvedClassHandle> = new Map(),
-            cycleState?: { hitCycle: boolean }
+            propName: string
         ): Promise<ResolvedClassHandle> => {
             if (ownerClass.kind !== 'workspace_class') {
                 return { kind: 'not_found' }
             }
-            if (visited.has(ownerClass.canonicalKey)) {
-                if (cycleState != null) {
-                    cycleState.hitCycle = true
-                }
-                return { kind: 'not_found' }
-            }
-            const memoKey = `${ownerClass.canonicalKey}|${propName}`
-            const cachedHit = memo.get(memoKey)
-            if (cachedHit != null) {
-                return cachedHit
-            }
-            visited.add(ownerClass.canonicalKey)
-            const localCycleState = { hitCycle: false }
-            const finish = (outcome: ResolvedClassHandle): ResolvedClassHandle => {
-                if (!localCycleState.hitCycle) {
-                    memo.set(memoKey, outcome)
-                } else if (cycleState != null) {
-                    cycleState.hitCycle = true
-                }
-                return outcome
+
+            interface TypedPropertyHit {
+                readonly definingClass: Extract<ResolvedClassHandle, { kind: 'workspace_class' }>
+                readonly propType: Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' | 'primitive_type' }> | null
             }
 
-            if (ownerClass.sourceIndex != null) {
-                const typedProps = parseTypedProperties(ownerClass.sourceIndex, ownerClass.classInfo)
-                const declaredType = typedProps.get(propName)
-                if (declaredType != null) {
-                    return finish(await resolveClassByName(declaredType, ownerClass.uri, undefined))
-                }
-            }
-
-            // If this class declares the property untyped, do not walk past it
-            if (ownerClass.classInfo.properties.has(propName)) {
-                return finish({ kind: 'not_found' })
-            }
-
-            const resolvedHits = new Map<string, Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' }>>()
+            const visited = new Set<string>()
+            const queue: Array<Extract<ResolvedClassHandle, { kind: 'workspace_class' }>> = [ownerClass]
+            const hits: TypedPropertyHit[] = []
             const ambiguousCodes = new Set<AmbiguityCode>()
             const ambiguousCandidates: DefinitionCandidateInfo[] = []
 
-            for (const baseRef of ownerClass.classdefInfo.baseClasses) {
-                const resolvedBase = await resolveClassByName(baseRef.name, ownerClass.uri, undefined)
-                if (resolvedBase.kind === 'ambiguous') {
-                    for (const code of resolvedBase.ambiguityCodes) {
-                        ambiguousCodes.add(code)
-                    }
-                    ambiguousCandidates.push(...resolvedBase.candidates)
+            while (queue.length > 0) {
+                const cur = queue.shift() as Extract<ResolvedClassHandle, { kind: 'workspace_class' }>
+                if (visited.has(cur.canonicalKey)) {
                     continue
                 }
-                if (resolvedBase.kind !== 'workspace_class') {
+                visited.add(cur.canonicalKey)
+
+                if (cur.sourceIndex != null) {
+                    const typedProps = parseTypedProperties(cur.sourceIndex, cur.classInfo)
+                    const declaredType = typedProps.get(propName)
+                    if (declaredType != null) {
+                        const resolvedType = await resolveClassByName(declaredType, cur.uri, undefined)
+                        if (cur === ownerClass) {
+                            return resolvedType
+                        }
+                        if (resolvedType.kind === 'ambiguous') {
+                            for (const code of resolvedType.ambiguityCodes) {
+                                ambiguousCodes.add(code)
+                            }
+                            ambiguousCandidates.push(...resolvedType.candidates)
+                        } else if (resolvedType.kind !== 'not_found') {
+                            hits.push({ definingClass: cur, propType: resolvedType })
+                        } else {
+                            hits.push({ definingClass: cur, propType: null })
+                        }
+                        continue
+                    }
+                }
+
+                // If this class declares the property untyped, record blocker and do not walk past it
+                if (cur.classInfo.properties.has(propName)) {
+                    if (cur === ownerClass) {
+                        return { kind: 'not_found' }
+                    }
+                    hits.push({ definingClass: cur, propType: null })
                     continue
                 }
-                const hit = await resolveTypedPropertyClass(resolvedBase, propName, new Set(visited), memo, localCycleState)
-                if (hit.kind === 'workspace_class') {
-                    if (!resolvedHits.has(hit.canonicalKey)) {
-                        resolvedHits.set(hit.canonicalKey, hit)
+
+                for (const baseRef of cur.classdefInfo.baseClasses) {
+                    const resolvedBase = await resolveClassByName(baseRef.name, cur.uri, undefined)
+                    if (resolvedBase.kind === 'ambiguous') {
+                        for (const code of resolvedBase.ambiguityCodes) {
+                            ambiguousCodes.add(code)
+                        }
+                        ambiguousCandidates.push(...resolvedBase.candidates)
+                        continue
                     }
-                } else if (hit.kind === 'external_class') {
-                    const extKey = `ext:${hit.qualifiedName}`
-                    if (!resolvedHits.has(extKey)) {
-                        resolvedHits.set(extKey, hit)
+                    if (resolvedBase.kind === 'workspace_class' && !visited.has(resolvedBase.canonicalKey)) {
+                        queue.push(resolvedBase)
                     }
-                } else if (hit.kind === 'ambiguous') {
-                    for (const code of hit.ambiguityCodes) {
-                        ambiguousCodes.add(code)
-                    }
-                    ambiguousCandidates.push(...hit.candidates)
+                }
+            }
+
+            let survivingHits = hits
+            if (survivingHits.length > 1) {
+                const ancestorsByHit = await Promise.all(
+                    survivingHits.map(async h => await collectTransitiveAncestorsOfClass(h.definingClass))
+                )
+                const reaches = (i: number, j: number): boolean =>
+                    ancestorsByHit[i].keys.has(survivingHits[j].definingClass.canonicalKey) ||
+                    ancestorsByHit[i].names.has(survivingHits[j].definingClass.qualifiedName)
+                survivingHits = survivingHits.filter((_, j) =>
+                    !survivingHits.some((__, i) => i !== j && reaches(i, j) && !reaches(j, i))
+                )
+            }
+
+            const resolvedHits = new Map<string, Extract<ResolvedClassHandle, { kind: 'workspace_class' | 'external_class' | 'primitive_type' }>>()
+            for (const h of survivingHits) {
+                if (h.propType == null) {
+                    continue
+                }
+                const key = h.propType.kind === 'workspace_class'
+                    ? h.propType.canonicalKey
+                    : h.propType.kind === 'external_class'
+                        ? `ext:${h.propType.qualifiedName}`
+                        : `prim:${h.propType.qualifiedName.toLowerCase()}`
+                if (!resolvedHits.has(key)) {
+                    resolvedHits.set(key, h.propType)
                 }
             }
 
@@ -1821,13 +1934,16 @@ class DefinitionProvider {
                             range: h.classdefInfo.declarationNameId.range
                         }
                     }
-                    return {
-                        kind: 'external',
-                        label: h.qualifiedName,
-                        externalTarget: h.uri != null && !isUriInWorkspace(h.uri)
-                            ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
-                            : createMetadataExternalTarget(h.qualifiedName, 'class')
+                    if (h.kind === 'external_class') {
+                        return {
+                            kind: 'external',
+                            label: h.qualifiedName,
+                            externalTarget: h.uri != null && !isUriInWorkspace(h.uri)
+                                ? createFileExternalTarget(h.qualifiedName, 'class', h.uri)
+                                : createMetadataExternalTarget(h.qualifiedName, 'class')
+                        }
                     }
+                    return { kind: 'label', label: h.qualifiedName }
                 })
                 : []
 
@@ -1835,16 +1951,16 @@ class DefinitionProvider {
                 ambiguousCodes.add('inherited_property_type')
             }
             if (ambiguousCodes.size > 0) {
-                return finish({
+                return {
                     kind: 'ambiguous',
                     ambiguityCodes: normalizeAmbiguityCodes([...ambiguousCodes]),
                     candidates: [...ambiguousCandidates, ...directCandidates]
-                })
+                }
             }
             if (distinctHits.length === 1) {
-                return finish(distinctHits[0])
+                return distinctHits[0]
             }
-            return finish({ kind: 'not_found' })
+            return { kind: 'not_found' }
         }
 
         // =====================================================================
@@ -1852,9 +1968,11 @@ class DefinitionProvider {
         // =====================================================================
         const resolveStaticReceiverClass = async (
             varName: string,
-            ctx: ScopedVisitContext
+            ctx: ScopedVisitContext,
+            activeOwnedScopes: ScopedVisitContext[],
+            useR2019bSemantics: boolean
         ): Promise<ResolvedClassHandle> => {
-            const modeTag = ownedScopes === preR2019bOwnedScopes ? 'pre' : 'cur'
+            const modeTag = useR2019bSemantics ? 'cur' : 'pre'
             const cacheKey = `${modeTag}\0${ctx.scopeKey}\0${varName}`
             const cached = staticReceiverCache.get(cacheKey)
             if (cached != null) {
@@ -1866,8 +1984,8 @@ class DefinitionProvider {
                 codeInfo,
                 canonicalUri,
                 sourceIndex,
-                ownedScopes,
-                classResolutionDeps
+                activeOwnedScopes,
+                getClassResolutionDeps(useR2019bSemantics)
             )
             staticReceiverCache.set(cacheKey, res)
             return res
@@ -1939,11 +2057,13 @@ class DefinitionProvider {
         const resolveVariableMemberChain = async (
             components: readonly NamedRange[],
             selectedIdx: number,
-            ctx: ScopedVisitContext
+            ctx: ScopedVisitContext,
+            activeOwnedScopes: ScopedVisitContext[],
+            useR2019bSemantics: boolean
         ): Promise<DefinitionWithStatusResult> => {
             const varName = components[0].name
             const exprText = components.slice(0, selectedIdx + 1).map(c => c.name).join('.')
-            const receiverClass = await resolveStaticReceiverClass(varName, ctx)
+            const receiverClass = await resolveStaticReceiverClass(varName, ctx, activeOwnedScopes, useR2019bSemantics)
 
             if (receiverClass.kind === 'ambiguous') {
                 return ambiguousDefinition(receiverClass.ambiguityCodes, receiverClass.candidates)
@@ -2484,6 +2604,7 @@ class DefinitionProvider {
             isFunctionHandle: boolean,
             firstArgIdName: string | undefined,
             ctxForMode: ScopedVisitContext,
+            activeOwnedScopes: ScopedVisitContext[],
             useR2019bSemantics: boolean
         ): Promise<DefinitionWithStatusResult> => {
             const leadingComp = components[0]
@@ -2536,7 +2657,7 @@ class DefinitionProvider {
                     }
 
                     const fileFn = codeInfo.globalScopeInfo.functionScopes.get(bareName)
-                    if (fileFn?.functionScopeInfo != null && !fileFn.isMethod) {
+                    if (fileFn?.functionScopeInfo != null && !fileFn.isMethod && !(fileFn.isPublic && codeInfo.package.length > 0)) {
                         return {
                             locations: [Location.create(toCanonicalFileUri(codeInfo.uri), fileFn.functionScopeInfo.declarationNameId.range)],
                             status: 'resolved'
@@ -2618,7 +2739,7 @@ class DefinitionProvider {
                     }
 
                     const fileFn = codeInfo.globalScopeInfo.functionScopes.get(bareName)
-                    if (fileFn?.functionScopeInfo != null && !fileFn.isMethod) {
+                    if (fileFn?.functionScopeInfo != null && !fileFn.isMethod && !(fileFn.isPublic && codeInfo.package.length > 0)) {
                         return {
                             locations: [Location.create(toCanonicalFileUri(codeInfo.uri), fileFn.functionScopeInfo.declarationNameId.range)],
                             status: 'resolved'
@@ -2634,7 +2755,7 @@ class DefinitionProvider {
 
                 // Step 7: Function-syntax object method call `method(obj, ...)`
                 if (!isFunctionHandle && firstArgIdName != null) {
-                    const firstArgClass = await resolveStaticReceiverClass(firstArgIdName, ctxForMode)
+                    const firstArgClass = await resolveStaticReceiverClass(firstArgIdName, ctxForMode, activeOwnedScopes, useR2019bSemantics)
                     if (firstArgClass.kind === 'ambiguous') {
                         return ambiguousDefinition(firstArgClass.ambiguityCodes, firstArgClass.candidates)
                     }
@@ -2688,8 +2809,7 @@ class DefinitionProvider {
             useR2019bSemantics: boolean,
             position: Position
         ): Promise<DefinitionWithStatusResult> => {
-            ownedScopes = activeOwnedScopes
-            enclosingCtx = findEnclosingScopeContext(activeOwnedScopes, position)
+            const enclosingCtx = findEnclosingScopeContext(activeOwnedScopes, position)
 
             // =====================================================================
             // STEP 1: Direct declaration sites inside classdef
@@ -2874,7 +2994,7 @@ class DefinitionProvider {
             if (sourceIndex != null) {
                 let metaAnalysis = metaAnalysisCache.get(activeOwnedScopes)
                 if (metaAnalysis == null) {
-                    metaAnalysis = analyzeFileMetaClassReferences(codeInfo, sourceIndex, ownedScopes)
+                    metaAnalysis = analyzeFileMetaClassReferences(codeInfo, sourceIndex, activeOwnedScopes)
                     metaAnalysisCache.set(activeOwnedScopes, metaAnalysis)
                 }
                 for (const metaRef of metaAnalysis.references) {
@@ -3055,7 +3175,13 @@ class DefinitionProvider {
                         }
                         return { locations: [], status: 'not_found', reason: `No local definition found for variable "${recovered.components[0].name}".` }
                     }
-                    return await resolveVariableMemberChain(recovered.components, selectedIdx, enclosingCtx)
+                    return await resolveVariableMemberChain(
+                        recovered.components,
+                        selectedIdx,
+                        enclosingCtx,
+                        activeOwnedScopes,
+                        useR2019bSemantics
+                    )
                 }
             }
 
@@ -3090,7 +3216,7 @@ class DefinitionProvider {
                             const prefixComponents = splitClassRefComponents(sourceIndex, classRef)
                             const allComponents = [...prefixComponents, ...recovered.trailingComponents]
                             const selectedIdx = prefixComponents.length + trailingIdx
-                            const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
+                            const refCtx = findEnclosingScopeContext(activeOwnedScopes, classRef.range.start)
                             return await resolveWithImportsAndPackageCheck(
                                 allComponents,
                                 selectedIdx,
@@ -3101,12 +3227,19 @@ class DefinitionProvider {
                     }
 
                     if (isPositionWithinRange(position, classRef.range)) {
-                    // Own non-packaged class name inside the classdef file
+                        const refCtx = findEnclosingScopeContext(activeOwnedScopes, classRef.range.start)
+                        const refScopeImports = refCtx.importTable.getScopeImports()
+                        // Own non-packaged class name inside the classdef file (only when not shadowed by import or private/)
                         if (
                             classScope != null &&
-                        classdefInfo != null &&
-                        classdefInfo.declarationNameId.name === classRef.name &&
-                        codeInfo.package.length === 0
+                            classdefInfo != null &&
+                            classdefInfo.declarationNameId.name === classRef.name &&
+                            codeInfo.package.length === 0 &&
+                            refScopeImports.hasGlobalAmbiguity !== true &&
+                            refScopeImports.ambiguousAliases?.has(classRef.name) !== true &&
+                            !refScopeImports.exactByAlias.has(classRef.name) &&
+                            refScopeImports.wildcardPrefixes.length === 0 &&
+                            (await resolvePrivateFile(classRef.name, canonicalUri)) == null
                         ) {
                             return { locations: [getClassdefDeclarationLocation(classdefInfo)], status: 'resolved' }
                         }
@@ -3118,7 +3251,6 @@ class DefinitionProvider {
                         if (selectedIdx < 0) {
                             selectedIdx = prefixComponents.length - 1
                         }
-                        const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
                         const isBareCallOrHandle =
                             allComponents.length === 1 &&
                             selectedIdx === 0 &&
@@ -3135,7 +3267,7 @@ class DefinitionProvider {
                         return await resolveWithImportsAndPackageCheck(
                             allComponents,
                             selectedIdx,
-                            refCtx.importTable.getScopeImports(),
+                            refScopeImports,
                             prefixComponents.length === 1,
                             { allowBuiltin: isBareCallOrHandle }
                         )
@@ -3175,7 +3307,13 @@ class DefinitionProvider {
                         }
                         return { locations: [], status: 'not_found' }
                     }
-                    return await resolveVariableMemberChain(recovered.components, selectedIdx, ctxForMode)
+                    return await resolveVariableMemberChain(
+                        recovered.components,
+                        selectedIdx,
+                        ctxForMode,
+                        activeOwnedScopes,
+                        useR2019bSemantics
+                    )
                 }
 
                 return await resolveBareOrDottedCallForMode(
@@ -3184,6 +3322,7 @@ class DefinitionProvider {
                     recovered.isFunctionHandle,
                     ref.firstArgIdName,
                     ctxForMode,
+                    activeOwnedScopes,
                     useR2019bSemantics
                 )
             }
@@ -3297,7 +3436,6 @@ class DefinitionProvider {
             scopePosition: Position,
             options?: { isFunctionHandle?: boolean }
         ): Promise<DefinitionWithStatusResult> => {
-            ownedScopes = activeOwnedScopes
             const ctx = findEnclosingScopeContext(activeOwnedScopes, scopePosition)
             const parts = dottedName.split('.').filter(p => p.length > 0)
             if (parts.length === 0) {
@@ -3311,6 +3449,7 @@ class DefinitionProvider {
                 options?.isFunctionHandle ?? false,
                 undefined,
                 ctx,
+                activeOwnedScopes,
                 useR2019bSemantics
             )
         }
@@ -3352,9 +3491,8 @@ class DefinitionProvider {
             varName: string,
             scopePosition: Position
         ): Promise<ResolvedClassHandle> => {
-            ownedScopes = primaryOwnedScopes
             const ctx = findEnclosingScopeContext(primaryOwnedScopes, scopePosition)
-            return await resolveStaticReceiverClass(varName, ctx)
+            return await resolveStaticReceiverClass(varName, ctx, primaryOwnedScopes, releaseMode !== 'pre_r2019b')
         }
 
         const checkBuiltins = async (names: readonly string[]): Promise<ReadonlySet<string>> => {

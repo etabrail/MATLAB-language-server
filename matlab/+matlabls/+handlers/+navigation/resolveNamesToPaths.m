@@ -135,11 +135,17 @@ end
 
 function targetDir = computePackageRootDir(filePath)
     parentDir = fileparts(char(string(filePath)));
-    splitDirs = strsplit(parentDir, filesep);
+    splitDirs = strsplit(parentDir, filesep, 'CollapseDelimiters', false);
 
     lastInd = numel(splitDirs);
+    if lastInd > 1 && strcmp(splitDirs{lastInd}, 'private')
+        lastInd = lastInd - 1;
+    end
+    if lastInd > 1 && startsWith(splitDirs{lastInd}, '@')
+        lastInd = lastInd - 1;
+    end
     while lastInd > 1
-        if ~startsWith(splitDirs(lastInd), '+')
+        if ~startsWith(splitDirs{lastInd}, '+')
             break;
         end
         lastInd = lastInd - 1;

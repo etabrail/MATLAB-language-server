@@ -1722,6 +1722,28 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     `Renaming "${oldName}" to "${newName}" collides with existing local function "${newName}" in "${defEntry.uri}".`
                 )
             }
+            // Also check nested functions inside the renamed primary function or external @Class/<method>.m
+            const primaryFnScope = defCodeInfo.globalScopeInfo.functionScopes.get(oldName)?.functionScopeInfo
+            if (primaryFnScope != null) {
+                const nestedStack: MatlabFunctionScopeInfo[] = [primaryFnScope]
+                while (nestedStack.length > 0) {
+                    const curFnScope = nestedStack.pop() as MatlabFunctionScopeInfo
+                    const collidingNestedFn = curFnScope.functionScopes.get(newName)
+                    if (collidingNestedFn?.functionScopeInfo != null) {
+                        emitBindingConflict(
+                            'local_function',
+                            defEntry.uri,
+                            collidingNestedFn.functionScopeInfo.declarationNameId.range,
+                            `Renaming "${oldName}" to "${newName}" collides with existing nested function "${newName}" in "${defEntry.uri}".`
+                        )
+                    }
+                    for (const childFn of curFnScope.functionScopes.values()) {
+                        if (childFn.functionScopeInfo != null) {
+                            nestedStack.push(childFn.functionScopeInfo)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2495,23 +2517,36 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     // (catches `+Class/newName.m` or `+pkg/+Class/newName.m` namespace precedence over `@Class/newName.m`!).
     // For class renames, collect static methods, enumerations, and constant properties (own + non-private
     // inherited workspace ancestors) and probe `NewClass.<member>` so external/non-.m `+NewClass/` shadows are caught too.
-    const staticSubProbeIndices: Array<{ qualified: string, idx: number }> = []
+    const staticSubProbeIndices: Array<{ qualified: string, idx: number, ancestorSelfPaths?: ReadonlySet<string> }> = []
     const classQualifiedMembers = new Set<string>()
+    const ancestorSelfPathsByMember = new Map<string, Set<string>>()
+    const recordAncestorSelfPath = (memberName: string, uri: string): void => {
+        const fsPath = tryGetNormalizedFsPath(uri)
+        if (fsPath == null) {
+            return
+        }
+        let set = ancestorSelfPathsByMember.get(memberName)
+        if (set == null) {
+            set = new Set<string>()
+            ancestorSelfPathsByMember.set(memberName, set)
+        }
+        set.add(fsPath)
+    }
     if (target.kind === 'static_method') {
         for (const sub of inheritingSubclasses) {
             const subQualified = `${sub.qualifiedName}.${newName}`
             staticSubProbeIndices.push({ qualified: subQualified, idx: addProbe(subQualified, '') })
         }
     } else if (target.kind === 'class') {
-        const classKeysToInspect: Array<{ key: string, includePrivate: boolean }> = [
-            { key: target.canonicalDefKey, includePrivate: true }
+        const classKeysToInspect: Array<{ key: string, includePrivate: boolean, isAncestor: boolean }> = [
+            { key: target.canonicalDefKey, includePrivate: true, isAncestor: false }
         ]
         if (hierarchy != null) {
             for (const anc of hierarchy.getTransitiveWorkspaceAncestors(target.canonicalDefKey)) {
-                classKeysToInspect.push({ key: anc.canonicalKey, includePrivate: false })
+                classKeysToInspect.push({ key: anc.canonicalKey, includePrivate: false, isAncestor: true })
             }
         }
-        for (const { key: cKey, includePrivate } of classKeysToInspect) {
+        for (const { key: cKey, includePrivate, isAncestor } of classKeysToInspect) {
             const cEntry = fileInfoIndex.getEntryByCanonicalKey(cKey)
             const cInfo = cEntry?.status === 'ok' ? cEntry.codeInfo?.globalScopeInfo.classScope : undefined
             if (cEntry == null || cInfo == null) {
@@ -2520,10 +2555,19 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             for (const [mName, mInfo] of cInfo.functionScopes.entries()) {
                 if (mInfo.isStaticMethod && (includePrivate || mInfo.isPublic)) {
                     classQualifiedMembers.add(mName)
+                    if (isAncestor) {
+                        recordAncestorSelfPath(mName, cEntry.uri)
+                        if (mInfo.functionScopeInfo != null) {
+                            recordAncestorSelfPath(mName, getScopeUri(mInfo.functionScopeInfo))
+                        }
+                    }
                 }
             }
             for (const enumName of cInfo.enumerations.keys()) {
                 classQualifiedMembers.add(enumName)
+                if (isAncestor) {
+                    recordAncestorSelfPath(enumName, cEntry.uri)
+                }
             }
             const cSourceIndex = SourceIndex.forEntry(cEntry, documentManager)
             if (cSourceIndex != null && cInfo.classdefInfo != null) {
@@ -2531,13 +2575,20 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     const attrs = classifyPropertyAttributes(cSourceIndex, cInfo.classdefInfo, prop)
                     if (attrs.isConstant === true && (includePrivate || attrs.getAccess !== 'private')) {
                         classQualifiedMembers.add(prop.name)
+                        if (isAncestor) {
+                            recordAncestorSelfPath(prop.name, cEntry.uri)
+                        }
                     }
                 }
             }
         }
         for (const memberName of classQualifiedMembers) {
             const memberQualified = `${postRenameQualified}.${memberName}`
-            staticSubProbeIndices.push({ qualified: memberQualified, idx: addProbe(memberQualified, '') })
+            staticSubProbeIndices.push({
+                qualified: memberQualified,
+                idx: addProbe(memberQualified, ''),
+                ancestorSelfPaths: caseOnlySelfRoots.length > 0 ? ancestorSelfPathsByMember.get(memberName) : undefined
+            })
         }
     }
 
@@ -2670,7 +2721,12 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
     }
 
     // 5b. Check root/package/static destination shadowing from MVM `which(..., '-all')` + `exist(..., 'builtin')`
-    const inspectDestinationProbe = (probe: SymbolCollisionProbeResult, label: string, isStaticDest: boolean): void => {
+    const inspectDestinationProbe = (
+        probe: SymbolCollisionProbeResult,
+        label: string,
+        isStaticDest: boolean,
+        allowedAncestorSelfPaths?: ReadonlySet<string>
+    ): void => {
         if (probe.isBuiltin) {
             emitDestinationConflict(
                 'builtin_shadowing',
@@ -2693,6 +2749,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 continue
             }
             if (isCaseOnlySelfPath(parsed.fsPath)) {
+                continue
+            }
+            if (
+                allowedAncestorSelfPaths != null &&
+                parsed.fsPath != null &&
+                Array.from(allowedAncestorSelfPaths).some(ancPath => isSamePathOrDescendant(parsed.fsPath as string, ancPath))
+            ) {
                 continue
             }
             if (parsed.isBuiltin) {
@@ -2755,7 +2818,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         inspectDestinationProbe(probeResults[pkgRootDestProbeIdx], postRenameQualified, isStaticTarget)
     }
     for (const subProbe of staticSubProbeIndices) {
-        inspectDestinationProbe(probeResults[subProbe.idx], subProbe.qualified, true)
+        inspectDestinationProbe(probeResults[subProbe.idx], subProbe.qualified, true, subProbe.ancestorSelfPaths)
     }
 
     // Also check `+Class/newName.*` on disk inside workspace folders for static methods and class renames

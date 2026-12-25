@@ -332,7 +332,7 @@ function helpTxt = readHelpBlockFromMatlabFile (fsPathChar)
     if ~isfile(fsPathChar)
         return;
     end
-    rawSrc = fileread(fsPathChar);
+    rawSrc = readUtf8FileWithoutBom(fsPathChar);
     src = strrep(rawSrc, sprintf('\r\n'), newline);
     src = strrep(src, sprintf('\r'), newline);
     lines = strsplit(src, newline, 'CollapseDelimiters', false);
@@ -586,4 +586,21 @@ function [bounded, wasTruncated] = truncateUtf16Safe (txt, maxUnits)
         slice = slice(1:nlIdx - 1);
     end
     bounded = regexprep(slice, '[ \t]+$', '');
+end
+
+function txt = readUtf8FileWithoutBom (fsPathChar)
+    txt = '';
+    fid = fopen(fsPathChar, 'r');
+    if fid < 0
+        return;
+    end
+    cleanupFid = onCleanup(@() fclose(fid)); %#ok<NASGU>
+    rawBytes = fread(fid, '*uint8');
+    if isempty(rawBytes)
+        return;
+    end
+    txt = native2unicode(rawBytes', 'UTF-8');
+    if ~isempty(txt) && double(txt(1)) == 65279
+        txt = txt(2:end);
+    end
 end

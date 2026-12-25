@@ -219,6 +219,44 @@ describe('CompletionSupportProvider', () => {
             const list = await provider.handleCompletionRequest(params, documentManager)
             assert.deepStrictEqual(list.items.map(item => item.label), ['keptSnippet'])
         })
+
+        it('preserves dots in literal, pathItem, and messageId choices and tolerates missing completion text', async () => {
+            mockMvm.feval.resolves({
+                result: [{
+                    widgetData: {
+                        choices: [
+                            {
+                                completion: 'v1.2.3',
+                                matchType: 'literal',
+                                purpose: 'Version literal'
+                            },
+                            {
+                                completion: 'dir/file.mat',
+                                matchType: 'pathItem',
+                                purpose: 'Path item'
+                            },
+                            {
+                                completion: "'MATLAB:pkg.badArg'",
+                                displayString: "'MATLAB:pkg.badArg'",
+                                matchType: 'messageId',
+                                purpose: 'Dotted message ID'
+                            },
+                            {
+                                displayString: 'fallback.m',
+                                matchType: 'filename',
+                                purpose: 'Missing completion string'
+                            }
+                        ]
+                    }
+                }]
+            })
+
+            const list = await provider.handleCompletionRequest(params, documentManager)
+            assert.deepStrictEqual(
+                list.items.map(item => item.label),
+                ['v1.2.3', 'dir/file.mat', 'MATLAB:pkg.badArg', 'fallback.m']
+            )
+        })
     })
 
     describe('#handleSignatureHelpRequest', () => {

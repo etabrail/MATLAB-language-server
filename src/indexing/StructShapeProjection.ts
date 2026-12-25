@@ -117,11 +117,8 @@ export class StructShapeProjection {
     private fieldCount = 0
     private fieldLimitReached = false
     private truncatedByDepth = false
-    private partialBackEdges = 0
     private readonly producedPartialMemo = new Map<ReadonlyMap<string, ProducedShapeField>, boolean>()
     private readonly consumedPartialMemo = new Map<ReadonlyMap<string, ConsumedShapeField>, boolean>()
-    private readonly producedPartialVisiting = new Set<ReadonlyMap<string, ProducedShapeField>>()
-    private readonly consumedPartialVisiting = new Set<ReadonlyMap<string, ConsumedShapeField>>()
 
     private constructor (
         private readonly maxDepth: number,
@@ -156,58 +153,92 @@ export class StructShapeProjection {
 
     private hasPartialProducedDescendant (children: ReadonlyMap<string, ProducedShapeField> | undefined): boolean {
         if (children == null || children.size === 0) return false
-        const cached = this.producedPartialMemo.get(children)
-        if (cached != null) return cached
-        if (this.producedPartialVisiting.has(children)) {
-            this.partialBackEdges += 1
-            return false
-        }
-        const backEdgesBefore = this.partialBackEdges
-        this.producedPartialVisiting.add(children)
-        let partial = false
-        try {
-            for (const [key, field] of children) {
-                if (!isValidMatlabFieldName(key)) continue
-                if (field.analysisLimited || field.unresolved.size > 0 || this.hasPartialProducedDescendant(field.children)) {
-                    partial = true
-                    break
-                }
+        const rootCached = this.producedPartialMemo.get(children)
+        if (rootCached != null) return rootCached
+
+        const visited = new Set<ReadonlyMap<string, ProducedShapeField>>([children])
+        const parentOf = new Map<ReadonlyMap<string, ProducedShapeField>, ReadonlyMap<string, ProducedShapeField>>()
+        const stack: Array<ReadonlyMap<string, ProducedShapeField>> = [children]
+
+        const markWitnessChain = (node: ReadonlyMap<string, ProducedShapeField>): void => {
+            let cur: ReadonlyMap<string, ProducedShapeField> | undefined = node
+            while (cur != null) {
+                this.producedPartialMemo.set(cur, true)
+                cur = parentOf.get(cur)
             }
-        } finally {
-            this.producedPartialVisiting.delete(children)
         }
-        if (partial || this.partialBackEdges === backEdgesBefore) {
-            this.producedPartialMemo.set(children, partial)
+
+        while (stack.length > 0) {
+            const current = stack.pop() as ReadonlyMap<string, ProducedShapeField>
+            for (const [key, field] of current) {
+                if (!isValidMatlabFieldName(key)) continue
+                if (field.analysisLimited || field.unresolved.size > 0) {
+                    markWitnessChain(current)
+                    return true
+                }
+                const next = field.children
+                if (next.size === 0) continue
+                const nextCached = this.producedPartialMemo.get(next)
+                if (nextCached === true) {
+                    markWitnessChain(current)
+                    return true
+                }
+                if (nextCached === false || visited.has(next)) continue
+                visited.add(next)
+                parentOf.set(next, current)
+                stack.push(next)
+            }
         }
-        return partial
+
+        for (const node of visited) {
+            this.producedPartialMemo.set(node, false)
+        }
+        return false
     }
 
     private hasPartialConsumedDescendant (children: ReadonlyMap<string, ConsumedShapeField> | undefined): boolean {
         if (children == null || children.size === 0) return false
-        const cached = this.consumedPartialMemo.get(children)
-        if (cached != null) return cached
-        if (this.consumedPartialVisiting.has(children)) {
-            this.partialBackEdges += 1
-            return false
-        }
-        const backEdgesBefore = this.partialBackEdges
-        this.consumedPartialVisiting.add(children)
-        let partial = false
-        try {
-            for (const [key, field] of children) {
-                if (!isValidMatlabFieldName(key)) continue
-                if (field.hasUnresolved || this.hasPartialConsumedDescendant(field.children)) {
-                    partial = true
-                    break
-                }
+        const rootCached = this.consumedPartialMemo.get(children)
+        if (rootCached != null) return rootCached
+
+        const visited = new Set<ReadonlyMap<string, ConsumedShapeField>>([children])
+        const parentOf = new Map<ReadonlyMap<string, ConsumedShapeField>, ReadonlyMap<string, ConsumedShapeField>>()
+        const stack: Array<ReadonlyMap<string, ConsumedShapeField>> = [children]
+
+        const markWitnessChain = (node: ReadonlyMap<string, ConsumedShapeField>): void => {
+            let cur: ReadonlyMap<string, ConsumedShapeField> | undefined = node
+            while (cur != null) {
+                this.consumedPartialMemo.set(cur, true)
+                cur = parentOf.get(cur)
             }
-        } finally {
-            this.consumedPartialVisiting.delete(children)
         }
-        if (partial || this.partialBackEdges === backEdgesBefore) {
-            this.consumedPartialMemo.set(children, partial)
+
+        while (stack.length > 0) {
+            const current = stack.pop() as ReadonlyMap<string, ConsumedShapeField>
+            for (const [key, field] of current) {
+                if (!isValidMatlabFieldName(key)) continue
+                if (field.hasUnresolved) {
+                    markWitnessChain(current)
+                    return true
+                }
+                const next = field.children
+                if (next.size === 0) continue
+                const nextCached = this.consumedPartialMemo.get(next)
+                if (nextCached === true) {
+                    markWitnessChain(current)
+                    return true
+                }
+                if (nextCached === false || visited.has(next)) continue
+                visited.add(next)
+                parentOf.set(next, current)
+                stack.push(next)
+            }
         }
-        return partial
+
+        for (const node of visited) {
+            this.consumedPartialMemo.set(node, false)
+        }
+        return false
     }
 
     private projectLevel (

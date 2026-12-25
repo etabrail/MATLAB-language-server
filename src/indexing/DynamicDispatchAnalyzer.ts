@@ -1563,7 +1563,7 @@ function isCallLocallyShadowed (
         }
     }
     const globalFn = codeInfo.globalScopeInfo.functionScopes.get(name)
-    if (globalFn?.functionScopeInfo != null) {
+    if (globalFn?.functionScopeInfo != null && !globalFn.isMethod && !(globalFn.isPublic && codeInfo.package.length > 0)) {
         return true
     }
     if (importTable != null) {
@@ -3416,6 +3416,46 @@ export function parseTypedProperties (
 }
 
 /**
+ * Returns `true` ONLY when a built-in primitive/datatype (`primitiveTypeName`) is provably
+ * incompatible with `targetClassKey` and all of its inheriting subclasses (accounting for user
+ * classes that subclass built-in types such as `classdef MyDouble < double`, as well as incomplete
+ * upward superclasses that could transitively inherit from `primitiveTypeName`).
+ */
+export function isPrimitiveTypeProvablyIncompatible (
+    primitiveTypeName: string,
+    targetClassKey: string,
+    targetQualifiedClassName: string,
+    hierarchy: ClassHierarchyIndex | null,
+    inheritingSubclassKeys: ReadonlySet<string>
+): boolean {
+    const lowerPrim = primitiveTypeName.toLowerCase()
+    if (!BUILTIN_PRIMITIVE_TYPES.has(lowerPrim)) {
+        return false
+    }
+    if (hierarchy == null) {
+        return false
+    }
+    if (targetQualifiedClassName.toLowerCase() === lowerPrim) {
+        return false
+    }
+    if (
+        !hierarchy.hasCompleteUpwardAncestry(targetClassKey) ||
+        hierarchy.hasTransitiveAncestorByNameCaseInsensitive(targetClassKey, lowerPrim)
+    ) {
+        return false
+    }
+    for (const subKey of inheritingSubclassKeys) {
+        if (
+            !hierarchy.hasCompleteUpwardAncestry(subKey) ||
+            hierarchy.hasTransitiveAncestorByNameCaseInsensitive(subKey, lowerPrim)
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+/**
  * Returns `true` ONLY when an already-resolved workspace class (`typeClassKey`) is provably
  * incompatible with `targetClassKey`, without re-expanding names through any caller's `activeImports`.
  */
@@ -3435,9 +3475,21 @@ export function isWorkspaceClassKeyProvablyIncompatible (
     if (typeNode.canonicalKey === targetClassKey || inheritingSubclassKeys.has(typeNode.canonicalKey)) {
         return false
     }
-    // Check if typeNode is an ancestor of targetClassKey (a Base-typed var can hold a Target instance!)
-    if (hierarchy.hasTransitiveAncestorByName(targetClassKey, typeNode.qualifiedName)) {
+    // Check upward completeness and ancestry on targetClassKey and every inheriting subclass
+    // (an unresolved/unknown/cyclic superclass on target could transitively inherit from typeNode).
+    if (
+        !hierarchy.hasCompleteUpwardAncestry(targetClassKey) ||
+        hierarchy.hasTransitiveAncestorByName(targetClassKey, typeNode.qualifiedName)
+    ) {
         return false
+    }
+    for (const subKey of inheritingSubclassKeys) {
+        if (
+            !hierarchy.hasCompleteUpwardAncestry(subKey) ||
+            hierarchy.hasTransitiveAncestorByName(subKey, typeNode.qualifiedName)
+        ) {
+            return false
+        }
     }
     // Check if any transitive subclass of typeNode is targetClassKey or inherits from targetClassKey
     const typeSubRes = hierarchy.getTransitiveSubclasses(typeNode.canonicalKey)
@@ -3469,13 +3521,7 @@ export function isTypeProvablyIncompatibleWithClass (
     inheritingSubclassKeys: ReadonlySet<string>,
     activeImports?: ActiveImportsSnapshot
 ): boolean {
-    if (BUILTIN_PRIMITIVE_TYPES.has(declaredType.toLowerCase())) {
-        return true
-    }
     if (activeImports?.isAmbiguous === true) {
-        return false
-    }
-    if (declaredType === targetQualifiedClassName) {
         return false
     }
     if (hierarchy == null) {
@@ -3483,22 +3529,45 @@ export function isTypeProvablyIncompatibleWithClass (
     }
 
     let resolvedTypeName = declaredType
+    let matchedViaExactImport = false
     if (activeImports != null) {
         const parts = declaredType.split('.')
         const exact = activeImports.exactByAlias.get(parts[0])
         if (exact != null) {
             resolvedTypeName = parts.length > 1 ? `${exact}.${parts.slice(1).join('.')}` : exact
+            matchedViaExactImport = true
         } else if (activeImports.wildcardPrefixes.length > 0) {
+            // Wildcard imports can shadow bare workspace classes or builtins with external package classes;
+            // scan every wildcard prefix without early break and fail closed whenever multiple or
+            // unverified external candidates could exist.
+            const wildcardMatches = new Set<string>()
             for (const wc of activeImports.wildcardPrefixes) {
                 const candidate = `${wc}.${declaredType}`
                 if (candidate === targetQualifiedClassName) {
                     return false
                 }
-                if (hierarchy.getWorkspaceClassesByQualifiedName(candidate).length > 0) {
-                    resolvedTypeName = candidate
-                    break
+                const nodes = hierarchy.getWorkspaceClassesByQualifiedName(candidate)
+                if (nodes.length > 1) {
+                    return false
+                }
+                if (nodes.length === 1) {
+                    wildcardMatches.add(nodes[0].canonicalKey)
                 }
             }
+            if (wildcardMatches.size !== 1) {
+                return false
+            }
+            // Even with one workspace match, multiple wildcard prefixes could hide an external shadowing class
+            if (activeImports.wildcardPrefixes.length > 1) {
+                return false
+            }
+            const [onlyKey] = wildcardMatches
+            return isWorkspaceClassKeyProvablyIncompatible(
+                onlyKey,
+                targetClassKey,
+                hierarchy,
+                inheritingSubclassKeys
+            )
         }
     }
 
@@ -3506,15 +3575,29 @@ export function isTypeProvablyIncompatibleWithClass (
         return false
     }
 
-    // Resolve resolvedTypeName against workspace classes (fail closed if ambiguous/unknown/unresolved)
+    // Resolve resolvedTypeName against workspace classes first (workspace classes can shadow builtins)
     const matchingNodes: readonly WorkspaceClassNode[] = hierarchy.getWorkspaceClassesByQualifiedName(resolvedTypeName)
-    if (matchingNodes.length !== 1) {
+    if (matchingNodes.length > 1) {
         return false
     }
-    return isWorkspaceClassKeyProvablyIncompatible(
-        matchingNodes[0].canonicalKey,
-        targetClassKey,
-        hierarchy,
-        inheritingSubclassKeys
-    )
+    if (matchingNodes.length === 1) {
+        return isWorkspaceClassKeyProvablyIncompatible(
+            matchingNodes[0].canonicalKey,
+            targetClassKey,
+            hierarchy,
+            inheritingSubclassKeys
+        )
+    }
+
+    if (!matchedViaExactImport && !resolvedTypeName.includes('.') && BUILTIN_PRIMITIVE_TYPES.has(resolvedTypeName.toLowerCase())) {
+        return isPrimitiveTypeProvablyIncompatible(
+            resolvedTypeName,
+            targetClassKey,
+            targetQualifiedClassName,
+            hierarchy,
+            inheritingSubclassKeys
+        )
+    }
+
+    return false
 }

@@ -128,4 +128,26 @@ describe('StructShapeProjection', () => {
             }
         }
     })
+
+    it('summarizes a cyclic 10-way depth-12 shared DAG at depth 1 in bounded time', () => {
+        const leafChildren = new Map<string, ProducedShapeField>()
+        let level: Map<string, ProducedShapeField> = leafChildren
+        for (let depth = 0; depth < 12; depth++) {
+            const next = new Map<string, ProducedShapeField>()
+            for (let branch = 0; branch < 10; branch++) {
+                next.set(`k${branch}`, makeProduced({ children: level }))
+            }
+            level = next
+        }
+        // Introduce a back-edge from the bottom of the shared diamond DAG back to the top
+        leafChildren.set('back', makeProduced({ children: level }))
+
+        const t0 = Date.now()
+        const projected = StructShapeProjection.project(level, new Map(), 1, 'counts')
+        assert.ok(Date.now() - t0 < 500, 'Cyclic shared DAG depth-1 summary exceeded time bound')
+        assert.strictEqual(Object.keys(projected.fields).length, 10)
+        for (let branch = 0; branch < 10; branch++) {
+            assert.strictEqual(projected.fields[`k${branch}`].status, 'complete')
+        }
+    })
 })

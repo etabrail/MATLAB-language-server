@@ -192,7 +192,7 @@ export default class MatlabLifecycleManager {
                 return
             }
             this.startingSession = session
-        })
+        }, () => this.disconnectGeneration !== launchGen)
 
         const managedPromise = new Promise<MatlabSession>((resolve, reject) => {
             rawPromise.then(matlabSession => {

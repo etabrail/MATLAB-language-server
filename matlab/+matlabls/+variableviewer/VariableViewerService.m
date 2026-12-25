@@ -124,6 +124,10 @@ classdef VariableViewerService < handle
         function out = ensureNestedCellArray (data)
             % Ensure string matrix serializes as [["a","b"],["c","d"]] not ["a","b"]
             if isstring(data)
+                missingMask = ismissing(data);
+                if any(missingMask, 'all')
+                    data(missingMask) = "";
+                end
                 nRows = size(data, 1);
                 out = cell(nRows, 1);
                 for r = 1:nRows

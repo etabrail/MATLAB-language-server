@@ -137,7 +137,7 @@ export default class MatlabDebugAdaptor {
             } else if (request.command === 'attach') {
                 this.sendResponse(response);
             } else if (request.command === 'disconnect') {
-                this.sendResponse(response);
+                void this.disconnectRequest(response as DebugProtocol.DisconnectResponse, request.arguments, request);
             } else if (request.command === 'restart') {
                 this.sendResponse(response);
             } else if (request.command === 'setFunctionBreakpoints') {
@@ -206,7 +206,9 @@ export default class MatlabDebugAdaptor {
         while (this._pendingSetBreakpointPromise !== undefined) {
             await this._pendingSetBreakpointPromise;
         }
-        this._pendingSetBreakpointPromise = createResolvablePromise();
+        const pending = createResolvablePromise();
+        pending.catch(() => {});
+        this._pendingSetBreakpointPromise = pending;
     }
 
     private async _waitForPendingStackChanges (createNewPendingChange: boolean = true): Promise<void> {
@@ -216,7 +218,9 @@ export default class MatlabDebugAdaptor {
         this._pendingTemporaryStackChangePromise = undefined;
 
         if (createNewPendingChange) {
-            this._pendingTemporaryStackChangePromise = createResolvablePromise();
+            const pending = createResolvablePromise();
+            pending.catch(() => {});
+            this._pendingTemporaryStackChangePromise = pending;
         }
     }
 
@@ -297,20 +301,6 @@ export default class MatlabDebugAdaptor {
             this._currentMATLABFrame = stack.length;
 
             void this._requestStackUpdate();
-
-            this.sendEvent(new debug.StoppedEvent('breakpoint', 0));
-        });
-
-        this._debugServices.on(DebugServices.Events.DBStop, async (filename: string, lineNumber: number, stack: MatlabData[]) => {
-            this._isCurrentlyStopped = true;
-
-            const oldValue = this._isCurrentlyDebugging;
-            this._isCurrentlyDebugging = true;
-            if (oldValue !== this._isCurrentlyDebugging) {
-                this._handleDebuggingStateChange();
-            }
-
-            this._currentMATLABFrame = stack.length;
 
             this.sendEvent(new debug.StoppedEvent('breakpoint', 0));
         });
@@ -427,92 +417,97 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
-        let canonicalizedPath: string;
         try {
-            canonicalizedPath = await this._getCanonicalPath(source.path);
-        } catch (e) {
-            this.sendResponse(response);
-            return;
-        }
-
-        const pathToSetOrClear = this._mapToPFile(canonicalizedPath, true);
-
-        const newBreakpoints: BreakpointInfo[] = (args.breakpoints != null)
-            ? args.breakpoints.map((breakpoint) => {
-                return new BreakpointInfo(canonicalizedPath, breakpoint.line, breakpoint.condition, 0);
-            })
-            : [];
-
-        const matlabBreakpointsForFile = this._matlabBreakpoints.filter((breakpoint) => {
-            return breakpoint.filePath === canonicalizedPath;
-        });
-
-        const breakpointsToAdd = newBreakpoints.map((newBreakpoint) => {
-            if (matlabBreakpointsForFile.some((matlabBreakpoint) => {
-                return newBreakpoint.equals(matlabBreakpoint, false);
-            })) {
-                return {
-                    preexisting: true,
-                    info: newBreakpoint
-                };
-            } else {
-                return {
-                    preexisting: false,
-                    info: newBreakpoint
-                };
+            let canonicalizedPath: string;
+            try {
+                canonicalizedPath = await this._getCanonicalPath(source.path);
+            } catch (e) {
+                return;
             }
-        });
 
-        const breakpointsToRemove = matlabBreakpointsForFile.filter((matlabBreakpoint) => {
-            return !newBreakpoints.some((newBreakpoint) => {
-                return newBreakpoint.equals(matlabBreakpoint, true);
+            const pathToSetOrClear = this._mapToPFile(canonicalizedPath, true);
+
+            const newBreakpoints: BreakpointInfo[] = (args.breakpoints != null)
+                ? args.breakpoints.map((breakpoint) => {
+                    return new BreakpointInfo(canonicalizedPath, breakpoint.line, breakpoint.condition, 0);
+                })
+                : [];
+
+            const matlabBreakpointsForFile = this._matlabBreakpoints.filter((breakpoint) => {
+                return breakpoint.filePath === canonicalizedPath;
             });
-        });
 
-        // Remove all breakpoints that are now gone.
-        const breakpointsRemovalPromises: Array<Promise<void>> = [];
-        breakpointsToRemove.forEach((breakpoint: BreakpointInfo) => {
-            breakpointsRemovalPromises.push(this._mvm.clearBreakpoint(pathToSetOrClear, breakpoint.lineNumber));
-        })
-        await Promise.all(breakpointsRemovalPromises);
-
-        response.body = {
-            breakpoints: []
-        }
-
-        for (const newBreakpoint of breakpointsToAdd) {
-            // Pre-existing breakpoints are not sent to the server.
-            if (newBreakpoint.preexisting) {
-                const breakpoint = new debug.Breakpoint(true, newBreakpoint.info.lineNumber, undefined, source);
-                response.body.breakpoints.push(breakpoint);
-                continue;
-            }
-
-            let matlabBreakpointInfos: BreakpointInfo[] = [];
-            const listener = this._registerBreakpointChangeListener((changeType, bpInfo) => {
-                if (changeType === BreakpointChangeType.ADD && bpInfo.filePath === pathToSetOrClear) {
-                    matlabBreakpointInfos.push(bpInfo);
+            const breakpointsToAdd = newBreakpoints.map((newBreakpoint) => {
+                if (matlabBreakpointsForFile.some((matlabBreakpoint) => {
+                    return newBreakpoint.equals(matlabBreakpoint, false);
+                })) {
+                    return {
+                        preexisting: true,
+                        info: newBreakpoint
+                    };
+                } else {
+                    return {
+                        preexisting: false,
+                        info: newBreakpoint
+                    };
                 }
             });
 
-            await this._mvm.setBreakpoint(pathToSetOrClear, newBreakpoint.info.lineNumber, newBreakpoint.info.condition);
+            const breakpointsToRemove = matlabBreakpointsForFile.filter((matlabBreakpoint) => {
+                return !newBreakpoints.some((newBreakpoint) => {
+                    return newBreakpoint.equals(matlabBreakpoint, true);
+                });
+            });
 
-            listener.remove();
+            // Remove all breakpoints that are now gone.
+            const breakpointsRemovalPromises: Array<Promise<void>> = [];
+            breakpointsToRemove.forEach((breakpoint: BreakpointInfo) => {
+                breakpointsRemovalPromises.push(this._mvm.clearBreakpoint(pathToSetOrClear, breakpoint.lineNumber));
+            })
+            await Promise.all(breakpointsRemovalPromises);
 
-            if (matlabBreakpointInfos.length === 0) {
-                matlabBreakpointInfos.push(new BreakpointInfo(canonicalizedPath, newBreakpoint.info.lineNumber, undefined, 0))
-            } else if (matlabBreakpointInfos.length > 1) {
-                matlabBreakpointInfos = [matlabBreakpointInfos[0]];
+            response.body = {
+                breakpoints: []
             }
 
-            const matlabBP = matlabBreakpointInfos[0];
-            const breakpoint = new debug.Breakpoint(true, matlabBP.lineNumber, undefined, source);
+            for (const newBreakpoint of breakpointsToAdd) {
+                // Pre-existing breakpoints are not sent to the server.
+                if (newBreakpoint.preexisting) {
+                    const breakpoint = new debug.Breakpoint(true, newBreakpoint.info.lineNumber, undefined, source);
+                    response.body.breakpoints.push(breakpoint);
+                    continue;
+                }
 
-            response.body.breakpoints.push(breakpoint);
+                let matlabBreakpointInfos: BreakpointInfo[] = [];
+                const listener = this._registerBreakpointChangeListener((changeType, bpInfo) => {
+                    if (changeType === BreakpointChangeType.ADD && bpInfo.filePath === pathToSetOrClear) {
+                        matlabBreakpointInfos.push(bpInfo);
+                    }
+                });
+
+                try {
+                    await this._mvm.setBreakpoint(pathToSetOrClear, newBreakpoint.info.lineNumber, newBreakpoint.info.condition);
+                } finally {
+                    listener.remove();
+                }
+
+                if (matlabBreakpointInfos.length === 0) {
+                    matlabBreakpointInfos.push(new BreakpointInfo(canonicalizedPath, newBreakpoint.info.lineNumber, undefined, 0))
+                } else if (matlabBreakpointInfos.length > 1) {
+                    matlabBreakpointInfos = [matlabBreakpointInfos[0]];
+                }
+
+                const matlabBP = matlabBreakpointInfos[0];
+                const breakpoint = new debug.Breakpoint(true, matlabBP.lineNumber, undefined, source);
+
+                response.body.breakpoints.push(breakpoint);
+            }
+        } catch (e) {
+            response.success = false;
+        } finally {
+            this.sendResponse(response);
+            this._clearPendingBreakpointsRequest();
         }
-
-        this.sendResponse(response)
-        this._clearPendingBreakpointsRequest();
     }
 
     _mapToPFile (filePath: string, checkIfExists: boolean): string {
@@ -595,6 +590,12 @@ export default class MatlabDebugAdaptor {
         try {
             stackResponse = await this._mvm.feval('dbstack', 1, ['-completenames']);
         } catch (e) {
+            this.sendResponse(response);
+            return;
+        }
+
+        if (isError(stackResponse) || !Array.isArray(stackResponse?.result)) {
+            this.sendResponse(response);
             return;
         }
 
@@ -655,14 +656,19 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
-        const maybeVariableResult = await this._mvm.feval('matlab.internal.datatoolsservices.getWorkspaceDisplay', 1, ['caller']);
-
-        if (stackChanger != null) {
-            try {
-                void stackChanger.revert();
-            } catch (e) {
-                this.sendResponse(response);
-                return;
+        let maybeVariableResult: MatlabData;
+        try {
+            maybeVariableResult = await this._mvm.feval('matlab.internal.datatoolsservices.getWorkspaceDisplay', 1, ['caller']);
+        } catch (e) {
+            this.sendResponse(response);
+            return;
+        } finally {
+            if (stackChanger != null) {
+                try {
+                    await stackChanger.revert();
+                } catch (e) {
+                    // Best-effort revert; lock is released in stackChanger.revert()
+                }
             }
         }
 
@@ -717,28 +723,41 @@ export default class MatlabDebugAdaptor {
             return;
         }
 
-        let maybeResult;
-        const oldHotlinks = await this._mvm.feval('feature', 1, ['HotLinks']);
-        if (args.context === 'repl') {
-            maybeResult = await this._mvm.feval('evalc', 1, ['try, feature(\'HotLinks\', 0); ' + args.expression + ', catch exceptionObj; try; showReport(exceptionObj), end; clear exceptionObj; end']);
-            if (this._hasShownReplWarning < 3) {
-                this.sendEvent(new debug.OutputEvent('For best results, evaluate expressions in the MATLAB Terminal.', 'console'));
-                this._hasShownReplWarning++;
+        let maybeResult: MatlabData;
+        let oldHotlinks: MatlabData;
+        let shouldRestoreHotlinks = false;
+        try {
+            oldHotlinks = await this._mvm.feval('feature', 1, ['HotLinks']);
+            shouldRestoreHotlinks = true;
+            if (args.context === 'repl') {
+                maybeResult = await this._mvm.feval('evalc', 1, ['try, feature(\'HotLinks\', 0); ' + args.expression + ', catch exceptionObj; try; showReport(exceptionObj), end; clear exceptionObj; end']);
+                if (this._hasShownReplWarning < 3) {
+                    this.sendEvent(new debug.OutputEvent('For best results, evaluate expressions in the MATLAB Terminal.', 'console'));
+                    this._hasShownReplWarning++;
+                }
+            } else if (args.context === 'watch') {
+                maybeResult = await this._mvm.feval('evalc', 1, ['try, disp(' + args.expression + "), catch, disp('Error evaluating expression'); end"]);
+            } else {
+                const escapedHoverExpr = args.expression.replace(/[\r\n]+/g, ' ').replace(/'/g, "''");
+                maybeResult = await this._mvm.feval('evalc', 1, ["try, datatipinfo('" + escapedHoverExpr + "'), catch, disp('Error evaluating expression'); end"]);
             }
-        } else if (args.context === 'watch') {
-            maybeResult = await this._mvm.feval('evalc', 1, ['try, disp(' + args.expression + "), catch, disp('Error evaluating expression'); end"]);
-        } else {
-            maybeResult = await this._mvm.feval('evalc', 1, ["try, datatipinfo('" + args.expression + "'), catch, disp('Error evaluating expression'); end"]);
-        }
-
-        await this._mvm.feval('feature', 0, ['HotLinks', (oldHotlinks?.result?.[0] ?? true)]);
-
-        if (stackChanger !== null) {
-            try {
-                void stackChanger.revert();
-            } catch (e) {
-                this.sendResponse(response);
-                return;
+        } catch (e) {
+            this.sendResponse(response);
+            return;
+        } finally {
+            if (shouldRestoreHotlinks) {
+                try {
+                    await this._mvm.feval('feature', 0, ['HotLinks', (oldHotlinks?.result?.[0] ?? true)]);
+                } catch (e) {
+                    // Best-effort HotLinks restoration
+                }
+            }
+            if (stackChanger != null) {
+                try {
+                    await stackChanger.revert();
+                } catch (e) {
+                    // Best-effort revert; lock is released in stackChanger.revert()
+                }
             }
         }
 
@@ -821,16 +840,17 @@ export default class MatlabDebugAdaptor {
         try {
             await this._waitForStack();
         } catch (e) {
+            this._clearPendingStackChanges();
             return null;
         }
 
-        const dbAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
-        if (dbAmount !== 0) {
+        const movedAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
+        if (movedAmount !== 0) {
             try {
-                if (dbAmount > 0) {
-                    await this._mvm.feval('dbup', 0, [dbAmount]);
+                if (movedAmount > 0) {
+                    await this._mvm.feval('dbup', 0, [movedAmount]);
                 } else {
-                    await this._mvm.feval('dbdown', 0, [-dbAmount]);
+                    await this._mvm.feval('dbdown', 0, [-movedAmount]);
                 }
             } catch (e) {
                 this._clearPendingStackChanges();
@@ -841,26 +861,26 @@ export default class MatlabDebugAdaptor {
         return {
             revert: async () => {
                 try {
-                    await this._waitForStack();
-                } catch (e) {
-                    return
-                }
-
-                const dbAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
-                if (dbAmount !== 0) {
                     try {
-                        if (dbAmount > 0) {
-                            await this._mvm.feval('dbdown', 0, [dbAmount]);
-                        } else {
-                            await this._mvm.feval('dbup', 0, [-dbAmount]);
-                        }
+                        await this._waitForStack();
                     } catch (e) {
-                        this._clearPendingStackChanges();
                         return;
                     }
-                }
 
-                this._clearPendingStackChanges();
+                    if (movedAmount !== 0) {
+                        try {
+                            if (movedAmount > 0) {
+                                await this._mvm.feval('dbdown', 0, [movedAmount]);
+                            } else {
+                                await this._mvm.feval('dbup', 0, [-movedAmount]);
+                            }
+                        } catch (e) {
+                            // Best-effort revert; lock is released in finally
+                        }
+                    }
+                } finally {
+                    this._clearPendingStackChanges();
+                }
             }
         };
     }
@@ -878,23 +898,20 @@ export default class MatlabDebugAdaptor {
 
         try {
             await this._waitForStack();
-        } catch (e) {
-            return;
-        }
 
-        const dbAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
-        if (dbAmount !== 0) {
-            try {
+            const dbAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
+            if (dbAmount !== 0) {
                 if (dbAmount > 0) {
                     await this._mvm.feval('dbup', 0, [dbAmount]);
                 } else {
                     await this._mvm.feval('dbdown', 0, [-dbAmount]);
                 }
-            } catch (e) {
             }
+        } catch (e) {
+            // Release pending stack change lock on any wait or feval error
+        } finally {
+            this._clearPendingStackChanges();
         }
-
-        this._clearPendingStackChanges();
     }
 
     private async _waitForStack (): Promise<void> {
@@ -909,12 +926,23 @@ export default class MatlabDebugAdaptor {
             return this._pendingStackPromise;
         }
 
-        this._pendingStackPromise = createResolvablePromise();
+        const pendingStack = createResolvablePromise();
+        pendingStack.catch(() => {});
+        this._pendingStackPromise = pendingStack;
+
+        const finishStackUpdate = (): void => {
+            if (this._pendingStackPromise === pendingStack) {
+                this._pendingStackPromise = undefined;
+            }
+            this._followUpStackRequested = false;
+            pendingStack.resolve();
+        };
 
         const requestStackHelper = (): void => {
             this._mvm.feval('dbstack', 2, []).then((maybeResult: MatlabData) => {
                 if (isError(maybeResult)) {
                     console.error(maybeResult.error);
+                    finishStackUpdate();
                     return;
                 }
                 const result = maybeResult.result;
@@ -924,17 +952,17 @@ export default class MatlabDebugAdaptor {
                     this._followUpStackRequested = false;
                     requestStackHelper();
                 } else {
-                    this._pendingStackPromise?.resolve();
-                    this._pendingStackPromise = undefined;
+                    finishStackUpdate();
                 }
             }, (err: MatlabData) => {
                 console.error(err);
+                finishStackUpdate();
             });
         }
 
         requestStackHelper();
 
-        return this._pendingStackPromise;
+        return pendingStack;
     }
 
     private async _getCanonicalPath (path: string): Promise<string> {

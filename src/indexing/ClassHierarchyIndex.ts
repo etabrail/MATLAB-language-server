@@ -922,6 +922,100 @@ export class ClassHierarchyIndex {
     }
 
     /**
+     * Case-insensitive variant of {@link hasTransitiveAncestorByName} for checking built-in
+     * primitive/datatype superclass names (e.g. `classdef MyDouble < double`).
+     */
+    hasTransitiveAncestorByNameCaseInsensitive (classKey: string, ancestorName: string): boolean {
+        const targetLower = ancestorName.toLowerCase()
+        const visited = new Set<string>([classKey])
+        const queue: string[] = [classKey]
+        while (queue.length > 0) {
+            const curKey = queue.shift() as string
+            const edges = this.forwardEdgesByChild.get(curKey) ?? []
+            for (const edge of edges) {
+                if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
+                    continue
+                }
+                if (edge.rawBaseName.toLowerCase() === targetLower) {
+                    return true
+                }
+                const parentNode = this.getNode(edge.parentKey)
+                if (parentNode == null) {
+                    continue
+                }
+                if (parentNode.qualifiedName.toLowerCase() === targetLower) {
+                    return true
+                }
+                if (
+                    parentNode.kind === 'external' &&
+                    parentNode.metadata?.transitiveSuperclasses.some(sup => sup.toLowerCase() === targetLower) === true
+                ) {
+                    return true
+                }
+                if (!visited.has(edge.parentKey)) {
+                    visited.add(edge.parentKey)
+                    queue.push(edge.parentKey)
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Returns `true` ONLY when the entire upward superclass graph reachable from `classKey` is
+     * acyclic and completely resolved (no unresolved superclasses, no `unknown` edge legality,
+     * and no external ancestors missing metadata).
+     */
+    hasCompleteUpwardAncestry (classKey: string): boolean {
+        const unresolvedSubclasses = new Set<string>()
+        for (const item of this.trackedUnresolvedSuperclasses) {
+            unresolvedSubclasses.add(item.subclassKey)
+        }
+
+        const visited = new Set<string>()
+        const active = new Set<string>()
+
+        const dfs = (nodeKey: string): boolean => {
+            if (active.has(nodeKey)) {
+                return false
+            }
+            if (visited.has(nodeKey)) {
+                return true
+            }
+            if (unresolvedSubclasses.has(nodeKey)) {
+                return false
+            }
+            const node = this.getNode(nodeKey)
+            if (node == null) {
+                return false
+            }
+            if (node.kind === 'external' && node.metadata == null) {
+                return false
+            }
+            active.add(nodeKey)
+            const edges = this.forwardEdgesByChild.get(nodeKey) ?? []
+            for (const edge of edges) {
+                if (edge.legality === 'unknown') {
+                    active.delete(nodeKey)
+                    return false
+                }
+                if (edge.legality === 'illegal_sealed' || edge.legality === 'illegal_not_allowed') {
+                    continue
+                }
+                if (!dfs(edge.parentKey)) {
+                    active.delete(nodeKey)
+                    return false
+                }
+            }
+            active.delete(nodeKey)
+            visited.add(nodeKey)
+            return true
+        }
+
+        return dfs(classKey)
+    }
+
+    /**
      * Computes all legal transitive workspace subclasses of `rootKey` (supporting diamond and
      * multiple inheritance without false cycle alerts), while detecting reachable inheritance
      * cycles and tracking unknown `Sealed`/`AllowedSubclasses` edges.

@@ -1797,13 +1797,31 @@ interface CommandSyntaxToken {
 function readCommandSyntaxArgs (
     text: string,
     afterKeywordOffset: number
-): { kind: 'functional', openParenOffset: number } | { kind: 'command', tokens: CommandSyntaxToken[], unterminatedContinuation: boolean } {
+): { kind: 'functional', openParenOffset: number } | { kind: 'command', tokens: CommandSyntaxToken[], unterminatedContinuation: boolean } | { kind: 'expression' } {
     const ws0 = skipHorizontalWhitespaceAndContinuations(text, afterKeywordOffset)
     if (ws0.unterminatedContinuation) {
         return { kind: 'command', tokens: [], unterminatedContinuation: true }
     }
-    if (text[ws0.offset] === '(') {
+    const firstCh = text[ws0.offset]
+    if (firstCh === '(') {
         return { kind: 'functional', openParenOffset: ws0.offset }
+    }
+    if (
+        firstCh === undefined ||
+        firstCh === '\n' ||
+        firstCh === ';' ||
+        firstCh === ',' ||
+        firstCh === '%' ||
+        firstCh === ')' ||
+        firstCh === ']' ||
+        firstCh === '}'
+    ) {
+        return { kind: 'command', tokens: [], unterminatedContinuation: false }
+    }
+    // MATLAB command syntax requires horizontal whitespace between the command name and its
+    // first argument, and rejects assignment/operator syntax such as `import = ...` or `import'`.
+    if (ws0.offset === afterKeywordOffset || firstCh === '=' || firstCh === '[' || firstCh === '{') {
+        return { kind: 'expression' }
     }
 
     const tokens: CommandSyntaxToken[] = []
@@ -2418,8 +2436,16 @@ export function parseScopeImports (
 
         const statementId = `${effectiveUri}:${ref.range.start.line}:${ref.range.start.character}`
         const inConditional = isPositionInsideConditionalBlock(ref.range.start, conditionalBlocks)
+        const keywordStart = sourceIndex.positionToOffset(ref.range.start)
         const afterKeyword = sourceIndex.positionToOffset(ref.range.end)
         const parsed = readCommandSyntaxArgs(text, afterKeyword)
+
+        if (parsed.kind === 'expression') {
+            continue
+        }
+        if (parsed.kind === 'command' && !isAtStatementStart(text, keywordStart)) {
+            continue
+        }
 
         if (parsed.kind === 'functional') {
             const closeOffset = skipBalancedDelimited(text, parsed.openParenOffset)
@@ -2584,8 +2610,16 @@ export function parseScopeImports (
         if (ref.components.length !== 1 || ref.components[0].name !== 'clear') {
             continue
         }
+        const keywordStart = sourceIndex.positionToOffset(ref.range.start)
         const afterKeyword = sourceIndex.positionToOffset(ref.range.end)
         const parsed = readCommandSyntaxArgs(text, afterKeyword)
+
+        if (parsed.kind === 'expression') {
+            continue
+        }
+        if (parsed.kind === 'command' && !isAtStatementStart(text, keywordStart)) {
+            continue
+        }
 
         if (parsed.kind === 'functional') {
             const closeOffset = skipBalancedDelimited(text, parsed.openParenOffset)

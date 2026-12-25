@@ -17,8 +17,8 @@ export class BreakpointInfo {
         this.filePath = filePath;
         this.lineNumber = lineNumber;
         this.condition = condition === '' ? undefined : condition;
-        this.anonymousFunctionIndex = 0;
-        this.enabled = condition === undefined || !(condition === 'false' || /$false && \(.*\)^/.test(condition));
+        this.anonymousFunctionIndex = anonymousFunctionIndex ?? 0;
+        this.enabled = condition === undefined || !(condition === 'false' || /^false && \(.*\)$/.test(condition));
     }
 
     equals (other: BreakpointInfo, ignoreCondition: boolean): boolean {

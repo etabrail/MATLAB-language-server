@@ -156,12 +156,13 @@ export default class MatlabRunResolver {
         const candidates = absPath.toLowerCase().endsWith('.m')
             ? [absPath]
             : [absPath, `${absPath}.m`]
+        let dirCandidate: string | null = null
         for (const cand of candidates) {
             if (await this.isDir(cand)) {
-                return {
-                    status: 'unresolved',
-                    reason: `Target of ${call.expression} ("${cand}") is a directory, not a MATLAB script.`
+                if (dirCandidate == null) {
+                    dirCandidate = cand
                 }
+                continue
             }
             const candUri = toCanonicalFileUri(cand)
             if (!isFileUri(candUri)) {
@@ -192,6 +193,12 @@ export default class MatlabRunResolver {
                         externalTarget: createFileExternalTarget(buildScriptStem(canonicalUri), 'script', canonicalUri)
                     }
                 }
+            }
+        }
+        if (dirCandidate != null) {
+            return {
+                status: 'unresolved',
+                reason: `Target of ${call.expression} ("${dirCandidate}") is a directory, not a MATLAB script.`
             }
         }
         return {

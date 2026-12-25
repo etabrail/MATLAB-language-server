@@ -280,29 +280,35 @@ class CompletionSupportProvider {
         const bounds = completionDataObj.bounds;
 
         choices.forEach(choice => {
-            let completion: string = choice.completion
-            const rawCompletion: string = choice.completion;
-            let isPath = false
+            const rawCompletion: string = choice.completion ?? ''
+            let completion: string = rawCompletion
+            let preserveDots = false
 
             switch (choice.matchType) {
                 case 'folder':
                 case 'filename':
                     // For files and folders, the completion is the full path whereas the displayString is the path to be added
                     completion = choice.displayString ?? ''
-                    isPath = true
+                    preserveDots = true
+                    break
+                case 'pathItem':
+                case 'literal':
+                    preserveDots = true
                     break
                 case 'messageId':
                     // Remove quotes from completion
-                    completion = (choice.displayString ?? '').replace(/['"]/g, '')
+                    completion = (choice.displayString ?? rawCompletion).replace(/['"]/g, '')
+                    preserveDots = true
                     break
                 case 'codeSnippet':
                     completion = choice.displayString ?? ''
+                    preserveDots = true
                     break
             }
 
-            if (choice.matchType !== 'codeSnippet') {
-                const dotIdx = choice.completion.lastIndexOf('.')
-                if (dotIdx > 0 && !isPath) {
+            if (!preserveDots) {
+                const dotIdx = completion.lastIndexOf('.')
+                if (dotIdx > 0) {
                     completion = completion.slice(dotIdx + 1)
                 }
             }
@@ -310,7 +316,7 @@ class CompletionSupportProvider {
             completionMap.set(completion, {
                 kind: MatlabCompletionToKind[choice.matchType] ?? CompletionItemKind.Function,
                 doc: choice.purpose,
-                insertText: choice.completion ?? '',
+                insertText: rawCompletion,
                 extraData: {
                     bounds,
                     rawCompletion

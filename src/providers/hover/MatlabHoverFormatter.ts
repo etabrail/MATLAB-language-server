@@ -1308,7 +1308,7 @@ function classifyExactLocationInEntry (
     for (const [varName, varInfo] of enclosing.scope.variables.entries()) {
         for (const def of varInfo.definitions) {
             const recovered = recoverDottedChainAt(sourceIndex, def.components)
-            if (recovered.components.length >= 1 && areRangesEqual(recovered.components[0].range, range) && recovered.components.length === 1) {
+            if (recovered.components.length >= 1 && areRangesEqual(recovered.components[0].range, range)) {
                 let kind: MultiSiteBindingKind = 'local_var'
                 if (persistentNames.has(varName)) {
                     kind = 'persistent_var'

@@ -47,12 +47,18 @@ function returnDir = cdToPackageRoot (filePath)
     % this CDs to the file's directory.
 
     parentDir = fileparts(char(string(filePath)));
-    splitDirs = strsplit(parentDir, filesep);
+    splitDirs = strsplit(parentDir, filesep, 'CollapseDelimiters', false);
 
-    % Determine how far up the path we need to CD
+    % Determine how far up the path we need to CD (exiting private/, @Class, and +pkg folders)
     lastInd = numel(splitDirs);
+    if lastInd > 1 && strcmp(splitDirs{lastInd}, 'private')
+        lastInd = lastInd - 1;
+    end
+    if lastInd > 1 && startsWith(splitDirs{lastInd}, '@')
+        lastInd = lastInd - 1;
+    end
     while lastInd > 1
-        if ~startsWith(splitDirs(lastInd), '+')
+        if ~startsWith(splitDirs{lastInd}, '+')
             break;
         end
         lastInd = lastInd - 1;

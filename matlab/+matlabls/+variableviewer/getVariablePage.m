@@ -17,6 +17,10 @@ function response = getVariablePage(varName, startRow, startCol, pageRows, pageC
         workspace = "base";
     end
 
+    if ~(ischar(varName) || (isstring(varName) && isscalar(varName))) || ~isvarname(char(varName))
+        error('getVariablePage:InvalidVariableName', 'Variable name must be a valid MATLAB identifier.');
+    end
+
     % The grid and copy both call this with their own sizes, so that copied text is formatted by
     % exactly the same code as displayed text
     validateattributes(pageRows, {'numeric'}, {'scalar', 'integer', 'positive'});
@@ -120,7 +124,18 @@ function response = buildNumericPage(response, varValue, startRow, startCol, pag
     if islogical(page)
         page = double(page);
     end
-    response.cells.data = string(page);
+    cellStrings = string(page);
+    if isfloat(page)
+        nanMask = isnan(page);
+        if any(nanMask, 'all')
+            cellStrings(nanMask) = "NaN";
+        end
+    end
+    missingMask = ismissing(cellStrings);
+    if any(missingMask, 'all')
+        cellStrings(missingMask) = "<missing>";
+    end
+    response.cells.data = cellStrings;
     response.cells.startRow = startRow;
     response.cells.startCol = startCol;
 end
@@ -186,7 +201,13 @@ function s = unsupportedPreview(val)
 end
 
 function s = flattenValue(val)
-    if (isstring(val) && isscalar(val)) || ischar(val)
+    if isstring(val) && isscalar(val)
+        if ismissing(val)
+            s = "<missing>";
+        else
+            s = val;
+        end
+    elseif ischar(val) && (isempty(val) || isrow(val))
         s = string(val);
     elseif islogical(val) && isscalar(val)
         if val
@@ -196,8 +217,24 @@ function s = flattenValue(val)
         end
     elseif isnumeric(val) && isscalar(val)
         s = string(num2str(val));
-    elseif isscalar(val) && (isdatetime(val) || isduration(val) || iscalendarduration(val) || iscategorical(val))
-        s = string(val);
+    elseif isscalar(val) && isdatetime(val)
+        if isnat(val)
+            s = "NaT";
+        else
+            s = string(val);
+        end
+    elseif isscalar(val) && (isduration(val) || iscalendarduration(val))
+        if isnan(val)
+            s = "NaN";
+        else
+            s = string(val);
+        end
+    elseif isscalar(val) && iscategorical(val)
+        if isundefined(val)
+            s = "<undefined>";
+        else
+            s = string(val);
+        end
     else
         s = strjoin(string(size(val)), "x") + " " + string(class(val));
     end

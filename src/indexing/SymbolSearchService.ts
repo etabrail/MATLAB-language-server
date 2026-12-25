@@ -77,6 +77,25 @@ export interface RefsAndDefsResult {
     definitions: Location[]
 }
 
+type SourceIndexResolver = (uri: string) => SourceIndex | null
+
+function createSourceIndexResolver (
+    fileInfoIndex: FileInfoIndex,
+    documentManager: TextDocuments<TextDocument>,
+    trackedView?: TrackedFileInfoView
+): SourceIndexResolver {
+    const cache = new Map<string, SourceIndex | null>()
+    return (uri: string): SourceIndex | null => {
+        const key = canonicalFileKey(uri)
+        if (cache.has(key)) {
+            return cache.get(key) ?? null
+        }
+        const idx = SourceIndex.forUri(uri, fileInfoIndex, documentManager, trackedView)
+        cache.set(key, idx)
+        return idx
+    }
+}
+
 function getScopeImportsForSearch (
     sourceIndex: SourceIndex | null | undefined,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
@@ -127,10 +146,11 @@ export function findLocalReferences (
     }
 
     const [scopedId, codeInfo] = refsParams
-    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager)
+    const resolveSourceIndex = createSourceIndexResolver(fileInfoIndex, documentManager)
+    const sourceIndex = resolveSourceIndex(codeInfo.uri)
 
     reportTelemetry(requestType)
-    return findRefsOrDefs(scopedId, codeInfo, ResultType.References, sourceIndex)
+    return findRefsOrDefs(scopedId, codeInfo, ResultType.References, sourceIndex, resolveSourceIndex)
 }
 
 /**
@@ -183,13 +203,14 @@ export async function findDefinitions (
     }
 
     const [scopedId, codeInfo] = defsParams
-    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+    const resolveSourceIndex = createSourceIndexResolver(fileInfoIndex, documentManager, trackedView)
+    const sourceIndex = resolveSourceIndex(codeInfo.uri)
 
     reportTelemetry(requestType)
 
     // First check within the current file's (and
     // associated class info's) code data
-    const defsInCodeData: Location[] = findRefsOrDefs(scopedId, codeInfo, ResultType.Definitions, sourceIndex)
+    const defsInCodeData: Location[] = findRefsOrDefs(scopedId, codeInfo, ResultType.Definitions, sourceIndex, resolveSourceIndex)
 
     if (defsInCodeData.length > 0) {
         return defsInCodeData
@@ -249,10 +270,11 @@ export function findLocalReferencesAndDefinitions (
     }
 
     const [scopedId, codeInfo] = refsAndDefsParams
-    const sourceIndex = SourceIndex.forUri(codeInfo.uri, fileInfoIndex, documentManager, trackedView)
+    const resolveSourceIndex = createSourceIndexResolver(fileInfoIndex, documentManager, trackedView)
+    const sourceIndex = resolveSourceIndex(codeInfo.uri)
 
     reportTelemetry(requestType)
-    return findRefsOrDefs(scopedId, codeInfo, ResultType.All, sourceIndex)
+    return findRefsOrDefs(scopedId, codeInfo, ResultType.All, sourceIndex, resolveSourceIndex)
 }
 
 export function findReferencesAndDefinitions (
@@ -586,21 +608,22 @@ enum ResultType {
  * @param resultType Determines whether to return references, definitions, or both
  * @returns Locations of references, definitions, or both, depending on the {@link resultType}
  */
-function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.References | ResultType.Definitions, sourceIndex?: SourceIndex | null): Location[]
-function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.All, sourceIndex?: SourceIndex | null): RefsAndDefsResult
+function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.References | ResultType.Definitions, sourceIndex?: SourceIndex | null, resolveSourceIndex?: SourceIndexResolver): Location[]
+function findRefsOrDefs (scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType.All, sourceIndex?: SourceIndex | null, resolveSourceIndex?: SourceIndexResolver): RefsAndDefsResult
 function findRefsOrDefs (
-    scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType, sourceIndex: SourceIndex | null = null
+    scopedId: ScopedReference, codeInfo: MatlabCodeInfo, resultType: ResultType, sourceIndex: SourceIndex | null = null,
+    resolveSourceIndex?: SourceIndexResolver
 ): Location[] | RefsAndDefsResult {
     if (scopedId instanceof ClassReference) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
     } else if (scopedId instanceof ScopedVariableReference) {
-        return findVarSourcedRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
+        return findVarSourcedRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
     } else if (scopedId instanceof ScopedFunctionOrUnboundReference) {
-        return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
+        return findFunctionOrUnboundRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
     } else if (scopedId instanceof ScopedFunctionDeclarationId) {
-        return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex)
+        return findFunctionDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
     } else if (scopedId instanceof ScopedMethodPrototypeDeclarationId) {
-        return findMethodPrototypeDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
+        return findMethodPrototypeDeclarationRefsOrDefs(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
     } else { // ScopedPropertyDeclarationId
         return findPropertyDeclarationRefsOrDefs(scopedId, codeInfo, resultType)
     }
@@ -735,7 +758,8 @@ function collectMethodDeclarationLocations (methodInfo: MatlabFunctionInfo): Loc
 }
 
 function findMethodPrototypeDeclarationRefsOrDefs (
-    scopedId: ScopedMethodPrototypeDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType
+    scopedId: ScopedMethodPrototypeDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType,
+    sourceIndex: SourceIndex | null = null, resolveSourceIndex?: SourceIndexResolver
 ): Location[] | RefsAndDefsResult {
     if (scopedId.methodInfo.isConstructor) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
@@ -748,7 +772,7 @@ function findMethodPrototypeDeclarationRefsOrDefs (
     if (fileScopedRefs != null) {
         sweepAndAccumulateFunctionlikeReferencesEntry(
             fileScopedRefs, scopedId.classdefInfo.classInfo, scopedId.id.name, FunctionlikeType.Method,
-            scopedId.methodInfo.isStaticMethod
+            scopedId.methodInfo.isStaticMethod, sourceIndex, resolveSourceIndex
         )
     }
 
@@ -757,7 +781,7 @@ function findMethodPrototypeDeclarationRefsOrDefs (
 
 function findFunctionDeclarationRefsOrDefs (
     scopedId: ScopedFunctionDeclarationId, codeInfo: MatlabCodeInfo, resultType: ResultType,
-    sourceIndex: SourceIndex | null = null
+    sourceIndex: SourceIndex | null = null, resolveSourceIndex?: SourceIndexResolver
 ): Location[] | RefsAndDefsResult {
     if (scopedId.declaredFunctionScope.functionInfo.isConstructor) {
         return findClassRefsOrDefs(scopedId.id.name, codeInfo, resultType)
@@ -779,13 +803,13 @@ function findFunctionDeclarationRefsOrDefs (
             if (associatedClassInfo != null) {
                 sweepAndAccumulateFunctionlikeReferencesEntry(
                     fileScopedRefs, associatedClassInfo, scopedId.id.name, FunctionlikeType.Method,
-                    scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex
+                    scopedId.declaredFunctionScope.functionInfo.isStaticMethod, sourceIndex, resolveSourceIndex
                 )
             }
         } else {
             sweepAndAccumulateFunctionlikeReferencesEntry(
                 fileScopedRefs, functionParentScopeToFunctionContainer(scopedId.declaredFunctionScope.parentScope),
-                scopedId.id.name, FunctionlikeType.Function, false, sourceIndex
+                scopedId.id.name, FunctionlikeType.Function, false, sourceIndex, resolveSourceIndex
             )
         }
     }
@@ -813,7 +837,7 @@ function findFunctionDeclarationRefsOrDefs (
  */
 function findFunctionOrUnboundRefsOrDefs (
     scopedId: ScopedFunctionOrUnboundReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
-    sourceIndex: SourceIndex | null = null
+    sourceIndex: SourceIndex | null = null, resolveSourceIndex?: SourceIndexResolver
 ): Location[] | RefsAndDefsResult {
     const needRefs = resultType !== ResultType.Definitions
 
@@ -821,7 +845,7 @@ function findFunctionOrUnboundRefsOrDefs (
     const defs: Location[] = []
 
     const refsOrDefsType = accumulateFunctionOrUnboundRefsOrDefsNoDefFound(
-        fileScopedRefs, defs, scopedId.scope, scopedId.id, codeInfo, false, false, sourceIndex
+        fileScopedRefs, defs, scopedId.scope, scopedId.id, codeInfo, false, false, sourceIndex, false, resolveSourceIndex
     )
 
     return dottedFunctionlikeIdentifierNarrowCombineAndFormat(
@@ -862,15 +886,15 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
     fileScopedRefs: FileScopedIdentifier[] | undefined, defs: Location[], currentScope: FunctionParentScope,
     id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, firstArgIdDeclarationFound: boolean,
     presumedClassInstanceFound: boolean, sourceIndex: SourceIndex | null = null,
-    hasAmbiguousImport = false
+    hasAmbiguousImport = false, resolveSourceIndex?: SourceIndexResolver
 ): FunctionlikeType {
     if (currentScope instanceof MatlabGlobalScopeInfo) {
         return accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope(
-            fileScopedRefs, defs, currentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
+            fileScopedRefs, defs, currentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport, resolveSourceIndex
         )
     } else if (currentScope instanceof MatlabClassdefInfo) {
         return accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope(
-            fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
+            fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport, resolveSourceIndex
         )
     } else { // MatlabFunctionScopeInfo
         // Explicit import or ambiguous import in this scope prevents binding to outer nested/local functions
@@ -884,7 +908,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
             }
             if (fileScopedRefs != null) {
                 sweepAndAccumulateFunctionlikeReferencesEntry(
-                    fileScopedRefs, codeInfo.globalScopeInfo, id.components[0].name, FunctionlikeType.Unbound, false, sourceIndex
+                    fileScopedRefs, codeInfo.globalScopeInfo, id.components[0].name, FunctionlikeType.Unbound, false, sourceIndex, resolveSourceIndex
                 )
             }
             return FunctionlikeType.Unbound
@@ -903,7 +927,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
 
             if (fileScopedRefs != null) {
                 sweepAndAccumulateFunctionlikeReferencesEntry(
-                    fileScopedRefs, currentScope, id.components[0].name, FunctionlikeType.Function, false, sourceIndex
+                    fileScopedRefs, currentScope, id.components[0].name, FunctionlikeType.Function, false, sourceIndex, resolveSourceIndex
                 )
             }
 
@@ -939,7 +963,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
             }
 
             return accumulateFunctionOrUnboundRefsOrDefsNoDefFound(
-                fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, firstArgIdDeclarationFound, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport
+                fileScopedRefs, defs, currentScope.parentScope, id, codeInfo, firstArgIdDeclarationFound, presumedClassInstanceFound, sourceIndex, hasAmbiguousImport, resolveSourceIndex
             )
         }
     }
@@ -952,7 +976,7 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFound (
 function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
     fileScopedRefs: FileScopedIdentifier[] | undefined, defs: Location[], currentScope: MatlabGlobalScopeInfo,
     id: FunctionOrUnboundIdentifier, codeInfo: MatlabCodeInfo, presumedClassInstanceFound: boolean,
-    sourceIndex: SourceIndex | null = null, hasAmbiguousImport = false
+    sourceIndex: SourceIndex | null = null, hasAmbiguousImport = false, resolveSourceIndex?: SourceIndexResolver
 ): FunctionlikeType {
     const globalImports = sourceIndex != null ? getScopeImportsForSearch(sourceIndex, currentScope) : EMPTY_SCOPE_IMPORT_TABLE
     if (globalImports.hasOwnAmbiguity) {
@@ -1004,12 +1028,12 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
         if (sweepFunctionlikeType === FunctionlikeType.Method) {
             if (referencedMethodClass != null) {
                 sweepAndAccumulateFunctionlikeReferencesEntry(
-                    fileScopedRefs, referencedMethodClass, id.components[0].name, sweepFunctionlikeType, false, sourceIndex
+                    fileScopedRefs, referencedMethodClass, id.components[0].name, sweepFunctionlikeType, false, sourceIndex, resolveSourceIndex
                 )
             }
         } else {
             sweepAndAccumulateFunctionlikeReferencesEntry(
-                fileScopedRefs, currentScope, id.components[0].name, sweepFunctionlikeType, false, sourceIndex
+                fileScopedRefs, currentScope, id.components[0].name, sweepFunctionlikeType, false, sourceIndex, resolveSourceIndex
             )
         }
     }
@@ -1037,9 +1061,9 @@ function accumulateFunctionOrUnboundRefsOrDefsNoDefFoundGlobalScope (
  */
 function findVarSourcedRefsOrDefs (
     scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
-    sourceIndex: SourceIndex | null = null
+    sourceIndex: SourceIndex | null = null, resolveSourceIndex?: SourceIndexResolver
 ): Location[] | RefsAndDefsResult {
-    const rawResult: VarSourcedRefsOrDefs = findVarSourcedRefsOrDefsHelper(scopedId, codeInfo, resultType, sourceIndex)
+    const rawResult: VarSourcedRefsOrDefs = findVarSourcedRefsOrDefsHelper(scopedId, codeInfo, resultType, sourceIndex, resolveSourceIndex)
 
     switch (rawResult.type) {
         case VarSourcedReferenceType.Method:
@@ -1118,7 +1142,7 @@ type VarSourcedRefsOrDefs =
  */
 function findVarSourcedRefsOrDefsHelper (
     scopedId: ScopedVariableReference, codeInfo: MatlabCodeInfo, resultType: ResultType,
-    sourceIndex: SourceIndex | null = null
+    sourceIndex: SourceIndex | null = null, resolveSourceIndex?: SourceIndexResolver
 ): VarSourcedRefsOrDefs {
     const needRefs = resultType !== ResultType.Definitions
 
@@ -1175,7 +1199,7 @@ function findVarSourcedRefsOrDefsHelper (
 
                     if (referencedMethod != null && associatedClassInfo != null && !referencedMethod.isConstructor) {
                         return getVarSourcedMethodRefsOrDefs(
-                            referencedMethod, potentialClassMemberName, associatedClassInfo, needRefs
+                            referencedMethod, potentialClassMemberName, associatedClassInfo, needRefs, sourceIndex, resolveSourceIndex
                         )
                     }
                 }
@@ -1257,7 +1281,7 @@ function getVarSourcedPropertyRefsOrDefs (
  */
 function getVarSourcedMethodRefsOrDefs (
     methodInfo: MatlabFunctionInfo, methodName: string, classInfo: MatlabClassInfo,
-    needRefs: boolean
+    needRefs: boolean, sourceIndex: SourceIndex | null = null, resolveSourceIndex?: SourceIndexResolver
 ): VarSourcedMethodRefsOrDefs {
     const fileScopedRefs: FileScopedIdentifier[] | undefined = needRefs ? [] : undefined
     const defs: Location[] = collectMethodDeclarationLocations(methodInfo)
@@ -1265,7 +1289,7 @@ function getVarSourcedMethodRefsOrDefs (
     if (fileScopedRefs != null) {
         sweepAndAccumulateFunctionlikeReferencesEntry(
             fileScopedRefs, classInfo, methodName, FunctionlikeType.Method,
-            methodInfo.isStaticMethod
+            methodInfo.isStaticMethod, sourceIndex, resolveSourceIndex
         )
     }
 
@@ -1659,7 +1683,8 @@ type FunctionlikeTypeParams =
  */
 function sweepAndAccumulateFunctionlikeReferencesEntry (
     fileScopedRefs: FileScopedIdentifier[], scope: FunctionContainer, idFirstComponentName: string,
-    functionlikeType: FunctionlikeType, isStaticMethod?: boolean, sourceIndex: SourceIndex | null = null
+    functionlikeType: FunctionlikeType, isStaticMethod?: boolean, sourceIndex: SourceIndex | null = null,
+    resolveSourceIndex?: SourceIndexResolver
 ): void {
     let tp: FunctionlikeTypeParams
 
@@ -1687,11 +1712,11 @@ function sweepAndAccumulateFunctionlikeReferencesEntry (
     }
 
     if (scope instanceof MatlabGlobalScopeInfo) {
-        sweepAndAccumulateFunctionlikeReferencesGlobalScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
+        sweepAndAccumulateFunctionlikeReferencesGlobalScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex, resolveSourceIndex)
     } else if (scope instanceof MatlabFunctionScopeInfo) {
         sweepAndAccumulateFunctionlikeReferencesFunctionScope(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
     } else { // MatlabClassInfo
-        sweepAndAccumulateFunctionlikeReferencesClass(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex)
+        sweepAndAccumulateFunctionlikeReferencesClass(fileScopedRefs, scope, idFirstComponentName, tp, sourceIndex, resolveSourceIndex)
     }
 }
 
@@ -1708,7 +1733,8 @@ function sweepAndAccumulateFunctionlikeReferencesEntry (
  */
 function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabGlobalScopeInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null,
+    resolveSourceIndex?: SourceIndexResolver
 ): void {
     if (tp.type === FunctionlikeType.Unbound) {
         const potentialShadowingMethod =
@@ -1739,7 +1765,7 @@ function sweepAndAccumulateFunctionlikeReferencesGlobalScope (
         sweepAndAccumulateFunctionlikeReferencesClass(
             fileScopedRefs, scope.classScope, idFirstComponentName,
             tp.type === FunctionlikeType.Function ? { ...tp, initialCall: false } : { ...tp },
-            sourceIndex
+            sourceIndex, resolveSourceIndex
         )
     }
 
@@ -1878,7 +1904,8 @@ function sweepAndAccumulateFunctionlikeReferencesFunctionScope (
  */
 function sweepAndAccumulateFunctionlikeReferencesClass (
     fileScopedRefs: FileScopedIdentifier[], scope: MatlabClassInfo, idFirstComponentName: string,
-    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null
+    tp: FunctionlikeTypeParams, sourceIndex: SourceIndex | null = null,
+    resolveSourceIndex?: SourceIndexResolver
 ): void {
     for (const method of scope.functionScopes.values()) {
         const methodFunctionScopeInfo: MatlabFunctionScopeInfo | undefined = method.functionScopeInfo
@@ -1905,8 +1932,13 @@ function sweepAndAccumulateFunctionlikeReferencesClass (
                 }
             }
 
+            const methodUri = getScopeUri(methodFunctionScopeInfo)
+            const methodSourceIndex = resolveSourceIndex != null
+                ? resolveSourceIndex(methodUri)
+                : (methodFunctionScopeInfo.parentScope instanceof MatlabClassdefInfo ? sourceIndex : null)
+
             sweepAndAccumulateFunctionlikeReferencesFunctionScope(
-                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, methodTp, sourceIndex
+                fileScopedRefs, methodFunctionScopeInfo, idFirstComponentName, methodTp, methodSourceIndex
             )
         }
     }

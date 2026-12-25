@@ -1,7 +1,6 @@
 // Copyright 2024 The MathWorks, Inc.
 
 import { Server as HttpServer } from 'http';
-import { AddressInfo } from 'net';
 import express from 'express';
 import os from 'os';
 import fs from 'fs';
@@ -16,10 +15,10 @@ import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager';
 import { createDirectoryIfNotExist, deleteFile, writeJSONDataToFile } from '../../utils/FsUtils';
 import { isPortFree } from '../../utils/NetworkUtils';
 
-let app: express.Express | null = null;
 let httpServer: HttpServer | null = null;
 let port: number | null = null;
 let startPromise: Promise<string> | null = null;
+let stopGeneration = 0;
 const licensingUrlFilePath: string = path.join(os.homedir(), '.matlab', 'MWI', 'hosts', os.hostname(), 'url.json');
 
 export let matlabLifecycleManager: MatlabLifecycleManager | null = null;
@@ -42,11 +41,17 @@ export async function startLicensingServer (buildPath: string, mLM: MatlabLifecy
         return await startPromise;
     }
 
-    startPromise = (async () => {
+    const myGeneration = stopGeneration;
+    let currentStartPromise: Promise<string> | null = null;
+    currentStartPromise = (async () => {
+        let boundServer: HttpServer | null = null;
         try {
             // If in a codespaces environment, getExistingUrl() will return
             // a previously started licensing server in the event of a page reload.
             const existingUrl = await getExistingUrl();
+            if (stopGeneration !== myGeneration) {
+                throw new Error('Licensing server startup cancelled');
+            }
             if (existingUrl !== '') {
                 url = existingUrl;
                 return url;
@@ -54,44 +59,104 @@ export async function startLicensingServer (buildPath: string, mLM: MatlabLifecy
 
             matlabLifecycleManager = mLM;
 
-            app = express();
-            addMiddlwares(app, buildPath);
+            const expressApp = express();
+            addMiddlwares(expressApp, buildPath);
 
             // Add routes
-            addRoutes(app);
+            addRoutes(expressApp);
 
-            // Start the server on a random loopback port.
-            const listeningServer = app.listen(0, '127.0.0.1');
-            httpServer = listeningServer;
-            const address = listeningServer.address() as AddressInfo;
+            // Start the server on a random loopback port and wait until bound so address() is populated.
+            boundServer = await new Promise<HttpServer>((resolve, reject) => {
+                const candidateServer = expressApp.listen(0, '127.0.0.1');
+                const onListening = (): void => {
+                    candidateServer.off('error', onError);
+                    resolve(candidateServer);
+                };
+                const onError = (err: Error): void => {
+                    candidateServer.off('listening', onListening);
+                    reject(err);
+                };
+                candidateServer.once('listening', onListening);
+                candidateServer.once('error', onError);
+            });
+
+            if (stopGeneration !== myGeneration) {
+                boundServer.close();
+                boundServer = null;
+                throw new Error('Licensing server startup cancelled');
+            }
+
+            const address = boundServer.address();
+            if (address == null || typeof address === 'string' || typeof address.port !== 'number') {
+                boundServer.close();
+                boundServer = null;
+                throw new Error('Licensing server failed to obtain a loopback TCP port');
+            }
+
+            httpServer = boundServer;
             port = address.port;
 
             // Generate auth token
             const authToken = generateAuthToken(MWI_AUTH_TOKEN_LENGTH);
-
-            url = `http://127.0.0.1:${port}/index.html?${MWI_AUTH_TOKEN_NAME_FOR_HTTP}=${authToken}`;
+            const serverUrl = `http://127.0.0.1:${port}/index.html?${MWI_AUTH_TOKEN_NAME_FOR_HTTP}=${authToken}`;
 
             // Write url to a user-private file for handling new server start on page reload.
             await createDirectoryIfNotExist(path.dirname(licensingUrlFilePath), { mode: 0o700 });
-            await writeJSONDataToFile(licensingUrlFilePath, { url }, { mode: 0o600 });
+            if (stopGeneration !== myGeneration) {
+                if (httpServer === boundServer) {
+                    httpServer = null;
+                    port = null;
+                    url = null;
+                }
+                boundServer.close();
+                boundServer = null;
+                throw new Error('Licensing server startup cancelled');
+            }
 
+            await writeJSONDataToFile(licensingUrlFilePath, { url: serverUrl }, { mode: 0o600 });
+            if (stopGeneration !== myGeneration) {
+                if (httpServer === boundServer) {
+                    httpServer = null;
+                    port = null;
+                    url = null;
+                }
+                boundServer.close();
+                boundServer = null;
+                void deleteFile(licensingUrlFilePath);
+                throw new Error('Licensing server startup cancelled');
+            }
+
+            url = serverUrl;
             return url;
+        } catch (err) {
+            if (boundServer != null) {
+                if (httpServer === boundServer) {
+                    httpServer = null;
+                    port = null;
+                    url = null;
+                }
+                boundServer.close();
+            }
+            throw err;
         } finally {
-            startPromise = null;
+            if (startPromise === currentStartPromise) {
+                startPromise = null;
+            }
         }
     })();
 
-    return await startPromise;
+    startPromise = currentStartPromise;
+    return await currentStartPromise;
 }
 
 /**
  * Stops the running server.
  */
 export function stopLicensingServer (): void {
+    stopGeneration += 1;
     if (httpServer != null) {
         const activeServer = httpServer;
         httpServer = null;
-        app = null;
         port = null;
         url = null;
         startPromise = null;
@@ -100,7 +165,6 @@ export function stopLicensingServer (): void {
         });
         void deleteFile(licensingUrlFilePath);
     } else {
-        app = null;
         port = null;
         url = null;
         startPromise = null;

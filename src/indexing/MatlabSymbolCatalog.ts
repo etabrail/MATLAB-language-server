@@ -374,7 +374,14 @@ export default class MatlabSymbolCatalog {
                 ? input.trackedView.getEntryByCanonicalKey(key)
                 : input.fileInfoIndex.getEntryByCanonicalKey(key)
             if (entry == null || !matchesIndexedFile(entry, key)) {
-                failed.set(key, toCanonicalFileUri(key.slice('file:'.length)))
+                const rawTarget = key.startsWith('file:')
+                    ? key.slice('file:'.length)
+                    : key.startsWith('uri:')
+                        ? key.slice('uri:'.length)
+                        : key.startsWith('raw:')
+                            ? key.slice('raw:'.length)
+                            : key
+                failed.set(key, toCanonicalFileUri(rawTarget))
                 continue
             }
             if (entry.status === 'skippedSizeLimit') {

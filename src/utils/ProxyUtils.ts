@@ -92,7 +92,7 @@ export function getProxyAgent (url: string): HttpProxyAgent | HttpsProxyAgent | 
     if (parsedUrl.protocol === 'https:') {
         const httpsProxy = proxyEnvironmentVariables.HTTPS_PROXY;
         if (httpsProxy !== undefined && httpsProxy !== null && httpsProxy !== '') {
-            return new HttpProxyAgent({
+            return new HttpsProxyAgent({
                 proxy: httpsProxy
             });
         }

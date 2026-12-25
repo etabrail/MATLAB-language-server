@@ -673,4 +673,33 @@ describe('MatlabHoverFormatter (Wave 8b)', () => {
         assert.ok(!nestedMethodMd.includes('%{'), nestedMethodMd)
         assert.ok(!nestedMethodMd.includes('%}'), nestedMethodMd)
     })
+
+    it('formats hover for root struct variables initialized via dotted field writes', () => {
+        const fileInfoIndex = new FileInfoIndex()
+        const uri = 'file:///repo/structHover.m'
+        const src = 'function structHover()\n    s.a = 1;\nend\n'
+        const fn = makeRawFn('structHover', [0, 9, 0, 20], [0, 0, 2, 3], {
+            variableDefinitions: [{
+                name: 's.a',
+                range: [1, 4, 1, 7],
+                components: [
+                    { name: 's', range: [1, 4, 1, 5] },
+                    { name: 'a', range: [1, 6, 1, 7] }
+                ]
+            }]
+        })
+        fileInfoIndex.parseAndStoreCodeInfo(uri, makeBaseCodeInfo({
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [fn]
+            }
+        }), src)
+
+        const rootMd = formatResolvedHover([Location.create(uri, toRange([1, 4, 1, 5]))], fileInfoIndex)
+        assert.ok(rootMd != null, 'Expected non-null hover for root struct variable s')
+        assert.ok(rootMd.includes('s'), rootMd)
+    })
 })

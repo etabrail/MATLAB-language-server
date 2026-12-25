@@ -492,5 +492,46 @@ describe('MatlabRunResolver', () => {
                 await fs.rm(tmpDir, { recursive: true, force: true })
             }
         })
+
+        it('continues past a sibling directory to resolve <path>.m', async () => {
+            const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'matlab-run-dir-sibling-'))
+            try {
+                const wsDir = path.join(tmpDir, 'ws')
+                const siblingDir = path.join(wsDir, 'setup')
+                const scriptPath = path.join(wsDir, 'setup.m')
+                const callerPathLocal = path.join(wsDir, 'caller.m')
+                await fs.mkdir(siblingDir, { recursive: true })
+                await fs.writeFile(scriptPath, 'a = 1;\n')
+
+                const fileInfoIndex = new FileInfoIndex()
+                const seeded = commitNavigationFixtureSource(fileInfoIndex, {
+                    uri: scriptPath,
+                    rawSource: 'a = 1;\n',
+                    codeInfo: buildNavigationCodeInfo('a = 1;\n'),
+                    lifecycleState: 'closed'
+                })
+                const scriptEntry = fileInfoIndex.getEntry(seeded.canonicalUri)!
+
+                const resolver = new MatlabRunResolver({
+                    pathResolver: { resolvePath: async () => ({ status: 'not_found' }) },
+                    lookupEntry: (_uri, key) => key === scriptEntry.canonicalKey ? scriptEntry : undefined,
+                    isUriInWorkspace: (uri) => isPathWithinFolder(uri, wsDir),
+                    allowExternal: true
+                })
+
+                const noExtTarget = path.join(wsDir, 'setup').replace(/\\/g, '/')
+                const { callerUri, runCall } = extractSingleRunCall(callerPathLocal, `run('${noExtTarget}')`)
+                const res = await resolver.resolve(runCall, {
+                    callerUri,
+                    synchronizedWorkingDirectory: wsDir,
+                    isNestedScript: false,
+                    hasCdInScope: false
+                })
+                assert.strictEqual(res.status, 'local')
+                assert.strictEqual(res.uri, seeded.canonicalUri)
+            } finally {
+                await fs.rm(tmpDir, { recursive: true, force: true })
+            }
+        })
     })
 })

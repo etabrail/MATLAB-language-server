@@ -51,7 +51,8 @@ const SHUTDOWN_POLL_INTERVAL_MS = 50
  */
 export async function launchNewMatlab (
     matlabLifecycleManager: MatlabLifecycleManager,
-    onSessionCreated?: (session: MatlabSession) => void
+    onSessionCreated?: (session: MatlabSession) => void,
+    isCancelled?: () => boolean
 ): Promise<MatlabSession> {
     LifecycleNotificationHelper.didMatlabLaunchFail = false
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
@@ -60,11 +61,17 @@ export async function launchNewMatlab (
 
     // Trigger licensing workflows if required
     const configuration = await ConfigurationManager.getConfiguration()
+    if (isCancelled?.() === true) {
+        throw new Error('MATLAB startup cancelled')
+    }
     if (configuration.signIn) {
         const licensing = new Licensing()
 
         if (!licensing.isLicensed()) {
             const url = await startLicensingServer(staticFolderPath, matlabLifecycleManager)
+            if (isCancelled?.() === true) {
+                throw new Error('MATLAB startup cancelled')
+            }
 
             // If there's no cached licensing, start licensing server and send the url to the client
             NotificationService.sendNotification(Notification.LicensingServerUrl, url)
@@ -84,23 +91,36 @@ export async function launchNewMatlab (
                 }
                 const onStartLicensed = (): void => {
                     if (settled) return
-                    cleanup()
+                    matlabLifecycleManager.eventEmitter.removeListener('StartLicensedMatlab', onStartLicensed)
                     void (async () => {
                         try {
                             // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
                             environmentVariables = await licensing.setupEnvironmentVariables()
-                            const session = await startMatlabSession(environmentVariables, onSessionCreated)
-                            if (!settled) {
-                                settled = true
-                                resolve(session)
+                            if (settled || isCancelled?.() === true) {
+                                onCancelled()
+                                return
                             }
+                            const session = await startMatlabSession(environmentVariables, onSessionCreated)
+                            if (settled || isCancelled?.() === true) {
+                                void session.shutdownAndWait()
+                                onCancelled()
+                                return
+                            }
+                            settled = true
+                            cleanup()
+                            resolve(session)
                         } catch (err: unknown) {
                             if (!settled) {
                                 settled = true
+                                cleanup()
                                 reject(err)
                             }
                         }
                     })()
+                }
+                if (isCancelled?.() === true) {
+                    onCancelled()
+                    return
                 }
                 // Setup a onetime event listener for starting matlab session with licensing environment variables.
                 // The 'StartLicensedMatlab' event will be fired by the licensing server after licensing is successful.
@@ -111,6 +131,9 @@ export async function launchNewMatlab (
             // Found cached licensing, so just marshal environment variables and pass it on for MATLAB launch.
             NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
             environmentVariables = await licensing.setupEnvironmentVariables()
+            if (isCancelled?.() === true) {
+                throw new Error('MATLAB startup cancelled')
+            }
             return await startMatlabSession(environmentVariables, onSessionCreated)
         }
     } else {
@@ -783,15 +806,54 @@ async function getMatlabLaunchCommand (outFile: string, launchDirectory: string 
         args.push('-wait')
     }
 
-    const argsFromSettings = ConfigurationManager.getArgument(Argument.MatlabLaunchCommandArguments) ?? null
-    if (argsFromSettings != null) {
-        args.push(argsFromSettings)
+    const argsFromSettings = ConfigurationManager.getArgument(Argument.MatlabLaunchCommandArguments)?.trim() ?? ''
+    if (argsFromSettings.length > 0) {
+        args.push(...splitLaunchCommandArgs(argsFromSettings))
     }
 
     return {
         command,
         args
     }
+}
+
+export function splitLaunchCommandArgs (rawArgs: string): string[] {
+    const tokens: string[] = []
+    let current = ''
+    let activeQuote: '"' | "'" | null = null
+    let hasToken = false
+
+    for (let i = 0; i < rawArgs.length; i++) {
+        const ch = rawArgs[i]
+        if (activeQuote != null) {
+            if (ch === activeQuote) {
+                activeQuote = null
+            } else if (ch === '\\' && activeQuote === '"' && i + 1 < rawArgs.length && (rawArgs[i + 1] === '"' || rawArgs[i + 1] === '\\')) {
+                current += rawArgs[i + 1]
+                i++
+            } else {
+                current += ch
+            }
+        } else if (ch === '"' || ch === "'") {
+            activeQuote = ch
+            hasToken = true
+        } else if (/\s/.test(ch)) {
+            if (hasToken) {
+                tokens.push(current)
+                current = ''
+                hasToken = false
+            }
+        } else {
+            current += ch
+            hasToken = true
+        }
+    }
+
+    if (hasToken) {
+        tokens.push(current)
+    }
+
+    return tokens
 }
 
 async function getMatlabExecutablePath (matlabroot: string): Promise<string> {

@@ -696,7 +696,30 @@ export async function resolveClassByName (
         }
     }
 
-    if (BUILTIN_PRIMITIVE_TYPES.has(rawClassName.toLowerCase())) {
+    const lowerRawClassName = rawClassName.toLowerCase()
+    if (!rawClassName.includes('.') && BUILTIN_PRIMITIVE_TYPES.has(lowerRawClassName)) {
+        // Workspace `.m` classes can shadow builtin primitive/datatype names, and `.m`-backed MATLAB
+        // datatypes (`table`, `timetable`, `datetime`, `duration`, `calendarDuration`, `categorical`)
+        // have inspectable properties and methods when external class metadata is available.
+        const isDotMBackedDatatype =
+            lowerRawClassName === 'table' ||
+            lowerRawClassName === 'timetable' ||
+            lowerRawClassName === 'datetime' ||
+            lowerRawClassName === 'duration' ||
+            lowerRawClassName === 'calendarduration' ||
+            lowerRawClassName === 'categorical'
+        const pathRes = await resolveExpr(rawClassName, contextUri)
+        if (pathRes.status === 'resolved' && deps.isUriInWorkspace(pathRes.uri)) {
+            const wsHit = await tryResolveSingleClassExpr(rawClassName, false)
+            if (wsHit.kind !== 'not_found') {
+                return wsHit
+            }
+        } else if (isDotMBackedDatatype) {
+            const datatypeHit = await tryResolveSingleClassExpr(rawClassName, false)
+            if (datatypeHit.kind !== 'not_found') {
+                return datatypeHit
+            }
+        }
         return {
             kind: 'primitive_type',
             qualifiedName: rawClassName

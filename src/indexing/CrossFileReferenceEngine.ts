@@ -100,6 +100,7 @@ import {
     BUILTIN_PRIMITIVE_TYPES,
     collectFolderSymbolInventory,
     FileDynamicDispatchAnalysis,
+    isPrimitiveTypeProvablyIncompatible,
     isWorkspaceClassKeyProvablyIncompatible,
     parseTypedProperties,
     privateDirectoryVisits,
@@ -4574,10 +4575,22 @@ async function collectCandidatesForFile (
                 )
             }
             if (resolved.kind === 'primitive_type') {
-                return true
+                return isPrimitiveTypeProvablyIncompatible(
+                    resolved.qualifiedName,
+                    target.canonicalClassDefKey,
+                    target.qualifiedClassName,
+                    staticInheritance?.hierarchy ?? null,
+                    staticInheritance?.inheritingSubclassKeys ?? new Set()
+                )
             }
             if (resolved.kind === 'not_found' && !propType.includes('.') && BUILTIN_PRIMITIVE_TYPES.has(propType.toLowerCase())) {
-                return true
+                return isPrimitiveTypeProvablyIncompatible(
+                    propType,
+                    target.canonicalClassDefKey,
+                    target.qualifiedClassName,
+                    staticInheritance?.hierarchy ?? null,
+                    staticInheritance?.inheritingSubclassKeys ?? new Set()
+                )
             }
             return false
         }
@@ -4613,7 +4626,13 @@ async function collectCandidatesForFile (
                     receiverResolutionDeps
                 )
                 if (resolvedRecv.kind === 'primitive_type') {
-                    return true
+                    return isPrimitiveTypeProvablyIncompatible(
+                        resolvedRecv.qualifiedName,
+                        target.canonicalClassDefKey,
+                        target.qualifiedClassName,
+                        staticInheritance?.hierarchy ?? null,
+                        staticInheritance?.inheritingSubclassKeys ?? new Set()
+                    )
                 }
                 if (resolvedRecv.kind === 'workspace_class') {
                     return isWorkspaceClassKeyProvablyIncompatible(

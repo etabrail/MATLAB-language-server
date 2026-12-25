@@ -153,10 +153,16 @@ export class ConfigurationManager {
         this.hasConfigurationCapability = ClientCapabilitiesManager.hasWorkspaceConfiguration()
 
         if (ClientCapabilitiesManager.hasDynamicConfigurationRegistration()) {
-            void connection.client.register(DidChangeConfigurationNotification.type)
+            void Promise.resolve(connection.client.register(DidChangeConfigurationNotification.type)).catch(err => {
+                console.error(`Error registering DidChangeConfigurationNotification: ${String(err)}`)
+            })
         }
 
-        connection.onDidChangeConfiguration(params => { void this.handleConfigurationChanged(params) })
+        connection.onDidChangeConfiguration(params => {
+            void this.handleConfigurationChanged(params).catch(err => {
+                console.error(`Error handling configuration change: ${String(err)}`)
+            })
+        })
     }
 
     /**
@@ -264,7 +270,13 @@ export class ConfigurationManager {
                 const callbacks = this.settingChangeCallbacks.get(settingName)
                 if (callbacks != null) {
                     for (const callback of callbacks) {
-                        void callback(newConfiguration)
+                        try {
+                            void Promise.resolve(callback(newConfiguration)).catch(err => {
+                                console.error(`Error in setting callback for '${settingName}': ${String(err)}`)
+                            })
+                        } catch (err) {
+                            console.error(`Error in setting callback for '${settingName}': ${String(err)}`)
+                        }
                     }
                 }
             }
