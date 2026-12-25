@@ -881,4 +881,215 @@ describe('FieldPathProvider structShapeWithStatus (Wave 9b)', () => {
         assert.ok(deep.outcome === 'analyzed')
         assert.deepStrictEqual(Object.keys(deep.fields.constructor.children ?? {}), ['toString'])
     })
+
+    it('retains unresolved coverage and partial status when a subtree recursive visitor fails to close', async () => {
+        const leafArgs = Array.from({ length: 31 }, (_, i) => `'f${i}', ${i}`).join(', ')
+        const groupArgs = [
+            ...Array.from({ length: 32 }, (_, i) => `'g${i}', t`),
+            "'z', 1"
+        ].join(', ')
+        const visitor = [
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ]
+
+        // Direct subtree visitor: encode(s.box) hits the per-receiver enumeration cap.
+        const directSubtreeSrc = [
+            'function y = consumer()',
+            `t = struct(${leafArgs});`,
+            `inner = struct(${groupArgs});`,
+            "s = struct('box', inner, 'other', 1);",
+            'y = encode(s.box);',
+            'end',
+            ...visitor
+        ].join('\n')
+
+        // Nested subtree visitor: encode(s.child.sub) is hidden under maxDepth = 1.
+        const nestedSubtreeSrc = [
+            'function y = consumer()',
+            `t = struct(${leafArgs});`,
+            `inner = struct(${groupArgs});`,
+            "s = struct('child', struct('sub', inner), 'other', 1);",
+            'y = encode(s.child.sub);',
+            'end',
+            ...visitor
+        ].join('\n')
+
+        for (const siteMode of ['counts', 'sampled'] as const) {
+            const hDirect = createFieldAnalysisProviderHarness()
+            const directUri = hDirect.addFile('/repo/directSubtree.m', directSubtreeSrc)
+            const directRes = await hDirect.provider.handleStructShapeWithStatusRequest(
+                { target: hDirect.target(directUri, 3, 0), maxDepth: 1, siteMode },
+                hDirect.documentManager
+            )
+            assert.ok(directRes.outcome === 'analyzed')
+            assert.strictEqual(directRes.truncatedByDepth, true)
+            assert.strictEqual(directRes.unresolvedCandidateCount, 2)
+            assert.deepStrictEqual(directRes.coverageCauses, [
+                { kind: 'unresolved_candidates', affects: ['consumed'] }
+            ])
+            assert.strictEqual(directRes.fields.box.status, 'partial')
+            assert.strictEqual(directRes.fields.box.truncatedByDepth, true)
+            assert.strictEqual(directRes.fields.other.status, undefined)
+            assert.strictEqual(directRes.fields.other.truncatedByDepth, undefined)
+            sinon.restore()
+
+            const hNested = createFieldAnalysisProviderHarness()
+            const nestedUri = hNested.addFile('/repo/nestedSubtree.m', nestedSubtreeSrc)
+            const nestedRes = await hNested.provider.handleStructShapeWithStatusRequest(
+                { target: hNested.target(nestedUri, 3, 0), maxDepth: 1, siteMode },
+                hNested.documentManager
+            )
+            assert.ok(nestedRes.outcome === 'analyzed')
+            assert.strictEqual(nestedRes.truncatedByDepth, true)
+            assert.strictEqual(nestedRes.unresolvedCandidateCount, 2)
+            assert.deepStrictEqual(nestedRes.coverageCauses, [
+                { kind: 'unresolved_candidates', affects: ['consumed'] }
+            ])
+            assert.strictEqual(nestedRes.fields.child.status, 'partial')
+            assert.strictEqual(nestedRes.fields.child.truncatedByDepth, true)
+            assert.strictEqual(nestedRes.fields.other.status, undefined)
+            assert.strictEqual(nestedRes.fields.other.truncatedByDepth, undefined)
+            sinon.restore()
+        }
+    })
+
+    it('propagates partial status to parents when field_limit omits nested children', async () => {
+        // Case A: g0..g30 have 31 children each (31*32 = 992), g31 has 32 children (33 nodes -> total 1025).
+        // At maxDepth 2, g31's 32nd child (f9 in sorted order) is omitted so g31 becomes partial while g0..g30 stay complete.
+        const leaf31 = Array.from({ length: 31 }, (_, i) => `'f${i}', ${i}`).join(', ')
+        const leaf32 = Array.from({ length: 32 }, (_, i) => `'f${i}', ${i}`).join(', ')
+        const groupsA = [
+            ...Array.from({ length: 31 }, (_, i) => `'g${String(i).padStart(2, '0')}', t31`),
+            "'g31', t32"
+        ].join(', ')
+        const srcA = [
+            'function s = build()',
+            `t31 = struct(${leaf31});`,
+            `t32 = struct(${leaf32});`,
+            `s = struct(${groupsA});`,
+            'end'
+        ].join('\n')
+
+        const hA = createFieldAnalysisProviderHarness()
+        const uriA = hA.addFile('/repo/nestedOverflow.m', srcA)
+        const resA = await hA.provider.handleStructShapeWithStatusRequest(
+            { target: hA.target(uriA, 3, 0), maxDepth: 2, siteMode: 'counts' },
+            hA.documentManager
+        )
+        assert.ok(resA.outcome === 'analyzed')
+        assert.strictEqual(countEncodedFields(resA.fields), 1024)
+        assert.strictEqual(resA.truncatedByDepth, false)
+        assert.deepStrictEqual(resA.coverageCauses, [
+            { kind: 'field_limit', affects: ['produced', 'consumed'] }
+        ])
+        for (let i = 0; i < 31; i++) {
+            const key = `g${String(i).padStart(2, '0')}`
+            assert.strictEqual(resA.fields[key].status, undefined)
+            assert.strictEqual(Object.keys(resA.fields[key].children ?? {}).length, 31)
+        }
+        assert.strictEqual(resA.fields.g31.status, 'partial')
+        assert.strictEqual(resA.fields.g31.truncatedByDepth, undefined)
+        assert.strictEqual(Object.keys(resA.fields.g31.children ?? {}).length, 31)
+        sinon.restore()
+
+        // Case B: g0..g30 have 31 children (992), g31 has 30 children (31 -> 1023), z is node #1024 with hidden child 'sub'.
+        const leaf30 = Array.from({ length: 30 }, (_, i) => `'f${i}', ${i}`).join(', ')
+        const groupsB = [
+            ...Array.from({ length: 31 }, (_, i) => `'g${String(i).padStart(2, '0')}', t31`),
+            "'g31', t30",
+            "'z', struct('sub', 1)"
+        ].join(', ')
+        const srcB = [
+            'function s = build()',
+            `t31 = struct(${leaf31});`,
+            `t30 = struct(${leaf30});`,
+            `s = struct(${groupsB});`,
+            'end'
+        ].join('\n')
+
+        const hB = createFieldAnalysisProviderHarness()
+        const uriB = hB.addFile('/repo/parentAtLimit.m', srcB)
+        const resB = await hB.provider.handleStructShapeWithStatusRequest(
+            { target: hB.target(uriB, 3, 0), maxDepth: 2, siteMode: 'counts' },
+            hB.documentManager
+        )
+        assert.ok(resB.outcome === 'analyzed')
+        assert.strictEqual(countEncodedFields(resB.fields), 1024)
+        assert.strictEqual(resB.truncatedByDepth, false)
+        assert.deepStrictEqual(resB.coverageCauses, [
+            { kind: 'field_limit', affects: ['produced', 'consumed'] }
+        ])
+        assert.strictEqual(resB.fields.g31.status, undefined)
+        assert.strictEqual(resB.fields.z.status, 'partial')
+        assert.strictEqual(resB.fields.z.children, undefined)
+        assert.strictEqual(resB.fields.z.truncatedByDepth, undefined)
+    })
+
+    it('propagates partial status across multiple hidden depth levels at depth 1', async () => {
+        const visitor = [
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        ]
+
+        const deepProdSrc = [
+            'function y = consumer(p)',
+            "s = struct('child', struct('mid', struct('u', p)), 'z', 1);",
+            'v = s.child.mid.u.gain;',
+            'y = encode(s);',
+            'end',
+            ...visitor
+        ].join('\n')
+
+        const deepConsSrc = [
+            'function y = consumer(k)',
+            "s = struct('child', struct('mid', struct('u', struct('gain', 1))), 'z', 1);",
+            'v = s.child.mid.u.(k);',
+            'y = encode(s);',
+            'end',
+            ...visitor
+        ].join('\n')
+
+        const hProd = createFieldAnalysisProviderHarness()
+        const prodUri = hProd.addFile('/repo/deepProd.m', deepProdSrc)
+        const prodRes = await hProd.provider.handleStructShapeWithStatusRequest(
+            { target: hProd.target(prodUri, 1, 0), maxDepth: 1, siteMode: 'counts' },
+            hProd.documentManager
+        )
+        assert.ok(prodRes.outcome === 'analyzed')
+        assert.strictEqual(prodRes.fields.child.status, 'partial')
+        assert.strictEqual(prodRes.fields.child.truncatedByDepth, true)
+        assert.strictEqual(prodRes.fields.z.status, undefined)
+        sinon.restore()
+
+        const hCons = createFieldAnalysisProviderHarness()
+        const consUri = hCons.addFile('/repo/deepCons.m', deepConsSrc)
+        const consRes = await hCons.provider.handleStructShapeWithStatusRequest(
+            { target: hCons.target(consUri, 1, 0), maxDepth: 1, siteMode: 'counts' },
+            hCons.documentManager
+        )
+        assert.ok(consRes.outcome === 'analyzed')
+        assert.strictEqual(consRes.fields.child.status, 'partial')
+        assert.strictEqual(consRes.fields.child.truncatedByDepth, true)
+        assert.strictEqual(consRes.fields.z.status, undefined)
+        assert.deepStrictEqual(consRes.coverageCauses, [
+            { kind: 'unresolved_candidates', affects: ['consumed'] }
+        ])
+    })
 })

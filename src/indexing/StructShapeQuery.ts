@@ -1823,19 +1823,27 @@ export async function describeStructShapeFromGraph (
         }
     }
 
-    // Attach subtree-scoped consumed taints to matching nodes
-    for (const [pk, findings] of consumedSubtreeTaints) {
-        const segs = pk.split('.')
+    const attachConsumedSubtreeTaint = (segs: readonly string[], findings: FieldCandidates): void => {
+        if (segs.length === 0 || !segs.every(isValidMatlabFieldName)) {
+            candidates.addAll(findings)
+            return
+        }
+        const pk = pathToKey(segs)
         // Preserve optional reads and existence checks. A default or a
         // different caller supplies the value if this producer lacks the key.
         const target = ensureConsumedNode(segs.slice(0, analysisDepth))
         if (segs.length <= analysisDepth && target.hasExistenceCheck && target.consumed === 'optional' &&
             graph.getPathPresence(projBase, [...projPrefix, ...segs]) === 'never') {
             escapedPaths.delete(pk)
-            continue
+            return
         }
         candidates.addAll(findings)
         target.hasUnresolved = true
+    }
+
+    // Attach subtree-scoped consumed taints to matching nodes
+    for (const [pk, findings] of consumedSubtreeTaints) {
+        attachConsumedSubtreeTaint(pk.split('.'), findings)
     }
     const consumedHasEscapeTaint = escapedPaths.size > 0
 
@@ -2710,12 +2718,10 @@ export async function describeStructShapeFromGraph (
             const receivers = prefix.length === 0 ? visitorInputs(graph, [...nodes.values()], consumedVisitedNodes) : []
             if (!closedTree || produced == null || produced.size === 0 || consumed == null ||
                 !coversRecursiveVisit(visit, produced, consumed, graph, receivers)) {
-                if (prefix.length === 0) candidates.addAll(findings)
-                else {
-                    const key = pathToKey(prefix)
-                    const output = consumedSubtreeTaints.get(key) ?? new FieldCandidates()
-                    output.addAll(findings)
-                    consumedSubtreeTaints.set(key, output)
+                if (prefix.length === 0) {
+                    candidates.addAll(findings)
+                } else {
+                    attachConsumedSubtreeTaint(prefix, findings)
                 }
             }
         }

@@ -8681,4 +8681,41 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             }
         }
     })
+
+    it('projects a 10-way depth-8 shared DAG with a recursive visitor at depth 1 in bounded time without field_limit', async () => {
+        const lines = ['function y = dagVisitor()', 'q0 = struct();']
+        for (let d = 1; d <= 8; d++) {
+            const p = `q${d - 1}`
+            lines.push(
+                `q${d} = struct('a',{${p}},'b',{${p}},'c',{${p}},'d',{${p}},'e',{${p}},'f',{${p}},'g',{${p}},'h',{${p}},'i',{${p}},'j',{${p}});`
+            )
+        }
+        lines.push(
+            'y = encode(q8);',
+            'end',
+            'function text = encode(value)',
+            "text = '';",
+            'if isstruct(value)',
+            '    keys = fieldnames(value);',
+            '    for i = 1:numel(keys)',
+            '        key = keys{i};',
+            '        text = encode(value.(key));',
+            '    end',
+            'end',
+            'end'
+        )
+        const src = lines.join('\n')
+        const ws = makeWorkspace()
+        const uri = ws.addFile('/repo/dagVisitor.m', src)
+        const t0 = Date.now()
+        const shallow = await ws.queryShape(uri, findPos(src, 'q8', 0), 1, 'counts')
+        assert.ok(Date.now() - t0 < 5000, 'Depth-1 shared DAG projection with visitor took unexpectedly long')
+        assert.deepStrictEqual(Object.keys(shallow.fields), ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'])
+        assert.strictEqual(shallow.truncatedByDepth, true)
+        assert.strictEqual(shallow.coverageCauses.some(cause => cause.kind === 'field_limit'), false)
+        for (const key of Object.keys(shallow.fields)) {
+            assert.strictEqual(shallow.fields[key].truncatedByDepth, true)
+            assert.deepStrictEqual(shallow.fields[key].children, {})
+        }
+    })
 })

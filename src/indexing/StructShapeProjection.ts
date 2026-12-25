@@ -117,8 +117,11 @@ export class StructShapeProjection {
     private fieldCount = 0
     private fieldLimitReached = false
     private truncatedByDepth = false
+    private partialBackEdges = 0
     private readonly producedPartialMemo = new Map<ReadonlyMap<string, ProducedShapeField>, boolean>()
     private readonly consumedPartialMemo = new Map<ReadonlyMap<string, ConsumedShapeField>, boolean>()
+    private readonly producedPartialVisiting = new Set<ReadonlyMap<string, ProducedShapeField>>()
+    private readonly consumedPartialVisiting = new Set<ReadonlyMap<string, ConsumedShapeField>>()
 
     private constructor (
         private readonly maxDepth: number,
@@ -131,6 +134,9 @@ export class StructShapeProjection {
         maxDepth: number,
         siteMode: StructShapeSiteMode
     ): ProjectedStructShape {
+        if (!Number.isInteger(maxDepth) || maxDepth < 1) {
+            throw new RangeError(`maxDepth must be a positive integer, got ${maxDepth}`)
+        }
         const projection = new StructShapeProjection(maxDepth, siteMode)
         const { record } = projection.projectLevel(producedFields, consumedFields, 1)
         return {
@@ -152,15 +158,27 @@ export class StructShapeProjection {
         if (children == null || children.size === 0) return false
         const cached = this.producedPartialMemo.get(children)
         if (cached != null) return cached
-        let partial = false
-        for (const [key, field] of children) {
-            if (!isValidMatlabFieldName(key)) continue
-            if (field.analysisLimited || field.unresolved.size > 0 || this.hasPartialProducedDescendant(field.children)) {
-                partial = true
-                break
-            }
+        if (this.producedPartialVisiting.has(children)) {
+            this.partialBackEdges += 1
+            return false
         }
-        this.producedPartialMemo.set(children, partial)
+        const backEdgesBefore = this.partialBackEdges
+        this.producedPartialVisiting.add(children)
+        let partial = false
+        try {
+            for (const [key, field] of children) {
+                if (!isValidMatlabFieldName(key)) continue
+                if (field.analysisLimited || field.unresolved.size > 0 || this.hasPartialProducedDescendant(field.children)) {
+                    partial = true
+                    break
+                }
+            }
+        } finally {
+            this.producedPartialVisiting.delete(children)
+        }
+        if (partial || this.partialBackEdges === backEdgesBefore) {
+            this.producedPartialMemo.set(children, partial)
+        }
         return partial
     }
 
@@ -168,15 +186,27 @@ export class StructShapeProjection {
         if (children == null || children.size === 0) return false
         const cached = this.consumedPartialMemo.get(children)
         if (cached != null) return cached
-        let partial = false
-        for (const [key, field] of children) {
-            if (!isValidMatlabFieldName(key)) continue
-            if (field.hasUnresolved || this.hasPartialConsumedDescendant(field.children)) {
-                partial = true
-                break
-            }
+        if (this.consumedPartialVisiting.has(children)) {
+            this.partialBackEdges += 1
+            return false
         }
-        this.consumedPartialMemo.set(children, partial)
+        const backEdgesBefore = this.partialBackEdges
+        this.consumedPartialVisiting.add(children)
+        let partial = false
+        try {
+            for (const [key, field] of children) {
+                if (!isValidMatlabFieldName(key)) continue
+                if (field.hasUnresolved || this.hasPartialConsumedDescendant(field.children)) {
+                    partial = true
+                    break
+                }
+            }
+        } finally {
+            this.consumedPartialVisiting.delete(children)
+        }
+        if (partial || this.partialBackEdges === backEdgesBefore) {
+            this.consumedPartialMemo.set(children, partial)
+        }
         return partial
     }
 
@@ -229,6 +259,9 @@ export class StructShapeProjection {
             const consumed: StructFieldConsumption = cf?.consumed ?? 'never'
             const hasExistenceCheck = cf?.hasExistenceCheck === true
             const nodeTruncated = hidden || pf?.truncatedByDepth === true || cf?.truncatedByDepth === true
+            if (nodeTruncated) {
+                this.truncatedByDepth = true
+            }
 
             const rawProducers = produced === 'never' ? [] : (pf?.sites.map(entry => entry.occurrence) ?? [])
             const rawReaders = consumed === 'never' ? [] : (cf?.readers.values() ?? [])
