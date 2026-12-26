@@ -619,14 +619,17 @@ describe('PathSynchronizer', () => {
         const events: string[] = []
         let failRmpathOnce = true
 
+        const matlabFolderFsPath = process.platform === 'win32' ? 'C:\\repo\\matlab' : '/C:/repo/matlab'
+        const testsFolderFsPath = process.platform === 'win32' ? 'C:\\repo\\matlab\\tests' : '/C:/repo/matlab/tests'
+
         mockMvm.isReady.returns(true)
         mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
             events.push(`${fn}:${String(args?.[0] ?? '')}`)
             if (fn === 'pwd') {
-                return { result: ['C:\\repo\\matlab'] }
+                return { result: [matlabFolderFsPath] }
             }
             if (fn === 'path') {
-                return { result: ['C:\\repo\\matlab\\tests'] }
+                return { result: [testsFolderFsPath] }
             }
             if (fn === 'rmpath' && failRmpathOnce) {
                 failRmpathOnce = false

@@ -193,6 +193,60 @@ export function classifyCanonicalFileKey (
     return fileKey.startsWith(folder.descendantPrefix) ? 'descendant' : 'outside'
 }
 
+function formatPosixFileUri (authority: string, rawPath: string): string {
+    const normalizedPath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+    const formatted = URI.from({ scheme: 'file', authority, path: normalizedPath }).toString()
+    // vscode-uri's _asFormatted unconditionally lowercases leading /[A-Z]:/ drive-like path
+    // segments on all platforms, which breaks POSIX case sensitivity (e.g. /C:/foo -> /c%3A/foo).
+    if (
+        normalizedPath.length >= 3 &&
+        normalizedPath[0] === '/' &&
+        normalizedPath[2] === ':' &&
+        normalizedPath[1] >= 'A' &&
+        normalizedPath[1] <= 'Z'
+    ) {
+        const prefix = URI.from({ scheme: 'file', authority, path: '/' }).toString()
+        const lowerDrive = `${normalizedPath[1].toLowerCase()}%3A`
+        if (formatted.startsWith(`${prefix}${lowerDrive}`)) {
+            return `${prefix}${normalizedPath[1]}%3A${formatted.slice(prefix.length + lowerDrive.length)}`
+        }
+    }
+    return formatted
+}
+
+function fsPathToCanonicalFileUri (normalizedFsPath: string, platform: NodeJS.Platform): string {
+    if (platform === 'win32') {
+        if (WINDOWS_UNC_PATH_REGEX.test(normalizedFsPath)) {
+            const withoutPrefix = normalizedFsPath.slice(2).replace(/\\/g, '/')
+            const slashIdx = withoutPrefix.indexOf('/')
+            if (slashIdx > 0) {
+                return URI.from({
+                    scheme: 'file',
+                    authority: withoutPrefix.slice(0, slashIdx),
+                    path: withoutPrefix.slice(slashIdx)
+                }).toString()
+            }
+        }
+        let posixPath = normalizedFsPath.replace(/\\/g, '/')
+        if (WINDOWS_DRIVE_PATH_REGEX.test(normalizedFsPath)) {
+            posixPath = `/${posixPath[0].toLowerCase()}${posixPath.slice(1)}`
+        } else if (!posixPath.startsWith('/')) {
+            posixPath = `/${posixPath}`
+        }
+        return URI.from({ scheme: 'file', path: posixPath }).toString()
+    }
+
+    if (normalizedFsPath.startsWith('//') && !normalizedFsPath.startsWith('///')) {
+        const rest = normalizedFsPath.slice(2)
+        const slashIdx = rest.indexOf('/')
+        if (slashIdx > 0) {
+            return formatPosixFileUri(rest.slice(0, slashIdx), rest.slice(slashIdx))
+        }
+    }
+
+    return formatPosixFileUri('', normalizedFsPath)
+}
+
 /**
  * Converts a filesystem path or file: URI into the single canonical URI representation
  * stored on MatlabCodeInfo.uri and returned in LSP Location objects.
@@ -213,19 +267,8 @@ export function toCanonicalFileUri (
         if (parsed.authority.length > 0 && parsed.path.length === 0) {
             return uriOrFsPath
         }
-        if (platform !== 'win32' && parsed.authority.length > 0) {
-            const normalizedPath = stripTrailingSeparator(path.posix.normalize(parsed.path), 'linux')
-            return URI.from({
-                scheme: 'file',
-                authority: parsed.authority,
-                path: normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`
-            }).toString()
-        }
-        if (platform === process.platform) {
-            return URI.file(stripTrailingSeparator(path.normalize(parsed.fsPath), platform)).toString()
-        }
         const normalizedPath = uriToNormalizedFsPathForPlatform(parsed, platform)
-        return URI.from({ scheme: 'file', path: normalizedPath }).toString()
+        return fsPathToCanonicalFileUri(normalizedPath, platform)
     }
 
     if (platform !== 'win32' && uriOrFsPath.startsWith('//') && !uriOrFsPath.startsWith('///')) {
@@ -234,21 +277,14 @@ export function toCanonicalFileUri (
         if (slashIdx > 0) {
             const authority = rest.slice(0, slashIdx)
             const normalizedPath = stripTrailingSeparator(path.posix.normalize(rest.slice(slashIdx)), 'linux')
-            return URI.from({
-                scheme: 'file',
-                authority,
-                path: normalizedPath.startsWith('/') ? normalizedPath : `/${normalizedPath}`
-            }).toString()
+            return formatPosixFileUri(authority, normalizedPath)
         }
     }
 
     if (isAbsoluteFsPath(uriOrFsPath, platform)) {
-        if (platform === process.platform) {
-            return URI.file(stripTrailingSeparator(path.normalize(uriOrFsPath), platform)).toString()
-        }
         const pathLib = platform === 'win32' ? path.win32 : path.posix
         const normalized = stripTrailingSeparator(pathLib.normalize(uriOrFsPath), platform)
-        return URI.from({ scheme: 'file', path: normalized }).toString()
+        return fsPathToCanonicalFileUri(normalized, platform)
     }
 
     return uriOrFsPath

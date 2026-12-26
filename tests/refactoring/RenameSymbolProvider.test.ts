@@ -4738,10 +4738,13 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 isR2019bOrLater: true,
                 isR2026aOrLater: false
             }
+            const oldStyleClassPath = process.platform === 'win32'
+                ? 'C:\\other\\@OldStyleCls\\OldStyleCls.m'
+                : '/other/@OldStyleCls/OldStyleCls.m'
             h.probeHandler.fn = (req) => ({
                 candidate: req.candidate,
                 contextDir: req.contextDir ?? '',
-                entries: req.candidate === 'OldStyleCls' ? ['C:\\other\\@OldStyleCls\\OldStyleCls.m  % OldStyleCls constructor'] : [],
+                entries: req.candidate === 'OldStyleCls' ? [`${oldStyleClassPath}  % OldStyleCls constructor`] : [],
                 isBuiltin: false,
                 existCode: 2,
                 hasLoadedSimulinkModel: false

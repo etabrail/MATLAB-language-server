@@ -2658,12 +2658,15 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(entityGroupUris.size, sourceUris.length, 'Every outgoing file group must hold at least one entity')
         }
 
+        const fixtureRoot = process.platform === 'win32' ? 'C:/fixture' : '/fixture'
+        const externalRoot = process.platform === 'win32' ? 'C:/other' : '/other'
+
         describe('V9 resolution', () => {
-            const root = 'C:/fixture'
+            const root = fixtureRoot
             const main = toCanonicalFileUri(root + '/main.m')
             const helper = toCanonicalFileUri(root + '/helper.m')
             const name = 'MetaOnly'
-            const outside = toCanonicalFileUri('C:/other/MetaOnly.mexw64')
+            const outside = toCanonicalFileUri(externalRoot + '/MetaOnly.mexw64')
             const cases = ['metadata', 'workspace_mex', 'builtin', 'external_mex', 'missing', 'workspace_conflict'] as const
 
             function arrange (indexed: boolean, evidence: typeof cases[number]): {
@@ -2788,8 +2791,8 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
 
         it('emits an empty callees table when every outgoing site is unresolved', async () => {
-            const h = createHarness(false, 'C:/fixture')
-            const callerUri = toCanonicalFileUri('C:/fixture/allUnresolved.m')
+            const h = createHarness(false, fixtureRoot)
+            const callerUri = toCanonicalFileUri(`${fixtureRoot}/allUnresolved.m`)
             const callerText = 'function y = allUnresolved(x)\n    y = missingFn(x);\nend\n'
             h.seedClosed(callerUri, callerText, { codeInfo: buildNavigationCodeInfo(callerText) })
 
@@ -2804,21 +2807,21 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
         for (const indexWorkspace of [false, true]) {
             for (const [label, script, call] of [
-                ['first column', 'x = 1;\n', "run('C:/fixture/setup.m')"],
-                ['one space', ' x = 1;\n', "run('C:/fixture/setup.m')"],
-                ['comment', '% setup\nx = 1;\n', "run('C:/fixture/setup.m')"],
+                ['first column', 'x = 1;\n', `run('${fixtureRoot}/setup.m')`],
+                ['one space', ' x = 1;\n', `run('${fixtureRoot}/setup.m')`],
+                ['comment', '% setup\nx = 1;\n', `run('${fixtureRoot}/setup.m')`],
                 ['bare name', ' x = 1;\n', 'run setup'],
                 ['relative name', ' x = 1;\n', "run('setup.m')"],
-                ['missing file', '', "run('C:/fixture/missing.m')"]
+                ['missing file', '', `run('${fixtureRoot}/missing.m')`]
             ] as const) {
                 it(`resolves script row (${label}, indexWorkspace=${String(indexWorkspace)}) without fabricated (0,0) selection`, async () => {
-                    const h = createHarness(indexWorkspace, 'C:/fixture')
-                    const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                    const h = createHarness(indexWorkspace, fixtureRoot)
+                    const setupUri = toCanonicalFileUri(`${fixtureRoot}/setup.m`)
                     if (script.length > 0) {
                         h.seedClosed(setupUri, script)
                         h.pathMap.set('setup', setupUri)
                     }
-                    const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                    const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
                     const callerText = `${call}\n`
                     const baseInfo = buildNavigationCodeInfo(callerText)
                     const callerInfo: CodeInfo = {
@@ -2876,11 +2879,11 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             ['\n\n', 1, 0]
         ] as const) {
             it('shares one script target with the correct UTF-16 range for ending ' + JSON.stringify(ending), async () => {
-                const h = createHarness(false, 'C:/fixture')
-                const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                const h = createHarness(false, fixtureRoot)
+                const setupUri = toCanonicalFileUri(`${fixtureRoot}/setup.m`)
                 h.seedClosed(setupUri, "disp('\u{1F680}')" + ending)
                 h.pathMap.set('setup', setupUri)
-                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
+                const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
                 const callerText = "run('setup.m')\nrun('setup.m')\n"
                 const codeInfo = buildNavigationCodeInfo(callerText)
                 codeInfo.globalScope.functionOrUnboundReferences = [makeRawIdentifier(0, 0, 'run'), makeRawIdentifier(1, 0, 'run')]
@@ -3054,10 +3057,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
 
         it('distinguishes equal declaration coordinates across files while preserving per-site edge kinds', async () => {
-            const h = createHarness(false, 'C:/fixture')
-            const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
-            const firstUri = toCanonicalFileUri('C:/fixture/first.m')
-            const otherUri = toCanonicalFileUri('C:/fixture/other.m')
+            const h = createHarness(false, fixtureRoot)
+            const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
+            const firstUri = toCanonicalFileUri(`${fixtureRoot}/first.m`)
+            const otherUri = toCanonicalFileUri(`${fixtureRoot}/other.m`)
             const callerText = 'first();\nother();\nf = @first;'
             const callerInfo = buildNavigationCodeInfo(callerText)
             callerInfo.globalScope.functionOrUnboundReferences = [
@@ -3099,10 +3102,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
 
         it('refreshes a reused declaration after a dependency retry', async () => {
-            const h = createHarness(false, 'C:/fixture')
-            const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
-            const firstUri = toCanonicalFileUri('C:/fixture/first.m')
-            const otherUri = toCanonicalFileUri('C:/fixture/other.m')
+            const h = createHarness(false, fixtureRoot)
+            const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
+            const firstUri = toCanonicalFileUri(`${fixtureRoot}/first.m`)
+            const otherUri = toCanonicalFileUri(`${fixtureRoot}/other.m`)
             const callerText = 'first();\nother();\nf = @first;'
             const callerInfo = buildNavigationCodeInfo(callerText)
             callerInfo.globalScope.functionOrUnboundReferences = [
@@ -3598,9 +3601,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         it('enforces single-attempt terminal bound failures, one retry for dependency changes, CWD tracking, resolver errors, and cancellation', async () => {
             // 1. Bound script edit during attempt -> terminal ContentModified in 1 attempt
             {
-                const h = createHarness(false, 'C:/fixture')
-                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
-                const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                const h = createHarness(false, fixtureRoot)
+                const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
+                const setupUri = toCanonicalFileUri(`${fixtureRoot}/setup.m`)
                 const callerSrc = 'run setup\n'
                 const baseInfo = buildNavigationCodeInfo(callerSrc)
                 const callerSha = h.seedOpen(callerUri, callerSrc, 1, {
@@ -3709,10 +3712,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             // 5. Working directory change during subfolder run -> retries once and succeeds with fresh CWD
             {
                 sinon.restore()
-                const h = createHarness(false, 'C:/fixture')
-                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
-                const sub1Uri = toCanonicalFileUri('C:/fixture/a/sub/setup.m')
-                const sub2Uri = toCanonicalFileUri('C:/fixture/b/sub/setup.m')
+                const h = createHarness(false, fixtureRoot)
+                const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
+                const sub1Uri = toCanonicalFileUri(`${fixtureRoot}/a/sub/setup.m`)
+                const sub2Uri = toCanonicalFileUri(`${fixtureRoot}/b/sub/setup.m`)
                 const callerSrc = "run('sub/setup.m')\n"
                 const baseInfo = buildNavigationCodeInfo(callerSrc)
                 const callerSha = h.seedClosed(callerUri, callerSrc, {
@@ -3720,10 +3723,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
                 })
                 h.diskFiles.set(canonicalFileKey(sub1Uri), Buffer.from('x = 1;\n', 'utf8'))
                 h.diskFiles.set(canonicalFileKey(sub2Uri), Buffer.from('x = 2;\n', 'utf8'))
-                h.setSynchronizedWorkingDirectory('C:/fixture/a')
+                h.setSynchronizedWorkingDirectory(`${fixtureRoot}/a`)
                 h.setIndexHook((_uri, callNum) => {
                     if (callNum === 1) {
-                        h.setSynchronizedWorkingDirectory('C:/fixture/b')
+                        h.setSynchronizedWorkingDirectory(`${fixtureRoot}/b`)
                     }
                 })
                 let attempts = 0
@@ -3742,9 +3745,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             // 6. Bound input and dependency change together -> bound failure takes priority in 1 attempt
             {
                 sinon.restore()
-                const h = createHarness(false, 'C:/fixture')
-                const callerUri = toCanonicalFileUri('C:/fixture/caller.m')
-                const setupUri = toCanonicalFileUri('C:/fixture/setup.m')
+                const h = createHarness(false, fixtureRoot)
+                const callerUri = toCanonicalFileUri(`${fixtureRoot}/caller.m`)
+                const setupUri = toCanonicalFileUri(`${fixtureRoot}/setup.m`)
                 const callerSrc = 'run setup\n'
                 const baseInfo = buildNavigationCodeInfo(callerSrc)
                 const callerSha = h.seedOpen(callerUri, callerSrc, 1, {
@@ -3823,9 +3826,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
 
             // 1. Shared outgoing_scripts (first_column + bare_name)
             {
-                const h = createHarness(false, 'C:/fixture')
-                const setupUri = toCanonicalFileUri(`C:/fixture/${scripts.variants.first_column.relativePath}`)
-                const callerUri = toCanonicalFileUri(`C:/fixture/${scripts.callers.bare_name.relativePath}`)
+                const h = createHarness(false, fixtureRoot)
+                const setupUri = toCanonicalFileUri(`${fixtureRoot}/${scripts.variants.first_column.relativePath}`)
+                const callerUri = toCanonicalFileUri(`${fixtureRoot}/${scripts.callers.bare_name.relativePath}`)
                 assert.strictEqual(h.seedClosed(setupUri, scripts.variants.first_column.source), scripts.variants.first_column.sha256)
                 h.pathMap.set('setup', setupUri)
                 const baseInfo = buildNavigationCodeInfo(scripts.callers.bare_name.source)

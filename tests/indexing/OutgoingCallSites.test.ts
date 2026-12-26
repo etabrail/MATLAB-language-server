@@ -410,7 +410,9 @@ describe('OutgoingCallSites', () => {
                     origin: 'file',
                     qualifiedName: 'foo',
                     kind: 'function',
-                    uri: 'file:///c%3A/toolboxA/foo.m'
+                    uri: process.platform === 'win32'
+                        ? 'file:///c%3A/toolboxA/foo.m'
+                        : 'file:///C%3A/toolboxA/foo.m'
                 },
                 edgeKind: 'direct_call',
                 isVirtualDispatch: false

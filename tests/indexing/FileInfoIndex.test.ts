@@ -810,9 +810,13 @@ describe('FileInfoIndex', () => {
         })
 
         it('rebuilds @Class aggregates atomically, preserving open classdef edits when closed siblings update or delete', () => {
-            const classFolder = 'C:\\repo\\@AtClass'
-            const classdefUri = 'file:///C:/repo/%40AtClass/AtClass.m'
-            const helperUri = 'file:///C:/repo/@AtClass/helper.m'
+            const classFolder = process.platform === 'win32' ? 'C:\\repo\\@AtClass' : '/repo/@AtClass'
+            const classdefUri = process.platform === 'win32'
+                ? 'file:///C:/repo/%40AtClass/AtClass.m'
+                : 'file:///repo/%40AtClass/AtClass.m'
+            const helperUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@AtClass/helper.m'
+                : 'file:///repo/@AtClass/helper.m'
 
             // Open classdef with unsaved edit
             const openClassdefToken = fileInfoIndex.markDocumentOpen(classdefUri, 1)
@@ -857,9 +861,13 @@ describe('FileInfoIndex', () => {
         })
 
         it('invalidates @Class aggregate and surviving helpers when classdef is deleted or fails while helper remains (#8)', () => {
-            const classFolder = 'C:\\repo\\@AtClass2'
-            const classdefUri = 'file:///C:/repo/@AtClass2/AtClass2.m'
-            const helperUri = 'file:///C:/repo/@AtClass2/helper.m'
+            const classFolder = process.platform === 'win32' ? 'C:\\repo\\@AtClass2' : '/repo/@AtClass2'
+            const classdefUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@AtClass2/AtClass2.m'
+                : 'file:///repo/@AtClass2/AtClass2.m'
+            const helperUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@AtClass2/helper.m'
+                : 'file:///repo/@AtClass2/helper.m'
 
             fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('AtClass2', 'helper', classFolder))
             fileInfoIndex.parseAndStoreCodeInfo(helperUri, createAtClassMethodRaw('helper', classFolder))
@@ -911,9 +919,13 @@ describe('FileInfoIndex', () => {
 
         it('keeps @Class aggregates invalidated across fresh-batch classdef failure, classdef losing classScope, and multi-helper removal (re-review #3)', () => {
             // Case 1: Fresh batch where classdef fails FIRST, then helper commits -> must stay invalidated!
-            const freshDir = 'C:\\repo\\@FreshFail'
-            const freshClassdef = 'file:///C:/repo/@FreshFail/FreshFail.m'
-            const freshHelper = 'file:///C:/repo/@FreshFail/helper.m'
+            const freshDir = process.platform === 'win32' ? 'C:\\repo\\@FreshFail' : '/repo/@FreshFail'
+            const freshClassdef = process.platform === 'win32'
+                ? 'file:///C:/repo/@FreshFail/FreshFail.m'
+                : 'file:///repo/@FreshFail/FreshFail.m'
+            const freshHelper = process.platform === 'win32'
+                ? 'file:///C:/repo/@FreshFail/helper.m'
+                : 'file:///repo/@FreshFail/helper.m'
 
             fileInfoIndex.markFileFailed(freshClassdef, 'classdef syntax error')
             const helperTok = fileInfoIndex.beginDiskIndex(freshHelper)
@@ -927,10 +939,16 @@ describe('FileInfoIndex', () => {
             assert.strictEqual(fileInfoIndex.getEntry(freshHelper)?.status, 'error')
 
             // Case 2: Classdef loses classScope on reparse -> invalidates aggregate and all helpers!
-            const loseDir = 'C:\\repo\\@LoseScope'
-            const loseClassdef = 'file:///C:/repo/@LoseScope/LoseScope.m'
-            const h1 = 'file:///C:/repo/@LoseScope/h1.m'
-            const h2 = 'file:///C:/repo/@LoseScope/h2.m'
+            const loseDir = process.platform === 'win32' ? 'C:\\repo\\@LoseScope' : '/repo/@LoseScope'
+            const loseClassdef = process.platform === 'win32'
+                ? 'file:///C:/repo/@LoseScope/LoseScope.m'
+                : 'file:///repo/@LoseScope/LoseScope.m'
+            const h1 = process.platform === 'win32'
+                ? 'file:///C:/repo/@LoseScope/h1.m'
+                : 'file:///repo/@LoseScope/h1.m'
+            const h2 = process.platform === 'win32'
+                ? 'file:///C:/repo/@LoseScope/h2.m'
+                : 'file:///repo/@LoseScope/h2.m'
 
             fileInfoIndex.parseAndStoreCodeInfo(loseClassdef, createAtClassdefRaw('LoseScope', 'h1', loseDir))
             fileInfoIndex.parseAndStoreCodeInfo(h1, createAtClassMethodRaw('h1', loseDir))
@@ -1017,10 +1035,16 @@ describe('FileInfoIndex', () => {
         })
 
         it('preserves existing @Class method implementations against mismatched helper filenames and gives empty explicit sections a fallback name', () => {
-            const classFolder = 'C:\\repo\\@GuardClass'
-            const classdefUri = 'file:///C:/repo/@GuardClass/GuardClass.m'
-            const realMethodUri = 'file:///C:/repo/@GuardClass/doWork.m'
-            const mismatchedFileUri = 'file:///C:/repo/@GuardClass/otherFile.m'
+            const classFolder = process.platform === 'win32' ? 'C:\\repo\\@GuardClass' : '/repo/@GuardClass'
+            const classdefUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@GuardClass/GuardClass.m'
+                : 'file:///repo/@GuardClass/GuardClass.m'
+            const realMethodUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@GuardClass/doWork.m'
+                : 'file:///repo/@GuardClass/doWork.m'
+            const mismatchedFileUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@GuardClass/otherFile.m'
+                : 'file:///repo/@GuardClass/otherFile.m'
 
             fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('GuardClass', 'doWork', classFolder))
             fileInfoIndex.parseAndStoreCodeInfo(realMethodUri, createAtClassMethodRaw('doWork', classFolder))
@@ -1045,9 +1069,13 @@ describe('FileInfoIndex', () => {
         })
 
         it('retains healthy @Class siblings across concurrent generation bumps without dropping the classdef aggregate', () => {
-            const classFolder = 'C:\\repo\\@ConcurrentClass'
-            const classdefUri = 'file:///C:/repo/@ConcurrentClass/ConcurrentClass.m'
-            const helperUri = 'file:///C:/repo/@ConcurrentClass/helper.m'
+            const classFolder = process.platform === 'win32' ? 'C:\\repo\\@ConcurrentClass' : '/repo/@ConcurrentClass'
+            const classdefUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@ConcurrentClass/ConcurrentClass.m'
+                : 'file:///repo/@ConcurrentClass/ConcurrentClass.m'
+            const helperUri = process.platform === 'win32'
+                ? 'file:///C:/repo/@ConcurrentClass/helper.m'
+                : 'file:///repo/@ConcurrentClass/helper.m'
 
             fileInfoIndex.parseAndStoreCodeInfo(classdefUri, createAtClassdefRaw('ConcurrentClass', 'helper', classFolder))
             fileInfoIndex.parseAndStoreCodeInfo(helperUri, createAtClassMethodRaw('helper', classFolder))

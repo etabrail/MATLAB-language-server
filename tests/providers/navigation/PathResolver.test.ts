@@ -46,34 +46,40 @@ describe('PathResolver', () => {
     })
 
     it('caches resolved and not_found results keyed by epoch, canonical context, scope, and expression', async () => {
+        const resolvedFsPath = process.platform === 'win32'
+            ? 'C:\\repo\\src\\+aa\\generateJammerBatch.m'
+            : '/repo/src/+aa/generateJammerBatch.m'
         mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
             if (fn === 'matlabls.handlers.navigation.resolveNameToPath') {
                 if (args[0] === 'aa.generateJammerBatch') {
-                    return { result: ['C:\\repo\\src\\+aa\\generateJammerBatch.m'] }
+                    return { result: [resolvedFsPath] }
                 }
                 return { result: [''] }
             }
             return { result: [] }
         })
 
-        const first = await pathResolver.resolvePath('aa.generateJammerBatch', 'file:///C:/repo/Caller.m', 'scopeA')
+        const callerUri = process.platform === 'win32' ? 'file:///C:/repo/Caller.m' : 'file:///repo/Caller.m'
+        const altCallerUri = process.platform === 'win32' ? 'file:///c%3A/repo/caller.m' : 'file:///repo/./Caller.m'
+
+        const first = await pathResolver.resolvePath('aa.generateJammerBatch', callerUri, 'scopeA')
         assert.strictEqual(first.status, 'resolved')
 
-        // Different Windows URI casing hits same canonical cache entry
-        const second = await pathResolver.resolvePath('aa.generateJammerBatch', 'file:///c%3A/repo/caller.m', 'scopeA')
+        // Alternate equivalent URI spelling hits same canonical cache entry
+        const second = await pathResolver.resolvePath('aa.generateJammerBatch', altCallerUri, 'scopeA')
         assert.deepStrictEqual(second, first)
 
         const resolveCalls = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
         assert.strictEqual(resolveCalls.length, 1)
 
         // Different scopeKey produces a distinct cache key
-        await pathResolver.resolvePath('aa.generateJammerBatch', 'file:///C:/repo/Caller.m', 'scopeB')
+        await pathResolver.resolvePath('aa.generateJammerBatch', callerUri, 'scopeB')
         const resolveCallsAfterScope = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath')
         assert.strictEqual(resolveCallsAfterScope.length, 2)
 
         // not_found is also cached distinctly from error
-        const nf1 = await pathResolver.resolvePath('missingFn', 'file:///C:/repo/Caller.m')
-        const nf2 = await pathResolver.resolvePath('missingFn', 'file:///C:/repo/Caller.m')
+        const nf1 = await pathResolver.resolvePath('missingFn', callerUri)
+        const nf2 = await pathResolver.resolvePath('missingFn', callerUri)
         assert.deepStrictEqual(nf1, { status: 'not_found' })
         assert.deepStrictEqual(nf2, { status: 'not_found' })
         const nfCalls = mockMvm.feval.getCalls().filter((c: any) => c.args[0] === 'matlabls.handlers.navigation.resolveNameToPath' && c.args[2][0] === 'missingFn')
@@ -134,9 +140,13 @@ describe('PathResolver', () => {
     })
 
     it('preserves UNC / network authority paths cleanly in resolvePath (re-review #6)', async () => {
+        const networkTarget = process.platform === 'win32'
+            ? '\\\\server\\share\\pkg\\target.m'
+            : '//server/share/pkg/target.m'
+        const expectedPrefix = process.platform === 'win32' ? '\\\\server\\share' : '//server/share'
         mockMvm.feval.callsFake(async (fn: string) => {
             if (fn === 'matlabls.handlers.navigation.resolveNameToPath') {
-                return { result: ['\\\\server\\share\\pkg\\target.m'] }
+                return { result: [networkTarget] }
             }
             return { result: [] }
         })
@@ -144,7 +154,7 @@ describe('PathResolver', () => {
         const res = await pathResolver.resolvePath('target', 'file://server/share/caller.m')
         assert.strictEqual(res.status, 'resolved')
         assert.strictEqual(res.uri, 'file://server/share/pkg/target.m')
-        assert.ok(res.fsPath.startsWith('\\\\server\\share'))
+        assert.ok(res.fsPath.startsWith(expectedPrefix))
     })
 
     it('batch-resolves paths in one MVM call, populates cache for subsequent single lookups, and never caches per-item errors', async () => {

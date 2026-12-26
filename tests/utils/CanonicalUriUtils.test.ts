@@ -194,5 +194,24 @@ describe('CanonicalUriUtils', () => {
                 : 'file:///tmp/example'
             assert.strictEqual(toCanonicalFileUri(withSlash), toCanonicalFileUri(withoutSlash))
         })
+
+        it('keeps canonicalFileKey invariant across toCanonicalFileUri on both win32 and linux', () => {
+            for (const [uri, plat] of [
+                ['file:///C:/repo/Base.m', 'win32'],
+                ['file:///C:/repo/Base.m', 'linux'],
+                ['file://server/C:/repo/Base.m', 'linux'],
+                ['C:\\repo\\@AtClass\\AtClass.m', 'win32'],
+                ['\\\\server\\share\\pkg\\target.m', 'win32'],
+                ['file://server/share/pkg/target.m', 'linux'],
+                ['/repo/Base.m', 'linux']
+            ] as const) {
+                const canonical = toCanonicalFileUri(uri, plat)
+                assert.strictEqual(canonicalFileKey(canonical, plat), canonicalFileKey(uri, plat))
+            }
+            assert.strictEqual(toCanonicalFileUri('file:///C:/repo/Base.m', 'linux'), 'file:///C%3A/repo/Base.m')
+            assert.strictEqual(toCanonicalFileUri('file://server/C:/repo/Base.m', 'linux'), 'file://server/C%3A/repo/Base.m')
+            assert.strictEqual(toCanonicalFileUri('C:\\repo\\@AtClass\\AtClass.m', 'win32'), 'file:///c%3A/repo/%40AtClass/AtClass.m')
+            assert.strictEqual(toCanonicalFileUri('\\\\server\\share\\pkg\\target.m', 'win32'), 'file://server/share/pkg/target.m')
+        })
     })
 })

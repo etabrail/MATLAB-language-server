@@ -69,17 +69,18 @@ function extractSingleRunCall (callerPath: string, callText: string): { callerUr
 }
 
 describe('MatlabRunResolver', () => {
-    const workspaceRoot = 'C:/fixture'
-    const setupPath = 'C:/fixture/setup.m'
-    const callerPath = 'C:/fixture/caller.m'
+    const workspaceRoot = process.platform === 'win32' ? 'C:/fixture' : '/fixture'
+    const externalRoot = process.platform === 'win32' ? 'C:/external' : '/external'
+    const setupPath = `${workspaceRoot}/setup.m`
+    const callerPath = `${workspaceRoot}/caller.m`
 
     for (const [label, script, call] of [
-        ['first column', 'x = 1;\n', "run('C:/fixture/setup.m')"],
-        ['one space', ' x = 1;\n', "run('C:/fixture/setup.m')"],
-        ['comment', '% setup\nx = 1;\n', "run('C:/fixture/setup.m')"],
+        ['first column', 'x = 1;\n', `run('${workspaceRoot}/setup.m')`],
+        ['one space', ' x = 1;\n', `run('${workspaceRoot}/setup.m')`],
+        ['comment', '% setup\nx = 1;\n', `run('${workspaceRoot}/setup.m')`],
         ['bare name', ' x = 1;\n', 'run setup'],
         ['relative name', ' x = 1;\n', "run('setup.m')"],
-        ['missing file', '', "run('C:/fixture/missing.m')"]
+        ['missing file', '', `run('${workspaceRoot}/missing.m')`]
     ] as const) {
         it(`resolves baseline row: ${label}`, async () => {
             const fileInfoIndex = new FileInfoIndex()
@@ -138,7 +139,7 @@ describe('MatlabRunResolver', () => {
     }
 
     it('resolves relative subfolder against synchronized working directory and refuses when CWD is unknown', async () => {
-        const subSetupPath = 'C:/fixture/sub/setup.m'
+        const subSetupPath = `${workspaceRoot}/sub/setup.m`
         const fileInfoIndex = new FileInfoIndex()
         const seeded = commitNavigationFixtureSource(fileInfoIndex, {
             uri: subSetupPath,
@@ -213,7 +214,7 @@ describe('MatlabRunResolver', () => {
         assert.strictEqual(bareRes.status, 'unresolved')
         assert.match(bareRes.reason, /cd/i)
 
-        const abs = extractSingleRunCall(callerPath, "run('C:/fixture/setup.m')")
+        const abs = extractSingleRunCall(callerPath, `run('${workspaceRoot}/setup.m')`)
         const absRes = await resolver.resolve(abs.runCall, {
             callerUri: abs.callerUri,
             synchronizedWorkingDirectory: workspaceRoot,
@@ -370,7 +371,7 @@ describe('MatlabRunResolver', () => {
     })
 
     it('preserves PathResolver errors and proves external scripts without classifying relative strings as external', async () => {
-        const extPath = 'C:/external/toolbox/extScript.m'
+        const extPath = `${externalRoot}/toolbox/extScript.m`
         const extUri = toCanonicalFileUri(extPath)
         const resolver = new MatlabRunResolver({
             pathResolver: {
