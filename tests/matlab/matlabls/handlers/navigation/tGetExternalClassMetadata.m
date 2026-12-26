@@ -30,21 +30,21 @@ classdef tGetExternalClassMetadata < matlab.unittest.TestCase
                 "    end"
                 "end"
             ], newline);
-            writelines(customBaseCode, fullfile(tempDir, "CustomTestBase.m"));
+            writeText(customBaseCode, fullfile(tempDir, "CustomTestBase.m"));
 
             % Create a Sealed class (AllowedSubclasses = {})
             sealedCode = strjoin([
                 "classdef (AllowedSubclasses = {}) SealedMetaFixture < handle"
                 "end"
             ], newline);
-            writelines(sealedCode, fullfile(tempDir, "SealedMetaFixture.m"));
+            writeText(sealedCode, fullfile(tempDir, "SealedMetaFixture.m"));
 
             % Create an AllowedSubclasses-restricted class
             restrictedCode = strjoin([
                 "classdef (AllowedSubclasses = ?CustomTestBase) RestrictedMetaFixture < handle"
                 "end"
             ], newline);
-            writelines(restrictedCode, fullfile(tempDir, "RestrictedMetaFixture.m"));
+            writeText(restrictedCode, fullfile(tempDir, "RestrictedMetaFixture.m"));
 
             addpath(char(tempDir));
             rehash;
@@ -108,4 +108,11 @@ classdef tGetExternalClassMetadata < matlab.unittest.TestCase
             testCase.verifyEqual(res.status, 'not_found');
         end
     end
+end
+
+function writeText (text, filePath)
+    fid = fopen(filePath, 'w', 'n', 'UTF-8');
+    assert(fid ~= -1, 'Unable to open file for writing: %s', filePath);
+    cleanupObj = onCleanup(@() fclose(fid));
+    fprintf(fid, '%s\n', text);
 end

@@ -18,10 +18,10 @@ classdef tCheckSymbolCollisions < matlab.unittest.TestCase
             simDir = fullfile(tempDir, "SimulinkHelpers");
             mkdir(simDir);
             testCase.SimFolderDir = simDir;
-            writelines("function y = simFolderProbeFn(x), y = x; end", fullfile(simDir, "simFolderProbeFn.m"));
+            writeText("function y = simFolderProbeFn(x), y = x; end", fullfile(simDir, "simFolderProbeFn.m"));
 
             % Create a temp context folder with a local function NOT on MATLAB path
-            writelines("function y = ctxOnlyLocalFn(x), y = x + 1; end", fullfile(tempDir, "ctxOnlyLocalFn.m"));
+            writeText("function y = ctxOnlyLocalFn(x), y = x + 1; end", fullfile(tempDir, "ctxOnlyLocalFn.m"));
 
             addpath(char(simDir));
             rehash;
@@ -110,4 +110,11 @@ classdef tCheckSymbolCollisions < matlab.unittest.TestCase
             testCase.verifyEmpty(regexp('C:\work\foo.m % Preloaded Simulinkish note', pat, 'once', 'ignorecase'));
         end
     end
+end
+
+function writeText (text, filePath)
+    fid = fopen(filePath, 'w', 'n', 'UTF-8');
+    assert(fid ~= -1, 'Unable to open file for writing: %s', filePath);
+    cleanupObj = onCleanup(@() fclose(fid));
+    fprintf(fid, '%s\n', text);
 end

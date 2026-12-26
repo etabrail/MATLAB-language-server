@@ -31,15 +31,15 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
                 "y = sin(x);"
                 "end"
             ], newline);
-            writelines(pkgFnCode, fullfile(dirA, "+extpkg", "computeGain.m"));
+            writeText(pkgFnCode, fullfile(dirA, "+extpkg", "computeGain.m"));
 
             % 1b. Plain external script, classdef with Property & Event, and @ExtAtClass folder
-            writelines(strjoin([
+            writeText(strjoin([
                 "%EXTSCRIPT External initialization script help."
                 "xExtScript = 42;"
             ], newline), fullfile(dirA, "extScript.m"));
 
-            writelines(strjoin([
+            writeText(strjoin([
                 "classdef ExtSignalClass < handle"
                 "%EXTSIGNALCLASS External class documentation."
                 "    properties"
@@ -59,7 +59,7 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
                 "end"
             ], newline), fullfile(dirA, "ExtSignalClass.m"));
 
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = UnrelatedSameDir(x)"
                 "%UNRELATEDSAMEDIR Unrelated file in dirA."
                 "y = x;"
@@ -68,7 +68,7 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
 
             atDir = fullfile(dirA, "@ExtAtClass");
             mkdir(atDir);
-            writelines(strjoin([
+            writeText(strjoin([
                 "classdef ExtAtClass"
                 "%EXTATCLASS At-folder class documentation."
                 "    methods"
@@ -76,13 +76,13 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
                 "    end"
                 "end"
             ], newline), fullfile(atDir, "ExtAtClass.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = atStep(obj, x)"
                 "%ATSTEP Concrete @ExtAtClass/atStep.m documentation."
                 "    y = x;"
                 "end"
             ], newline), fullfile(atDir, "atStep.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = otherAtMethod(obj, x)"
                 "%OTHERATMETHOD Unrelated method in @ExtAtClass."
                 "    y = x;"
@@ -90,14 +90,14 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             ], newline), fullfile(atDir, "otherAtMethod.m"));
 
             % 2. Shadowed same-name functions in dirA vs dirB
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = shadowedExt(x)"
                 "%SHADOWEDEXT Version A documentation."
                 "y = x + 1;"
                 "end"
             ], newline), fullfile(dirA, "shadowedExt.m"));
 
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = shadowedExt(x)"
                 "%SHADOWEDEXT Version B documentation."
                 "y = x + 2;"
@@ -114,7 +114,7 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
                 "y = x;"
                 "end"
             ], newline);
-            writelines(bigCode, fullfile(dirA, "oversizedHelpFn.m"));
+            writeText(bigCode, fullfile(dirA, "oversizedHelpFn.m"));
 
             % Put dirA ahead of dirB on the MATLAB path
             addpath(char(dirB));
@@ -188,7 +188,7 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             spacedPath = char(fullfile(spacedDir, "shadowedExt.m"));
             blockOpen = "%" + "{";
             blockClose = "%" + "}";
-            writelines(strjoin([
+            writeText(strjoin([
                 "% Leading file header before function (must NOT replace post-header help)"
                 "function y = shadowedExt( ... % first continuation with '...' in comment"
                 "    % intermediate comment-only line inside continued header"
@@ -226,13 +226,13 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             % (b) successful pre-header nested `%{ ... %}` fallback (Re-audit Low #4/#6), and
             % (c) shadowed space-containing plain script (Re-audit Low #6)!
             spacedPlainPrePath = char(fullfile(spacedDir, "shadowedPlainPre.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = shadowedPlainPre(x)"
                 "%SHADOWEDPLAINPRE On-path version."
                 "y = x;"
                 "end"
             ], newline), fullfile(testCase.TempDirA, "shadowedPlainPre.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 "% Pre-header summary before plain copyright."
                 "% Copyright 2026 Example Corp."
                 "% License prose after plain copyright must be omitted."
@@ -249,13 +249,13 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             testCase.verifyFalse(contains(resPlainPre.helpText, 'On-path version'));
 
             spacedBlockPrePath = char(fullfile(spacedDir, "shadowedBlockPre.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 "function y = shadowedBlockPre(x)"
                 "%SHADOWEDBLOCKPRE On-path version."
                 "y = x;"
                 "end"
             ], newline), fullfile(testCase.TempDirA, "shadowedBlockPre.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 blockOpen
                 "Pre-header outer block line."
                 blockOpen
@@ -275,7 +275,7 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             testCase.verifyFalse(contains(resBlockPre.helpText, blockClose));
 
             spacedScriptPath = char(fullfile(spacedDir, "extScript.m"));
-            writelines(strjoin([
+            writeText(strjoin([
                 "%EXTSCRIPT Shadowed spaced script documentation."
                 "% Copyright 2026 Stop Here"
                 "% License tail omitted."
@@ -351,7 +351,7 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             % Exercise thrown-exception `catch ME` path AFTER `warning('off', 'all')` and verify exact warning restoration!
             errHookDir = char(fullfile(testCase.TempDirB, "throw_help_hook"));
             mkdir(errHookDir);
-            writelines(strjoin([
+            writeText(strjoin([
                 "function varargout = help(varargin)" %#ok<STOUT>
                 "error('test:SimulatedHelpError', 'Simulated help exception');"
                 "end"
@@ -398,4 +398,11 @@ classdef tGetExternalSymbolHelp < matlab.unittest.TestCase
             end
         end
     end
+end
+
+function writeText (text, filePath)
+    fid = fopen(filePath, 'w', 'n', 'UTF-8');
+    assert(fid ~= -1, 'Unable to open file for writing: %s', filePath);
+    cleanupObj = onCleanup(@() fclose(fid));
+    fprintf(fid, '%s\n', text);
 end
