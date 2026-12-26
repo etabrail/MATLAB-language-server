@@ -1973,6 +1973,50 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
             const res = await h.query(probeUri, 2, 12, false)
             assert.strictEqual(res.status, 'partial', 'mixed-case test_method callback in evalc must stay partial')
         }
+        {
+            // (5) Same-package sibling evalc('aa.generateGroupBatch(...)') resolves disjoint for target `aa.scenario.compile`
+            //     while mentioning the target leaf (`compile`) in callee or arguments stays partial.
+            const h = createHarness()
+            const compileRaw = makeCodeInfo({ package: ['aa', 'scenario'] })
+            compileRaw.globalScope.functionScopes.push(makeFn('compile', [0, 9, 0, 16], [0, 0, 1, 3]))
+            const compileUri = h.addFile('file:///repo/+aa/+scenario/compile.m', compileRaw, 'function compile()\nend\n')
+
+            const batchRaw = makeCodeInfo({ package: ['aa'] })
+            batchRaw.globalScope.functionScopes.push(makeFn('generateGroupBatch', [0, 9, 0, 27], [0, 0, 1, 3]))
+            const batchUri = h.addFile('file:///repo/+aa/generateGroupBatch.m', batchRaw, 'function generateGroupBatch(cfg, n, j, flag, s)\nend\n')
+
+            h.resolveMap.set('aa.scenario.compile', { status: 'resolved', uri: compileUri, canonicalKey: canonicalFileKey(compileUri) })
+            h.resolveMap.set('aa.generateGroupBatch', { status: 'resolved', uri: batchUri, canonicalKey: canonicalFileKey(batchUri) })
+
+            const callerSrc = [
+                'function f(cfgJamWarn)',
+                "warnText = evalc( ...",
+                "    'aa.generateGroupBatch(cfgJamWarn, 8, -3, true, RandStream(''mt19937ar'', ''Seed'', 6104));');",
+                'end'
+            ].join('\n')
+            const callerRaw = makeCodeInfo()
+            callerRaw.globalScope.functionScopes.push(makeFn('f', [0, 9, 0, 10], [0, 0, 3, 3], {
+                inputArgs: ['cfgJamWarn'],
+                variableDefinitions: [makeVar(0, 11, 'cfgJamWarn'), makeVar(1, 0, 'warnText')],
+                functionOrUnboundReferences: [makeRef(1, 11, 'evalc')]
+            }))
+            h.addFile('file:///repo/testCaller.m', callerRaw, callerSrc)
+
+            const completeRes = await h.query(compileUri, 0, 11, false)
+            assert.strictEqual(completeRes.status, 'complete', 'same-package sibling evalc call must prove disjoint')
+
+            const taintedCallerSrc = "function g(cfg)\nevalc('aa.generateGroupBatch(compile);');\nend\n"
+            const taintedCallerRaw = makeCodeInfo()
+            taintedCallerRaw.globalScope.functionScopes.push(makeFn('g', [0, 9, 0, 10], [0, 0, 2, 3], {
+                inputArgs: ['cfg'],
+                variableDefinitions: [makeVar(0, 11, 'cfg')],
+                functionOrUnboundReferences: [makeRef(1, 0, 'evalc')]
+            }))
+            h.addFile('file:///repo/taintedCaller.m', taintedCallerRaw, taintedCallerSrc)
+
+            const partialRes = await h.query(compileUri, 0, 11, false)
+            assert.strictEqual(partialRes.status, 'partial', 'evalc mentioning target leaf name must remain partial')
+        }
 
         // F1–F3: dynamic-then-static chains (s.(k).exercise(), getCfg.(k).exercise(), OtherClass.(k).exercise()),
         //        superclass dispatch (exercise@Probe(tc)) under local/import shadowing, and LHS handle-object

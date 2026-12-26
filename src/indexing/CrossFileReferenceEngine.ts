@@ -6067,27 +6067,36 @@ async function verifyAndScanEntries (
                     ? target.name
                     : (isStaticMethodTarget(target) ? target.memberName : null)
                 const evalGuardNames = new Set<string>()
-                for (const seg of binding.qualifiedName.split('.')) {
-                    if (seg.length > 0) evalGuardNames.add(seg)
+                // Guard only leaf symbol/class/member names and exact-target import aliases—never ancestor
+                // package prefixes such as `aa` in `aa.scenario.compile`, which would falsely block sibling
+                // same-package calls like `evalc('aa.generateGroupBatch(...)')` from being resolved and proved
+                // disjoint by PathResolver below.
+                if (binding.name.length > 0) {
+                    evalGuardNames.add(binding.name)
                 }
                 if (guardedEvalMemberName != null && guardedEvalMemberName.length > 0) {
                     evalGuardNames.add(guardedEvalMemberName)
                 }
+                const targetQualifiedNames = new Set<string>([binding.qualifiedName, targetDisplayName])
                 for (const clsDesc of staticMatchClasses) {
                     if (clsDesc.className.length > 0) evalGuardNames.add(clsDesc.className)
-                    for (const seg of clsDesc.qualifiedClassName.split('.')) {
-                        if (seg.length > 0) evalGuardNames.add(seg)
+                    targetQualifiedNames.add(clsDesc.qualifiedClassName)
+                    if (guardedEvalMemberName != null && guardedEvalMemberName.length > 0) {
+                        targetQualifiedNames.add(`${clsDesc.qualifiedClassName}.${guardedEvalMemberName}`)
                     }
                 }
                 for (const extDesc of externalStaticMatchClasses) {
                     if (extDesc.className.length > 0) evalGuardNames.add(extDesc.className)
-                    for (const seg of extDesc.qualifiedClassName.split('.')) {
-                        if (seg.length > 0) evalGuardNames.add(seg)
+                    targetQualifiedNames.add(extDesc.qualifiedClassName)
+                    if (guardedEvalMemberName != null && guardedEvalMemberName.length > 0) {
+                        targetQualifiedNames.add(`${extDesc.qualifiedClassName}.${guardedEvalMemberName}`)
                     }
                 }
                 if (evalImports != null) {
-                    for (const lead of getTargetLeadingNames(evalImports)) {
-                        if (lead.length > 0) evalGuardNames.add(lead)
+                    for (const [alias, exactQualified] of evalImports.exactByAlias.entries()) {
+                        if (alias.length > 0 && targetQualifiedNames.has(exactQualified)) {
+                            evalGuardNames.add(alias)
+                        }
                     }
                 }
                 const mentionsTargetSensitiveName = Array.from(evalGuardNames).some(name =>
