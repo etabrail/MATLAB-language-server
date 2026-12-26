@@ -737,6 +737,7 @@ function evaluateMethodGuards (
         if (attrs.isStrictlyPrivateAccess !== true) {
             for (const subNode of subResult.subclasses) {
                 if (
+                    subNode.name === newName ||
                     subNode.classInfo.functionScopes.has(newName) ||
                     subNode.classInfo.properties.has(newName) ||
                     subNode.events.some(e => e.name === newName) ||
@@ -755,6 +756,14 @@ function evaluateMethodGuards (
                         'partial',
                         'unknown_hierarchy_legality',
                         subAncestors.unknownReason ?? `Cannot verify multiple-inheritance branches for subclass "${subNode.qualifiedName}".`
+                    )
+                }
+                const subAncUnresolved = getUnresolvedSuperclassesOnAncestors(hierarchy, subNode.canonicalKey, subAncestors.ancestorKeys)
+                if (subAncUnresolved.length > 0) {
+                    return block(
+                        'partial',
+                        'unresolved_superclass',
+                        `Subclass "${subNode.qualifiedName}" has unresolved superclasses (${subAncUnresolved.join(', ')}) in its multiple-inheritance hierarchy.`
                     )
                 }
                 for (const sibAnc of subAncestors.workspaceAncestors) {
@@ -1024,6 +1033,7 @@ function evaluatePropertyGuards (
     if (operation === 'rename' && newName != null && !attrs.isStrictlyPrivateAccess) {
         for (const subNode of subResult.subclasses) {
             if (
+                subNode.name === newName ||
                 subNode.classInfo.properties.has(newName) ||
                 subNode.classInfo.functionScopes.has(newName) ||
                 subNode.events.some(e => e.name === newName) ||
@@ -1041,6 +1051,14 @@ function evaluatePropertyGuards (
                     'partial',
                     'unknown_hierarchy_legality',
                     subAncestors.unknownReason ?? `Cannot verify multiple-inheritance branches for subclass "${subNode.qualifiedName}".`
+                )
+            }
+            const subAncUnresolved = getUnresolvedSuperclassesOnAncestors(hierarchy, subNode.canonicalKey, subAncestors.ancestorKeys)
+            if (subAncUnresolved.length > 0) {
+                return block(
+                    'partial',
+                    'unresolved_superclass',
+                    `Subclass "${subNode.qualifiedName}" has unresolved superclasses (${subAncUnresolved.join(', ')}) in its multiple-inheritance hierarchy.`
                 )
             }
             for (const sibAnc of subAncestors.workspaceAncestors) {

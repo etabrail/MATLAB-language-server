@@ -64,6 +64,7 @@ const MAX_REINDEX_CONVERGENCE_PASSES = 5
 
 interface BarrierCancellationToken {
     cancelled: boolean
+    timedOut?: boolean
     reason?: string
     cancelledState?: WorkspaceIndexState
     readonly onCancel: Set<(reason: string) => void>
@@ -682,18 +683,46 @@ export default class WorkspaceIndexer {
         }
 
         if (timeoutMs == null || timeoutMs <= 0) {
-            return await promise
+            if (barrierToken.cancelled) {
+                return barrierToken.cancelledState ?? this.getState()
+            }
+            let onCancelListener: ((reason: string) => void) | undefined
+            try {
+                return await Promise.race([
+                    promise,
+                    new Promise<WorkspaceIndexState>(resolve => {
+                        onCancelListener = () => {
+                            resolve(barrierToken.cancelledState ?? this.getState())
+                        }
+                        barrierToken.onCancel.add(onCancelListener)
+                    })
+                ])
+            } finally {
+                if (onCancelListener != null) {
+                    barrierToken.onCancel.delete(onCancelListener)
+                }
+            }
         }
 
         let timer: NodeJS.Timeout | undefined
+        let onCancelListener: ((reason: string) => void) | undefined
         try {
             const state = await Promise.race([
                 promise,
                 new Promise<WorkspaceIndexState>((_resolve, reject) => {
+                    onCancelListener = (reason: string) => {
+                        if (barrierToken.timedOut === true) {
+                            reject(new WorkspaceIndexTimeoutError(reason))
+                        } else {
+                            reject(new Error(reason))
+                        }
+                    }
+                    barrierToken.onCancel.add(onCancelListener)
                     timer = setTimeout(() => {
                         if (!barrierToken.cancelled) {
                             const msg = `Workspace indexing timed out after ${timeoutMs}ms`
                             barrierToken.cancelled = true
+                            barrierToken.timedOut = true
                             barrierToken.reason = msg
                             this.epoch++
                             this.needsReindex = true
@@ -709,16 +738,26 @@ export default class WorkspaceIndexer {
                             }
                             barrierToken.onCancel.clear()
                         }
-                        reject(new WorkspaceIndexTimeoutError(barrierToken.reason ?? `Workspace indexing timed out after ${timeoutMs}ms`))
+                        if (barrierToken.timedOut === true) {
+                            reject(new WorkspaceIndexTimeoutError(barrierToken.reason ?? `Workspace indexing timed out after ${timeoutMs}ms`))
+                        } else {
+                            reject(new Error(barrierToken.reason ?? 'Workspace indexing cancelled.'))
+                        }
                     }, timeoutMs)
                 })
             ])
-            // A shorter deadline can cancel the shared run before this caller's timer fires.
+            // A shorter deadline or disconnect can cancel the shared run before this caller's timer fires.
             if (barrierToken.cancelled) {
-                throw new WorkspaceIndexTimeoutError(barrierToken.reason)
+                if (barrierToken.timedOut === true) {
+                    throw new WorkspaceIndexTimeoutError(barrierToken.reason)
+                }
+                throw new Error(barrierToken.reason ?? 'Workspace indexing cancelled.')
             }
             return state
         } finally {
+            if (onCancelListener != null) {
+                barrierToken.onCancel.delete(onCancelListener)
+            }
             if (timer != null) {
                 clearTimeout(timer)
             }

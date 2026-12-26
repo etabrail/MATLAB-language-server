@@ -7,8 +7,8 @@ import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
  * of an unchanged table. The column index stays local to each call site. */
 export function callbackTable (scope: BoundScopeFieldIR, index: number): number | undefined {
     const handle = scope.inputParams[index]
-    if (handle == null || scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation) return
-    const written = new Set<string>()
+    if (handle == null || scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation || scope.nestedSharedVars.has(handle)) return
+    const written = new Set<string>(scope.nestedMutatedVars)
     collectWrittenVarsInStmts(scope.statements, written)
     if (written.has(handle)) return
     let table: number | undefined
@@ -79,19 +79,21 @@ export function onlyCallbackRows (scope: BoundScopeFieldIR, table: number, callb
         return someFieldStmtChild(stmt, { onExpr: () => false, onBlock: find, includeStructMergeFallback: false })
     })
     if (find(scope.statements) || row == null || scope.outputParams.includes(row) || scope.outputParams.includes(name) || scope.nestedSharedVars.has(row)) return false
-    const inspect = (expr: FieldExpr): boolean => {
+    const inspect = (expr: FieldExpr, allowedTopLevelCall?: FieldExpr): boolean => {
         if (expr === slice) return false
         if (expr.kind === 'var') return expr.name === name || expr.name === row
         if (expr.kind === 'dotted_access') return expr.rootName === name || expr.rootName === row
         if (expr.kind === 'call' && expr.calleeName === 'size' && expr.args[0]?.kind === 'var' &&
-            expr.args[0].name === name) return expr.args.slice(1).some(inspect)
+            expr.args[0].name === name) return expr.args.slice(1).some(arg => inspect(arg))
         if (expr.kind === 'indexed_access' && expr.base.kind === 'var' && expr.trailingSegments.length === 0) {
             const first = expr.indexExprs[0]
-            if (expr.base.name === handle && first?.kind === 'var' && first.name === row) return expr.indexExprs.slice(1).some(inspect)
+            if (expr === allowedTopLevelCall && expr.base.name === handle && first?.kind === 'var' && first.name === row) {
+                return expr.indexExprs.slice(1).some(arg => inspect(arg))
+            }
             if (expr.base.name === row && expr.indexKind === 'brace' && expr.indexExprs.length === 1 &&
                 first.kind === 'literal' && first.numericValue != null && primitive[first.numericValue - 1]) return false
         }
-        return someFieldExprChild(expr, inspect)
+        return someFieldExprChild(expr, child => inspect(child))
     }
     const escapes = (block: readonly FieldStmt[]): boolean => block.some(stmt => {
         const changed = new Set<string>()
@@ -99,7 +101,12 @@ export function onlyCallbackRows (scope: BoundScopeFieldIR, table: number, callb
             collectWrittenVarsInStmts([stmt], changed)
             if (changed.has(row as string) && (stmt.kind !== 'assign' || stmt.rhs !== slice)) return true
         }
-        return someFieldStmtChild(stmt, { onExpr: inspect, onBlock: escapes, includeStructMergeFallback: false })
+        const topLevelCall = stmt.kind === 'expr' ? stmt.expr : undefined
+        return someFieldStmtChild(stmt, {
+            onExpr: expr => inspect(expr, topLevelCall),
+            onBlock: escapes,
+            includeStructMergeFallback: false
+        })
     })
     return !escapes(scope.statements)
 }

@@ -291,9 +291,10 @@ function materializeEntityForResolvedLocation (
     // Script sentinel (0,0)-(0,0) -> explicit file entity with full verified analysis range
     if (isScriptSentinelRange(location.range)) {
         const classScope = file.codeInfo.globalScopeInfo.classScope
-        const pathCtx = parseMatlabPathContext(canonicalUri)
-        const primaryFn = file.codeInfo.globalScopeInfo.functionScopes.get(pathCtx.fileStem)
-        if (classScope == null && primaryFn == null) {
+        const hasPublicOrMethodFn = Array.from(file.codeInfo.globalScopeInfo.functionScopes.values()).some(
+            fn => fn.isPublic || fn.isMethod
+        )
+        if (classScope == null && file.codeInfo.associatedClassInfo == null && !hasPublicOrMethodFn) {
             return {
                 source,
                 entity: file.fileEntity,

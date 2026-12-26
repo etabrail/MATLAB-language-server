@@ -3,7 +3,7 @@
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import {
     BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, isTrackableLocalVar,
-    isValidMatlabFieldName, KeyLiteralItem, parseStringArrayOrCellstrLiterals
+    isValidMatlabFieldName, KeyLiteralItem, parseStaticRowStringArrayLiterals, parseStringArrayOrCellstrLiterals
 } from './FieldPathExtractor'
 
 type Call = Extract<FieldExpr, { kind: 'call' }>
@@ -17,6 +17,7 @@ export class FieldSelectorDomains {
     private readonly inputs = new Map<BoundScopeFieldIR, Array<{ scope: BoundScopeFieldIR, call: Call }>>()
     private readonly callFirstCslSlot = new WeakMap<Call, number>()
     private readonly definitions = new WeakMap<FieldExpr, FieldExpr>()
+    private readonly forLoopIterExprs = new WeakSet<FieldExpr>()
     private readonly records = new WeakMap<FieldExpr, Map<string, FieldExpr>>()
     private readonly writes = new WeakMap<BoundScopeFieldIR, Set<string>>()
     private readonly cache = new WeakMap<FieldExpr, Names | null>()
@@ -42,7 +43,8 @@ export class FieldSelectorDomains {
 
     observe (
         scope: BoundScopeFieldIR, expr: FieldExpr, locals: ReadonlyMap<string, FieldExpr>,
-        members: ReadonlyMap<string, ReadonlyMap<string, FieldExpr>>
+        members: ReadonlyMap<string, ReadonlyMap<string, FieldExpr>>,
+        loopIterVars?: ReadonlySet<string>
     ): void {
         if (expr.kind === 'call') {
             const firstCsl = expr.args.findIndex(a => mayExpandAsCslArg(a, locals))
@@ -107,7 +109,12 @@ export class FieldSelectorDomains {
         } else if (expr.kind === 'var' || expr.kind === 'dotted_access') {
             const key = expr.kind === 'var' ? expr.name : expr.rootName
             const binding = locals.get(key)
-            if (binding != null) this.definitions.set(expr, binding)
+            if (binding != null) {
+                this.definitions.set(expr, binding)
+                if (expr.kind === 'var' && loopIterVars?.has(key) === true) {
+                    this.forLoopIterExprs.add(expr)
+                }
+            }
             const record = members.get(key)
             if (record != null) this.records.set(expr, new Map(record))
         }
@@ -187,20 +194,60 @@ export class FieldSelectorDomains {
         return this.cache.get(expr) ?? undefined
     }
 
-    private resolve ({ scope, expr }: Value, member: string, active: Set<FieldExpr>): Names | undefined {
+    private resolve (
+        { scope, expr }: Value,
+        member: string,
+        active: Set<FieldExpr>,
+        forLoopMode: 'none' | 'column' | 'cell_column' = 'none'
+    ): Names | undefined {
         if (active.has(expr) || active.size >= 24 || scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation) return
         const path = new Set(active).add(expr)
-        const follow = (e: FieldExpr, field = '', sc = scope): Names | undefined =>
-            this.resolve({ scope: sc, expr: e }, field, path)
+        const follow = (
+            e: FieldExpr,
+            field = '',
+            sc = scope,
+            mode: 'none' | 'column' | 'cell_column' = forLoopMode
+        ): Names | undefined =>
+            this.resolve({ scope: sc, expr: e }, field, path, mode)
         if (member === '') {
-            const keys = parseStringArrayOrCellstrLiterals(expr)
-            if (keys != null && keys.length > 0 && keys.every(k => isValidMatlabFieldName(k.key))) return keys.map(k => k.key)
+            if (forLoopMode === 'column') {
+                const rowKeys = parseStaticRowStringArrayLiterals(expr)
+                if (rowKeys != null && rowKeys.length > 0 && rowKeys.every(k => isValidMatlabFieldName(k.key))) {
+                    return rowKeys.map(k => k.key)
+                }
+                if (expr.kind === 'literal' || expr.kind === 'cell_literal' || expr.kind === 'composite') {
+                    return
+                }
+            } else if (forLoopMode === 'cell_column') {
+                if (expr.kind === 'cell_literal') {
+                    if (expr.dimensions?.rows !== 1) return
+                    const keys = parseStringArrayOrCellstrLiterals(expr)
+                    if (keys != null && keys.length > 0 && keys.every(k => isValidMatlabFieldName(k.key))) {
+                        return keys.map(k => k.key)
+                    }
+                    return
+                }
+                if (expr.kind === 'literal' || expr.kind === 'composite') {
+                    return
+                }
+            } else {
+                const keys = parseStringArrayOrCellstrLiterals(expr)
+                if (keys != null && keys.length > 0 && keys.every(k => isValidMatlabFieldName(k.key))) return keys.map(k => k.key)
+            }
             if (expr.kind === 'indexed_access' && expr.indexKind === 'brace' && expr.trailingSegments.length === 0 &&
                 expr.indexExprs.length === 1 && ['literal', 'var'].includes(expr.indexExprs[0].kind)) {
-                return follow(expr.base)
+                if (this.forLoopIterExprs.has(expr.base)) {
+                    const idxExpr = expr.indexExprs[0]
+                    if (idxExpr.kind === 'literal' && idxExpr.numericValue === 1) {
+                        const binding = this.definitions.get(expr.base)
+                        if (binding != null) return follow(binding, '', scope, 'cell_column')
+                    }
+                    return
+                }
+                return follow(expr.base, '', scope, forLoopMode === 'none' ? 'none' : 'cell_column')
             }
             if (expr.kind === 'fieldnames' && !this.calls.isBuiltinShadowedInWorkspace(scope, 'fieldnames')) {
-                return follow(expr.base, '*')
+                return follow(expr.base, '*', scope, 'none')
             }
         }
         if (expr.kind === 'struct_literal' && member !== '' && expr.operands.every(op => op.knownKey != null)) {
@@ -238,7 +285,10 @@ export class FieldSelectorDomains {
         const assigned = this.records.get(expr)?.get(head)
         if (assigned != null) return follow(assigned, rest.join('.'))
         const binding = this.definitions.get(expr)
-        if (binding != null) return follow(binding, member)
+        if (binding != null) {
+            const nextMode = this.forLoopIterExprs.has(expr) ? 'column' : forLoopMode
+            return follow(binding, member, scope, nextMode)
+        }
         const slot = scope.inputParams.indexOf(key)
         const edges = this.inputs.get(scope)
         if (slot < 0 || edges == null || this.hasDynamicCall || this.escapedHandles.has(scope) || scope.isScriptGlobal ||

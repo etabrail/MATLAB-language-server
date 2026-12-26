@@ -1577,7 +1577,7 @@ export function collectEnforcingIsfieldNodes (
         }
         return
     }
-    if (condExpr.kind === 'short_circuit' && (condExpr.operator === '&&' || condExpr.operator === '&')) {
+    if (condExpr.kind === 'short_circuit' && condExpr.operator === '&&') {
         for (const op of condExpr.operands) {
             collectEnforcingIsfieldNodes(op, keySubst, out, true)
         }

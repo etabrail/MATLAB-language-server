@@ -34,6 +34,7 @@ class SemanticTokensProvider {
         const codeInfo = this.fileInfoIndex.getCodeInfo(params.textDocument.uri)
         if (codeInfo == null) return null
 
+        const hasBom = textDocument.getText().startsWith('\uFEFF')
         const tokens: SemanticToken[] = []
         this.collectSemanticTokens(codeInfo.globalScopeInfo, tokens)
 
@@ -57,7 +58,7 @@ class SemanticTokensProvider {
                 continue
             }
             const line = token.range.start.line
-            const start = token.range.start.character
+            const start = token.range.start.character + (hasBom && line === 0 ? 1 : 0)
             const length = token.range.end.character - token.range.start.character
             if (line < 0 || start < 0 || length <= 0) {
                 continue

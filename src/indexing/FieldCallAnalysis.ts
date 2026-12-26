@@ -850,6 +850,9 @@ export class FieldCallAnalysis {
             return this.classifyBoundCallEffect(sc, expr) === 'possible_throw'
         }
         if (expr.kind === 'composite') {
+            if (expr.transpose === true) {
+                return expr.subExprs.length !== 1 || this.mayThrowExprSelf(sc, expr.subExprs[0])
+            }
             if (expr.integerRange != null) {
                 return false
             }
@@ -862,19 +865,58 @@ export class FieldCallAnalysis {
             return true
         }
         if (expr.kind === 'unary_not') {
-            return !this.isLiteralOnlyExpr(expr)
+            return !this.isProvenLogicalConvertibleLiteralExpr(expr.operand, false)
         }
         return true
     }
 
-    private isLiteralOnlyExpr (expr: FieldExpr): boolean {
-        if (expr.kind === 'literal') {
+    private isProvenRealNonNaNNumericLiteral (expr: FieldExpr): boolean {
+        if (expr.kind !== 'literal' || expr.scalarType !== 'numeric_or_logical' || expr.handleName != null) {
+            return false
+        }
+        if (expr.logicalValue != null) {
             return true
         }
-        if (expr.kind === 'composite') {
-            return expr.subExprs.every(sub => this.isLiteralOnlyExpr(sub))
+        if (expr.numericText != null) {
+            return !/[ij]$/i.test(expr.numericText.trim())
         }
-        return expr.kind === 'unary_not' && this.isLiteralOnlyExpr(expr.operand)
+        return expr.numericValue != null && !Number.isNaN(expr.numericValue)
+    }
+
+    private isProvenLogicalConvertibleLiteralExpr (expr: FieldExpr, requireScalar: boolean): boolean {
+        if (this.isProvenRealNonNaNNumericLiteral(expr)) {
+            return true
+        }
+        if (expr.kind === 'unary_not') {
+            return this.isProvenLogicalConvertibleLiteralExpr(expr.operand, requireScalar)
+        }
+        if (!requireScalar && expr.kind === 'composite' && expr.matrixShape != null) {
+            return expr.subExprs.every(sub => this.isProvenRealNonNaNNumericLiteral(sub))
+        }
+        return false
+    }
+
+    private isKnownSafeScalarLogicalBuiltinCall (sc: ScopeFieldIR, expr: FieldExpr): boolean {
+        if (expr.kind === 'isfield') {
+            return true
+        }
+        if (expr.kind !== 'call') {
+            return false
+        }
+        const lower = expr.calleeName.toLowerCase()
+        if (
+            lower !== 'isempty' && lower !== 'isstruct' && lower !== 'isnumeric' && lower !== 'isscalar' &&
+            lower !== 'ischar' && lower !== 'isstring' && lower !== 'iscell' && lower !== 'islogical' &&
+            lower !== 'strcmp' && lower !== 'strcmpi' && lower !== 'isequal' && lower !== 'isequaln' &&
+            lower !== 'isa' && lower !== 'isreal' && lower !== 'isvector' && lower !== 'ismatrix' &&
+            lower !== 'isrow' && lower !== 'iscolumn' && lower !== 'isobject' && lower !== 'isinteger' &&
+            lower !== 'isfloat' && lower !== 'iscellstr'
+        ) {
+            return false
+        }
+        return this.getBound(sc, expr.calleeName) === 'external' &&
+            !this.isBuiltinShadowedInWorkspace(sc, expr.calleeName) &&
+            !sc.hasWildcardImport
     }
 
     private expressionMayThrow (sc: ScopeFieldIR, expr: FieldExpr, assigned: ReadonlySet<string>): boolean {
@@ -920,7 +962,9 @@ export class FieldCallAnalysis {
         sc: ScopeFieldIR,
         expr: FieldExpr,
         assigned: ReadonlySet<string>,
-        scalarLocals: ReadonlySet<string>
+        scalarLocals: ReadonlySet<string>,
+        isSwitchSelector = false,
+        requireScalarLogical = false
     ): boolean {
         if (this.expressionMayThrow(sc, expr, assigned)) {
             return true
@@ -929,22 +973,43 @@ export class FieldCallAnalysis {
             // Struct locals cannot convert to logical or switch selectors and throw at runtime.
             return scalarLocals.has(expr.name)
         }
+        if (expr.kind === 'literal') {
+            if (isSwitchSelector) {
+                return expr.scalarType !== 'numeric_or_logical' && expr.scalarType !== 'string'
+            }
+            return !this.isProvenRealNonNaNNumericLiteral(expr)
+        }
         if (expr.kind === 'unary_not') {
-            return this.controlExprMayThrow(sc, expr.operand, assigned, scalarLocals)
+            if (isSwitchSelector) {
+                return !this.isProvenLogicalConvertibleLiteralExpr(expr.operand, true) &&
+                    !this.isKnownSafeScalarLogicalBuiltinCall(sc, expr.operand)
+            }
+            return this.mayThrowExprSelf(sc, expr) ||
+                this.controlExprMayThrow(sc, expr.operand, assigned, scalarLocals, false, requireScalarLogical)
         }
         if (expr.kind === 'short_circuit') {
+            if (isSwitchSelector && (expr.operator === '&' || expr.operator === '|')) {
+                return true
+            }
             const isAnd = expr.operator === '&&' || expr.operator === '&'
+            const operandNeedsScalar = requireScalarLogical || expr.operator === '&&' || expr.operator === '||' || isSwitchSelector
             let mayThrow = false
             for (const operand of expr.operands) {
                 const outcome = this.analyzeExprOutcome(sc, operand)
-                mayThrow ||= this.controlExprMayThrow(sc, operand, assigned, scalarLocals)
+                mayThrow ||= this.controlExprMayThrow(sc, operand, assigned, scalarLocals, false, operandNeedsScalar)
                 if (alwaysThrowsOutcome(outcome) || (isAnd ? !outcome.canBeTrue : !outcome.canBeFalse)) {
                     break
                 }
             }
             return mayThrow
         }
-        return false
+        if (this.isKnownSafeScalarLogicalBuiltinCall(sc, expr)) {
+            return false
+        }
+        if (!isSwitchSelector && !requireScalarLogical && this.isProvenLogicalConvertibleLiteralExpr(expr, false)) {
+            return false
+        }
+        return true
     }
 
     private simpleStatementMayThrow (sc: ScopeFieldIR, stmt: FieldStmt, assigned: ReadonlySet<string>): boolean {
@@ -1099,7 +1164,7 @@ export class FieldCallAnalysis {
                     if (this.isMandatoryAlwaysThrowExpr(sc, stmt.switchExpr)) {
                         return alwaysThrowOutcome()
                     }
-                    sawMayThrow ||= this.controlExprMayThrow(sc, stmt.switchExpr, assigned, scalarLocals)
+                    sawMayThrow ||= this.controlExprMayThrow(sc, stmt.switchExpr, assigned, scalarLocals, true)
                     if (this.exprMayMutateWorkspace(sc, stmt.switchExpr)) {
                         clearFacts()
                     }

@@ -251,6 +251,7 @@ export type FieldExpr =
         readonly kind: 'composite'
         readonly subExprs: readonly FieldExpr[]
         readonly isProvenNonCellScalar: boolean
+        readonly transpose?: boolean
         readonly arithmetic?: readonly string[]
         readonly integerRange?: { readonly start: number, readonly step: number, readonly end: number }
         readonly matrixShape?: { readonly rows: number, readonly columns: number }
@@ -1990,12 +1991,21 @@ function parsePostfixChainFromAtom (
         }
 
         // Transpose quote `'` or `.'`
-        if (ch === '\'' && isTransposeQuote(text, ws.offset)) {
-            cur = ws.offset + 1
-            continue
-        }
-        if (ch === '.' && text[ws.offset + 1] === '\'') {
-            cur = ws.offset + 2
+        if ((ch === '\'' && isTransposeQuote(text, ws.offset)) || (ch === '.' && text[ws.offset + 1] === '\'')) {
+            const nextEnd = ch === '\'' ? ws.offset + 1 : ws.offset + 2
+            const innerShape = current.kind === 'composite' ? current.matrixShape : undefined
+            current = {
+                kind: 'composite',
+                subExprs: [current],
+                isProvenNonCellScalar: current.kind === 'composite'
+                    ? current.isProvenNonCellScalar
+                    : (current.kind === 'literal' && current.scalarType === 'numeric_or_logical'),
+                transpose: true,
+                matrixShape: innerShape != null ? { rows: innerShape.columns, columns: innerShape.rows } : undefined,
+                range: ctx.sourceIndex.rangeFromOffsets(atomStartOffset, nextEnd),
+                rawText: text.slice(atomStartOffset, nextEnd).trim()
+            }
+            cur = nextEnd
             continue
         }
 
@@ -2340,7 +2350,7 @@ function parseExpression (
                 if (closeOff > 0) {
                     const afterParenWs = skipWhitespaceAndContinuations(ctx.text, closeOff, false)
                     if (!afterParenWs.unterminatedContinuation && afterParenWs.offset >= trimmed.endOffset) {
-                        const operand = parseExpression(afterStart + 1, closeOff - 1, ctx, depth + 1, allowSingleLogicalShortCircuit)
+                        const operand = parseExpression(afterStart + 1, closeOff - 1, ctx, depth + 1, false)
                         return {
                             kind: 'unary_not',
                             operand,
@@ -2354,7 +2364,7 @@ function parseExpression (
                 (afterStart + 1 >= trimmed.endOffset || ctx.text[afterStart + 1] !== '=')
             ) {
                 const issueCountBefore = ctx.syntaxIssues.length
-                const operand = parseExpression(afterStart, trimmed.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit)
+                const operand = parseExpression(afterStart, trimmed.endOffset, ctx, depth + 1, false)
                 if (ctx.syntaxIssues.length === issueCountBefore && operand.kind === 'unary_not') {
                     return {
                         kind: 'unary_not',
@@ -2367,7 +2377,7 @@ function parseExpression (
             } else {
                 const numericText = ctx.text.slice(afterStart, trimmed.endOffset)
                 if (NUMBER_LITERAL_RE.test(numericText)) {
-                    const operand = parseExpression(afterStart, trimmed.endOffset, ctx, depth + 1, allowSingleLogicalShortCircuit)
+                    const operand = parseExpression(afterStart, trimmed.endOffset, ctx, depth + 1, false)
                     return {
                         kind: 'unary_not',
                         operand,

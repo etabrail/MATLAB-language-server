@@ -1,6 +1,6 @@
 // Copyright 2025 The MathWorks, Inc.
 
-import { DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, Range, TextDocuments } from 'vscode-languageserver'
+import { DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams, Position, Range, TextDocuments } from 'vscode-languageserver'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import { reportTelemetry, RequestType } from '../../indexing/SymbolSearchService'
 import { TextDocument } from 'vscode-languageserver-textdocument'
@@ -75,8 +75,16 @@ class HighlightSymbolProvider {
          * reference; other references are highlighted as read references.
          */
 
+        const hasBom = textDocument.getText().startsWith('\uFEFF')
+        if (hasBom && params.position.line === 0 && params.position.character === 0) {
+            return []
+        }
+        const normalizedPosition = (hasBom && params.position.line === 0)
+            ? Position.create(0, params.position.character - 1)
+            : params.position
+
         const { references, definitions } = SymbolSearchService.findReferencesAndDefinitions(
-            currentDocumentUri, params.position, this.fileInfoIndex, documentManager, RequestType.DocumentHighlight
+            currentDocumentUri, normalizedPosition, this.fileInfoIndex, documentManager, RequestType.DocumentHighlight
         )
 
         const currentFileKey = canonicalFileKey(currentDocumentUri)
@@ -89,8 +97,14 @@ class HighlightSymbolProvider {
 
         return currentFileRefRanges.map(refRange => {
             const isWriteReference = currentFileDefRanges.some(defRange => areRangesEqual(defRange, refRange))
+            const outputRange = hasBom
+                ? Range.create(
+                    refRange.start.line === 0 ? Position.create(0, refRange.start.character + 1) : refRange.start,
+                    refRange.end.line === 0 ? Position.create(0, refRange.end.character + 1) : refRange.end
+                )
+                : refRange
             return DocumentHighlight.create(
-                refRange,
+                outputRange,
                 isWriteReference ? DocumentHighlightKind.Write : DocumentHighlightKind.Read
             )
         })

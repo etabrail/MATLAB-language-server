@@ -785,7 +785,8 @@ async function readStartupInfo (file: string): Promise<MatlabStartupInfo> {
  * @returns The MATLAB launch command and arguments
  */
 async function getMatlabLaunchCommand (outFile: string, launchDirectory: string | null): Promise<{ command: string, args: string[] }> {
-    const matlabroot = (await ConfigurationManager.getConfiguration()).installPath.trim()
+    const configuration = await ConfigurationManager.getConfiguration()
+    const matlabroot = configuration.installPath.trim()
 
     const command = (matlabroot === '') ? 'matlab' : await getMatlabExecutablePath(matlabroot)
 
@@ -803,11 +804,13 @@ async function getMatlabLaunchCommand (outFile: string, launchDirectory: string 
         args.push('-sd', launchDirectory)
     }
 
-    // If licensing mode is NLM, add licmode arg
-    const licensing = new Licensing()
-    if (licensing.isNLMLicensing()) {
-        args.push('-licmode')
-        args.push('file')
+    // If licensing mode is NLM, add licmode arg (only when sign-in licensing is enabled)
+    if (configuration.signIn) {
+        const licensing = new Licensing()
+        if (licensing.isNLMLicensing()) {
+            args.push('-licmode')
+            args.push('file')
+        }
     }
 
     if (os.platform() === 'win32') {

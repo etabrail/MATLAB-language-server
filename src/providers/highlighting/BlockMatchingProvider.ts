@@ -35,19 +35,45 @@ class BlockMatchingProvider {
             return null
         }
 
-        const lineText = getTextOnLine(document, position.line)
-        const character = position.character
+        const hasBom = document.getText().startsWith('\uFEFF')
+        if (hasBom && position.line === 0 && position.character === 0) {
+            return null
+        }
+        const normalizedPosition = (hasBom && position.line === 0)
+            ? Position.create(0, position.character - 1)
+            : position
+        const rawLineText = getTextOnLine(document, position.line)
+        const lineText = (hasBom && position.line === 0 && rawLineText.startsWith('\uFEFF'))
+            ? rawLineText.slice(1)
+            : rawLineText
+        const character = normalizedPosition.character
 
-        const conditionalHighlights = this.findConditionalBlockHighlights(position, codeInfo, lineText, character)
+        const conditionalHighlights = this.findConditionalBlockHighlights(normalizedPosition, codeInfo, lineText, character)
         if (conditionalHighlights != null) {
-            return conditionalHighlights
+            return this.shiftHighlightsForBom(conditionalHighlights, hasBom)
         }
 
-        return this.findDefinitionBlockHighlights(document, position, codeInfo, lineText, character)
+        const definitionHighlights = this.findDefinitionBlockHighlights(document, normalizedPosition, codeInfo, lineText, character, hasBom)
+        return definitionHighlights != null ? this.shiftHighlightsForBom(definitionHighlights, hasBom) : null
+    }
+
+    private shiftHighlightsForBom (highlights: DocumentHighlight[], hasBom: boolean): DocumentHighlight[] {
+        if (!hasBom) {
+            return highlights
+        }
+        return highlights.map(h => {
+            const start = h.range.start.line === 0
+                ? Position.create(0, h.range.start.character + 1)
+                : h.range.start
+            const end = h.range.end.line === 0
+                ? Position.create(0, h.range.end.character + 1)
+                : h.range.end
+            return DocumentHighlight.create(Range.create(start, end), h.kind)
+        })
     }
 
     /** Highlights matching start/end keywords for function, classdef, methods, and properties blocks. */
-    private findDefinitionBlockHighlights (document: TextDocument, position: Position, codeInfo: MatlabCodeInfo, lineText: string, character: number): DocumentHighlight[] | null {
+    private findDefinitionBlockHighlights (document: TextDocument, position: Position, codeInfo: MatlabCodeInfo, lineText: string, character: number, hasBom: boolean): DocumentHighlight[] | null {
         const isOnStart = this.isCursorOnPattern(lineText, character, BLOCK_START_PATTERN)
         const isOnEnd = this.isCursorOnPattern(lineText, character, BLOCK_END_PATTERN)
 
@@ -93,9 +119,15 @@ class BlockMatchingProvider {
             return null
         }
 
-        const startLineText = getTextOnLine(document, matchedBlock.start.line)
+        const rawStartLineText = getTextOnLine(document, matchedBlock.start.line)
+        const startLineText = (hasBom && matchedBlock.start.line === 0 && rawStartLineText.startsWith('\uFEFF'))
+            ? rawStartLineText.slice(1)
+            : rawStartLineText
         const startRange = this.getKeywordRangeAtPosition(startLineText, matchedBlock.start, BLOCK_START_PATTERN)
-        const endLineText = getTextOnLine(document, matchedBlock.end.line)
+        const rawEndLineText = getTextOnLine(document, matchedBlock.end.line)
+        const endLineText = (hasBom && matchedBlock.end.line === 0 && rawEndLineText.startsWith('\uFEFF'))
+            ? rawEndLineText.slice(1)
+            : rawEndLineText
         const endRange = this.getKeywordRangeAtPosition(endLineText, matchedBlock.end, BLOCK_END_PATTERN)
 
         if (startRange == null || endRange == null) {

@@ -367,16 +367,29 @@ export class FieldKeyFacts {
             this.excluded.set(read, keys)
         }
         type Members = Map<string, Map<string, FieldExpr>>
-        const visitBlock = (stmts: readonly FieldStmt[], locals: Map<string, FieldExpr>, members: Members, counter?: string, columns?: Names): boolean => {
+        const visitBlock = (
+            stmts: readonly FieldStmt[],
+            locals: Map<string, FieldExpr>,
+            members: Members,
+            loopIterVars: Set<string>,
+            mutationOut: { cleared: boolean },
+            counter?: string,
+            columns?: Names
+        ): boolean => {
             const snapshot = (): Members => new Map([...members].map(([name, fields]) => [name, new Map(fields)]))
             const clear = (): void => {
                 locals.clear()
                 members.clear()
+                loopIterVars.clear()
+                mutationOut.cleared = true
+            }
+            if (sc.hasSelfWorkspaceMutation) {
+                clear()
             }
             const visit = (expr: FieldExpr): boolean => {
                 someFieldExprChild(expr, visit)
                 if (collect) {
-                    this.domains.observe(sc, expr, locals, members)
+                    this.domains.observe(sc, expr, locals, members, loopIterVars)
                     this.tuples.record(expr, locals, builtin)
                 }
                 let names: Names | undefined
@@ -391,9 +404,11 @@ export class FieldKeyFacts {
                         }
                     }
                 } else if (expr.kind === 'var') {
-                    names = this.get(locals.get(expr.name))
-                    const choices = this.selections.get(locals.get(expr.name) ?? expr)
-                    if (choices != null) this.selections.set(expr, choices)
+                    if (!loopIterVars.has(expr.name)) {
+                        names = this.get(locals.get(expr.name))
+                        const choices = this.selections.get(locals.get(expr.name) ?? expr)
+                        if (choices != null) this.selections.set(expr, choices)
+                    }
                 } else if (expr.kind === 'call') {
                     const target = this.calls.getBound(sc, expr.calleeName)
                     if (collect && typeof target === 'object') {
@@ -427,7 +442,9 @@ export class FieldKeyFacts {
                         names = this.get(expr.args[0])
                     }
                     if ((typeof target === 'object' && target.hasCallerWorkspaceMutation) ||
-                        ['eval', 'evalc', 'evalin', 'assignin', 'run', 'load', 'clear'].includes(expr.calleeName)) clear()
+                        ['eval', 'evalc', 'evalin', 'assignin', 'run', 'load', 'clear', 'clearvars', 'feval', 'builtin'].includes(expr.calleeName)) {
+                        clear()
+                    }
                 } else if (expr.kind === 'indexed_access') {
                     if (collect) {
                         const handle = this.calls.handle(sc, expr)
@@ -451,6 +468,9 @@ export class FieldKeyFacts {
                             this.recordCheck(sc, indirect, syntheticCall, locals)
                             this.recordArguments(indirect, expr.indexExprs, locals)
                             this.recordMembers(indirect, expr.indexExprs, locals)
+                            if (indirect.hasCallerWorkspaceMutation) {
+                                clear()
+                            }
                         }
                     }
                     if (columns != null && expr.indexKind === 'brace' &&
@@ -473,12 +493,13 @@ export class FieldKeyFacts {
                 return false
             }
             for (const [index, stmt] of stmts.entries()) {
-                if (!collect) checkAllowed(stmt, stmts[index + 1], stmts.slice(index + 1), locals)
+                if (!collect && !sc.hasSelfWorkspaceMutation) checkAllowed(stmt, stmts[index + 1], stmts.slice(index + 1), locals)
                 const modified = new Set<string>()
                 collectWrittenVarsInStmts([stmt], modified)
                 const invalidate = (): void => {
                     for (const name of modified) {
                         locals.delete(name)
+                        loopIterVars.delete(name)
                         if (stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' && stmt.lhs.rootName === name) {
                             members.get(name)?.delete(stmt.lhs.path[0])
                         } else members.delete(name)
@@ -486,10 +507,14 @@ export class FieldKeyFacts {
                 }
                 if (stmt.kind === 'loop' || stmt.kind === 'try_catch') invalidate()
                 if (stmt.kind === 'bare_load' || stmt.kind === 'clear') clear()
+                const nestedMutation = { cleared: false }
                 someFieldStmtChild(stmt, {
                     onExpr: visit,
                     onBlock: nested => {
-                        if (stmt.kind !== 'loop') return visitBlock(nested, new Map(locals), snapshot(), counter, columns)
+                        if (stmt.kind !== 'loop') {
+                            visitBlock(nested, new Map(locals), snapshot(), new Set(loopIterVars), nestedMutation, counter, columns)
+                            return false
+                        }
                         const input = stmt.iterOrCondExpr
                         const bodyWrites = new Set<string>()
                         collectWrittenVarsInStmts(nested, bodyWrites)
@@ -498,12 +523,22 @@ export class FieldKeyFacts {
                             ? literalNames(input)
                             : undefined
                         const inner = new Map(locals)
-                        if (loopVar != null && input?.kind === 'dotted_access' &&
-                            !bodyWrites.has(loopVar)) inner.set(loopVar, input)
-                        return visitBlock(nested, inner, snapshot(), loopVar, names)
+                        const innerLoopIters = new Set(loopIterVars)
+                        if (loopVar != null) {
+                            innerLoopIters.delete(loopVar)
+                        }
+                        if (loopVar != null && input?.kind === 'dotted_access' && !bodyWrites.has(loopVar)) {
+                            inner.set(loopVar, input)
+                            innerLoopIters.add(loopVar)
+                        }
+                        visitBlock(nested, inner, snapshot(), innerLoopIters, nestedMutation, loopVar, names)
+                        return false
                     },
                     includeStructMergeFallback: false
                 })
+                if (nestedMutation.cleared) {
+                    clear()
+                }
                 if (stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' && stmt.lhs.path.length === 1) {
                     const { rootName, path } = stmt.lhs
                     const previous = locals.get(rootName)
@@ -514,19 +549,20 @@ export class FieldKeyFacts {
                     }
                 }
                 invalidate()
-                if (collect && stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' && stmt.lhs.path.length === 1 &&
+                if (!sc.hasSelfWorkspaceMutation && collect && stmt.kind === 'assign' && stmt.lhs.kind === 'dotted' && stmt.lhs.path.length === 1 &&
                     isTrackableLocalVar(sc, stmt.lhs.rootName)) {
                     const { rootName, path } = stmt.lhs
                     const fields = members.get(rootName) ?? new Map<string, FieldExpr>()
                     fields.set(path[0], stmt.rhs)
                     members.set(rootName, fields)
                 }
-                if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && isTrackableLocalVar(sc, stmt.lhs.name)) {
+                if (!sc.hasSelfWorkspaceMutation && stmt.kind === 'assign' && stmt.lhs.kind === 'var' && isTrackableLocalVar(sc, stmt.lhs.name)) {
                     locals.set(stmt.lhs.name, stmt.rhs)
+                    loopIterVars.delete(stmt.lhs.name)
                 }
             }
             return false
         }
-        visitBlock(sc.statements, new Map(), new Map())
+        visitBlock(sc.statements, new Map(), new Map(), new Set(), { cleared: false })
     }
 }

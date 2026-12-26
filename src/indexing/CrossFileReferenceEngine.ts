@@ -6065,11 +6065,39 @@ async function verifyAndScanEntries (
                 )
                     ? rawHandler
                     : null
+                const evalImports = evalScopeCtx?.importTable.getDynamicImportsBefore(evalCall.range.start, evalInsideLoop)
                 const guardedEvalMemberName = target.kind === 'test_method'
                     ? target.name
                     : (isStaticMethodTarget(target) ? target.memberName : null)
+                const evalGuardNames = new Set<string>()
+                for (const seg of binding.qualifiedName.split('.')) {
+                    if (seg.length > 0) evalGuardNames.add(seg)
+                }
+                if (guardedEvalMemberName != null && guardedEvalMemberName.length > 0) {
+                    evalGuardNames.add(guardedEvalMemberName)
+                }
+                for (const clsDesc of staticMatchClasses) {
+                    if (clsDesc.className.length > 0) evalGuardNames.add(clsDesc.className)
+                    for (const seg of clsDesc.qualifiedClassName.split('.')) {
+                        if (seg.length > 0) evalGuardNames.add(seg)
+                    }
+                }
+                for (const extDesc of externalStaticMatchClasses) {
+                    if (extDesc.className.length > 0) evalGuardNames.add(extDesc.className)
+                    for (const seg of extDesc.qualifiedClassName.split('.')) {
+                        if (seg.length > 0) evalGuardNames.add(seg)
+                    }
+                }
+                if (evalImports != null) {
+                    for (const lead of getTargetLeadingNames(evalImports)) {
+                        if (lead.length > 0) evalGuardNames.add(lead)
+                    }
+                }
+                const mentionsTargetSensitiveName = Array.from(evalGuardNames).some(name =>
+                    new RegExp('\\b' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(evalCall.expression)
+                )
                 const directCallee = handler == null && !evalEnvTainted
-                    ? (guardedEvalMemberName != null && new RegExp('\\b' + guardedEvalMemberName + '\\b', 'i').test(evalCall.expression)
+                    ? (mentionsTargetSensitiveName
                             ? null
                             : capturedDirectCall(evalCall.expression, binding.name))
                     : null
@@ -6104,7 +6132,6 @@ async function verifyAndScanEntries (
                     ))
                 )
                 const candidateCallee = handler?.name ?? (directShadowed ? null : directCallee)
-                const evalImports = evalScopeCtx?.importTable.getDynamicImportsBefore(evalCall.range.start, evalInsideLoop)
                 const candidateLead = candidateCallee != null
                     ? (candidateCallee.includes('.') ? candidateCallee.slice(0, candidateCallee.indexOf('.')) : candidateCallee)
                     : ''
@@ -6612,6 +6639,8 @@ function collectLocalFileDynamicDispatch (
                     if (isPers) {
                         break
                     }
+                } else if (cur.variables.has(target.symbolName)) {
+                    ownerScope = cur
                 }
             }
         }

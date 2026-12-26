@@ -133,7 +133,7 @@ const DYNAMIC_DISPATCH_FUNCTIONS = new Set([
 ])
 
 const STRUCT_PROVENANCE_FUNCTIONS = new Set([
-    'isfield', 'rmfield', 'setfield', 'getfield', 'orderfields'
+    'isfield', 'rmfield', 'setfield', 'orderfields'
 ])
 
 function isNonCallableExternalKind (kind?: string): boolean {
@@ -532,6 +532,52 @@ function analyzeCallerVariableProvenance (
         }
     }
 
+    // 1b. Inherit unshadowed function-handle provenance from enclosing parent function scopes (nested shared vars)
+    const shadowedByCloserScope = new Set<string>()
+    const markNonSharedDecls = (fnScope: MatlabFunctionScopeInfo): void => {
+        for (const arg of fnScope.inputArgs.keys()) shadowedByCloserScope.add(arg)
+        for (const arg of fnScope.outputArgs.keys()) shadowedByCloserScope.add(arg)
+        for (const glob of fnScope.globals.keys()) shadowedByCloserScope.add(glob)
+        for (const pers of parsePersistentDeclarations(sourceIndex, fnScope).keys()) shadowedByCloserScope.add(pers)
+    }
+    if (scope instanceof MatlabFunctionScopeInfo) {
+        markNonSharedDecls(scope)
+    }
+    for (let i = parentFunctionScopes.length - 1; i >= 0; i--) {
+        const parentFn = parentFunctionScopes[i]
+        if (parentFn.argumentsBlocks.length > 0) {
+            const parentArgTypes = parseArgumentsBlockTypes(sourceIndex, parentFn)
+            for (const [varName, typeName] of parentArgTypes.entries()) {
+                if (!shadowedByCloserScope.has(varName) && typeName.toLowerCase() === 'function_handle') {
+                    handleTaintedVars.add(varName)
+                }
+            }
+        }
+        for (const [varName, varInfo] of parentFn.variables.entries()) {
+            if (shadowedByCloserScope.has(varName)) {
+                continue
+            }
+            for (const def of varInfo.definitions) {
+                const endOffset = sourceIndex.positionToOffset(def.range.end)
+                const eqIdx = skipWhitespaceAndContinuationsForward(text, endOffset)
+                if (eqIdx < text.length && text[eqIdx] === '=' && text[eqIdx + 1] !== '=') {
+                    const rhsStart = skipWhitespaceAndContinuationsForward(text, eqIdx + 1)
+                    if (rhsStart < text.length) {
+                        const rhsHead = text.slice(rhsStart, Math.min(text.length, rhsStart + 32))
+                        if (rhsHead.startsWith('@') || /^str2func\b/.test(rhsHead)) {
+                            if (def.components.length === 1) {
+                                handleTaintedVars.add(varName)
+                            } else {
+                                handleTaintedFields.add(def.components.map(c => c.name).join('.'))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        markNonSharedDecls(parentFn)
+    }
+
     const persistentVars = scope instanceof MatlabFunctionScopeInfo
         ? parsePersistentDeclarations(sourceIndex, scope)
         : new Set<string>()
@@ -619,11 +665,11 @@ function analyzeCallerVariableProvenance (
                 continue
             }
             if (fnName === 'isfield' && sourceIndex != null) {
-                let prevIdx = sourceIndex.positionToOffset(ref.range.start) - 1
-                while (prevIdx >= 0 && (sourceIndex.text[prevIdx] === ' ' || sourceIndex.text[prevIdx] === '\t')) {
-                    prevIdx--
-                }
-                if (prevIdx >= 0 && sourceIndex.text[prevIdx] === '~') {
+                // `isfield(v, ...)` returns false on non-struct objects without throwing, so only treat
+                // it as positive struct provenance when used directly in an unnegated `if`/`elseif` guard.
+                const lineText = sourceIndex.lineText(ref.range.start.line)
+                const beforeCall = lineText.slice(0, ref.range.start.character)
+                if (!/^\s*(?:if|elseif)\b/.test(beforeCall) || /~\s*$/.test(beforeCall)) {
                     continue
                 }
             }

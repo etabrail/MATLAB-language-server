@@ -102,6 +102,29 @@ class LintingSupportProvider {
     }
 
     /**
+     * Resets pending lint queues and invalidates in-flight push runs when MATLAB disconnects
+     * so reconnect cannot be blocked by stale tasks or overwritten by pre-disconnect results.
+     */
+    handleMatlabDisconnected (): void {
+        const trackedUris = new Set<string>([
+            ...this._pendingFilesToLint.keys(),
+            ...this._lintTasks.keys(),
+            ...this._changeGenerations.keys(),
+            ...this._pushGenerations.keys(),
+            ...this._availableCodeActions.keys(),
+            ...this._latestDiagnosticSnapshots.keys()
+        ])
+        for (const timer of this._pendingFilesToLint.values()) {
+            clearTimeout(timer)
+        }
+        this._pendingFilesToLint.clear()
+        this._lintTasks.clear()
+        for (const uri of trackedUris) {
+            this.bumpPushGeneration(uri)
+        }
+    }
+
+    /**
      * Queues a document to be linted. This handles debouncing so
      * that linting is not performed on every keystroke.
      *
@@ -566,7 +589,8 @@ class LintingSupportProvider {
                 message: `Failed to read configuration for linting: ${String(err)}`
             }
         }
-        const codeWithoutBom = code.startsWith('\uFEFF') ? code.slice(1) : code
+        const hasBom = code.startsWith('\uFEFF')
+        const codeWithoutBom = hasBom ? code.slice(1) : code
         if (analysisLimit > 0 && codeWithoutBom.length > analysisLimit) {
             return { status: 'skipped_size_limit', analysisLimit }
         }
@@ -601,7 +625,7 @@ class LintingSupportProvider {
             return rawResult
         }
 
-        const lintResults = this.processLintResults(uri, rawResult.lintData, documentVersion)
+        const lintResults = this.processLintResults(uri, rawResult.lintData, documentVersion, hasBom)
         return {
             status: 'ok',
             diagnostics: lintResults.diagnostics,
@@ -888,7 +912,12 @@ class LintingSupportProvider {
      * @param lintData The lint data for the document
      * @returns Parsed diagnostics and code actions
      */
-    private processLintResults (uri: string, lintData: string[], documentVersion: number): { diagnostics: Diagnostic[], codeActions: CodeAction[] } {
+    private processLintResults (
+        uri: string,
+        lintData: string[],
+        documentVersion: number,
+        hasBom = false
+    ): { diagnostics: Diagnostic[], codeActions: CodeAction[] } {
         const diagnostics: Diagnostic[] = []
         const codeActions: CodeAction[] = []
 
@@ -910,8 +939,9 @@ class LintingSupportProvider {
             }
 
             const line = Math.max(parseInt(parsedLine[1]) - 1, 0)
-            const startColumn = Math.max(parseInt(parsedLine[2]) - 1, 0)
-            const endColumn = (parsedLine[3] !== '') ? parseInt(parsedLine[3]) : startColumn + 1 // +1 for open interval
+            const bomOffset = (hasBom && line === 0) ? 1 : 0
+            const startColumn = Math.max(parseInt(parsedLine[2]) - 1, 0) + bomOffset
+            const endColumn = (parsedLine[3] !== '') ? parseInt(parsedLine[3]) + bomOffset : startColumn + 1 // +1 for open interval
             const id = parsedLine[4]
             const severity = this.SEVERITY_MAP[parsedLine[5] as mlintSeverity]
             let lintMessage: string = parsedLine[6]
@@ -961,9 +991,11 @@ class LintingSupportProvider {
                 dataIndex++
 
                 const startLine = parseInt(actionMsgMatch[1]) - 1
-                const startColumn = parseInt(actionMsgMatch[2]) - 1
+                const startBomOffset = (hasBom && startLine === 0) ? 1 : 0
+                const startColumn = parseInt(actionMsgMatch[2]) - 1 + startBomOffset
                 const endLine = parseInt(actionMsgMatch[3]) - 1
-                const endColumn = parseInt(actionMsgMatch[4])
+                const endBomOffset = (hasBom && endLine === 0) ? 1 : 0
+                const endColumn = parseInt(actionMsgMatch[4]) + endBomOffset
                 const replaceText = actionMsgMatch[5]
 
                 // Translate data into edits

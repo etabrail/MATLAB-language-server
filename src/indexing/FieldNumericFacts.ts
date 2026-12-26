@@ -4,6 +4,7 @@ import { requestMember } from './MemoizedValue'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild } from './FieldControlFlow'
 import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isProvenNonCellValueExpr, isTrackableLocalVar } from './FieldPathExtractor'
+import { mayExpandAsCslArg } from './FieldSelectorDomains'
 
 interface Summary {
     readonly outputs: readonly boolean[]
@@ -148,7 +149,7 @@ export class FieldNumericFacts {
                     // An integer power requires a non-cell base on success.
                     const base = expr.subExprs.length === 1 ? path(expr.subExprs[0]) : undefined
                     if (base != null && /^[\w.]+\s*\.?\^\s*\d+$/.test(expr.rawText)) {
-                        facts.add(base)
+                        if (isTrackableLocalVar(sc, base.split('.')[0])) facts.add(base)
                         proven = true
                     } else if (expr.rawText.startsWith('[') && expr.rawText.endsWith(']')) {
                         proven = expr.subExprs.length === 0 || expr.subExprs.every(e => this.known.has(e))
@@ -161,17 +162,19 @@ export class FieldNumericFacts {
                     if (typeof target === 'object') {
                         const callee = this.analyze(target)
                         if (target.hasCallerWorkspaceMutation) facts.clear()
+                        const firstCsl = expr.args.findIndex(a => mayExpandAsCslArg(a))
                         for (const { index, suffix } of callee.required) {
+                            if (firstCsl >= 0 && firstCsl <= index) continue
                             const arg = expr.args[index]
                             const root = arg != null ? path(arg) : undefined
-                            if (root != null) facts.add(root + suffix)
+                            if (root != null && isTrackableLocalVar(sc, root.split('.')[0])) facts.add(root + suffix)
                         }
                         if (callee.outputs[0]) this.known.add(expr)
                         return callee.outputs
                     }
                     if (['double', 'single'].includes(expr.calleeName) && expr.args.length === 1 && builtin(expr.calleeName)) {
                         const arg = path(expr.args[0])
-                        if (arg != null) facts.add(arg)
+                        if (arg != null && isTrackableLocalVar(sc, arg.split('.')[0])) facts.add(arg)
                     }
                 }
                 if (proven) this.known.add(expr)

@@ -143,7 +143,7 @@ function globToRegex (pattern: string, caseInsensitive: boolean): RegExp | null 
                 }
             }
             if (j < pattern.length && pattern[j] === ']') {
-                regexStr += `[${classBody}]`
+                regexStr += `(?!/)[${classBody}]`
                 i = j + 1
                 continue
             }

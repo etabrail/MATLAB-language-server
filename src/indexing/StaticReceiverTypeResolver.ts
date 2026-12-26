@@ -1093,6 +1093,12 @@ async function resolveMonomorphicCallReturnClass (
             : { kind: 'not_found' }
     }
     if (classHit.kind !== 'not_found') {
+        // In soundness-pruning mode (requireSingleParamForSelfReceiver === true), bare `Other(t)` can
+        // dispatch to a converter method `Target.Other(t)` on an object argument; only trust bare class
+        // constructors when arguments are provably non-object literals (or 0 args).
+        if (deps.requireSingleParamForSelfReceiver === true && !isNonObjectCallArgs) {
+            return { kind: 'not_found' }
+        }
         return classHit
     }
 

@@ -143,23 +143,27 @@ export async function fetchEntitlements (mhlmUrl: string, accessToken: string, m
     }
     const text = await response.text()
     const jsonData = await xml2js.parseStringPromise(text)
-    if (!Object.prototype.hasOwnProperty.call(jsonData.describe_entitlements_response, 'entitlements')) {
+    if (
+        jsonData?.describe_entitlements_response == null ||
+        typeof jsonData.describe_entitlements_response !== 'object' ||
+        !Object.prototype.hasOwnProperty.call(jsonData.describe_entitlements_response, 'entitlements')
+    ) {
         throw new EntitlementError('Failed to extract entitlements');
     }
-    const entitlementsData = findAllEntitlements(jsonData.describe_entitlements_response.entitlements)
+    const rawEntitlementGroups = findAllEntitlements(jsonData.describe_entitlements_response.entitlements)
+    const flattenedEntitlements = rawEntitlementGroups
+        .flat()
+        .filter((e): e is Entitlement => e != null && typeof e === 'object')
 
-    if (entitlementsData.length === 0) {
+    if (flattenedEntitlements.length === 0) {
         throw new EntitlementError(`Your MathWorks account is not linked to a valid license for MATLAB ${matlabVersion}.\nSign out and login with a licensed user.`)
     }
 
-    const entitlements: Entitlement[] = entitlementsData.map(entitlementData => {
-        const entitlement: Entitlement = entitlementData[0]
-        return {
-            id: String(entitlement.id),
-            label: String(entitlement.label),
-            license_number: String(entitlement.license_number)
-        }
-    })
+    const entitlements: Entitlement[] = flattenedEntitlements.map(entitlement => ({
+        id: String(entitlement.id),
+        label: String(entitlement.label),
+        license_number: String(entitlement.license_number)
+    }))
 
     return entitlements;
 }

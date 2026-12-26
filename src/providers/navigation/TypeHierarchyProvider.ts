@@ -482,7 +482,13 @@ class TypeHierarchyProvider {
             if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, params.position, extracted.startOffset, inheritNestedImports)) {
                 return null
             }
-            const imports = enclosingCtx?.importTable.getScopeImports()
+            // MATLAB metaclass operator `?pkg.Cls` ignores local `import` directives.
+            let prevIdx = extracted.startOffset - 1
+            while (prevIdx >= 0 && (sourceIndex.text[prevIdx] === ' ' || sourceIndex.text[prevIdx] === '\t')) {
+                prevIdx--
+            }
+            const isMetaClassExpr = prevIdx >= 0 && sourceIndex.text[prevIdx] === '?'
+            const imports = isMetaClassExpr ? undefined : enclosingCtx?.importTable.getScopeImports()
             const resolved = await resolveClassByName(extracted.name, canonicalUri, imports, {
                 fileInfoIndex: this.deps.fileInfoIndex,
                 pathResolver: this.deps.pathResolver,

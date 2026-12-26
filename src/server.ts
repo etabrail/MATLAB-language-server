@@ -5,6 +5,7 @@ import {
     CancellationToken,
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
+    Disposable,
     InitializeParams,
     InitializeResult,
     TextDocuments,
@@ -286,7 +287,9 @@ export async function startServer (): Promise<void> {
             })
 
             if (supportsPullDiagnostics && ClientCapabilitiesManager.hasDiagnosticRefresh()) {
-                connection.languages.diagnostics.refresh()
+                void Promise.resolve(connection.languages.diagnostics.refresh()).catch((err: unknown) => {
+                    Logger.warn(`Failed to refresh client diagnostics: ${String(err)}`)
+                })
             }
 
             documentManager.all().forEach(textDocument => {
@@ -312,12 +315,21 @@ export async function startServer (): Promise<void> {
             externalClassMetadataProvider.invalidateCache()
             externalHelpProvider.invalidateCache()
             renameEnvironmentService.invalidateSessionCache()
+            lintingSupportProvider.handleMatlabDisconnected()
             documentIndexer.handleMatlabDisconnected()
             workspaceIndexer.handleMatlabDisconnected()
         }
     })
 
     // Handles an initialization request
+    let wsbVvSessionCleanup: (() => void) | null = null
+    let wsbVvConnectGen = 0
+    const cleanupWsbVvBridge = (): void => {
+        const cleanup = wsbVvSessionCleanup
+        wsbVvSessionCleanup = null
+        cleanup?.()
+    }
+
     connection.onInitialize((params: InitializeParams) => {
         const acceptedProtocol = analysisProtocol.negotiateFromInitialize(params?.capabilities)
         const clientCapabilities = params?.capabilities ?? {}
@@ -451,24 +463,56 @@ export async function startServer (): Promise<void> {
 
         void startMatlabIfOnStartLaunch()
 
-        matlabLifecycleManager.eventEmitter.on('connected', async () => {
-            const connection = await matlabLifecycleManager.getMatlabConnection();
-            // Connect to Workspace Browser
-            connection?.subscribe('/MobileWSB/ServerMsg', (data) => {
-                NotificationService.sendNotification(Notification.WSBServerMessage, data);
-            });
-            NotificationService.registerNotificationListener(Notification.WSBClientMessage, (data) => {
-                connection?.publish('/MobileWSB/ClientMsg', data);
-            });
+        matlabLifecycleManager.eventEmitter.on('disconnected', () => {
+            wsbVvConnectGen++
+            cleanupWsbVvBridge()
+        })
 
-            // Connect to Variable Viewer
-            connection?.subscribe('/VariableViewer/ServerMsg', (data) => {
-                NotificationService.sendNotification(Notification.VVServerMessage, data);
-            });
-            NotificationService.registerNotificationListener(Notification.VVClientMessage, (data) => {
-                connection?.publish('/VariableViewer/ClientMsg', data);
-            });
-        });
+        matlabLifecycleManager.eventEmitter.on('connected', () => {
+            const connectGen = ++wsbVvConnectGen
+            cleanupWsbVvBridge()
+            void (async () => {
+                try {
+                    const matlabConn = await matlabLifecycleManager.getMatlabConnection()
+                    if (matlabConn == null || connectGen !== wsbVvConnectGen) {
+                        return
+                    }
+                    const disposables: Disposable[] = []
+                    const subscriptions: Array<ReturnType<typeof matlabConn.subscribe>> = []
+
+                    // Connect to Workspace Browser
+                    subscriptions.push(matlabConn.subscribe('/MobileWSB/ServerMsg', (data) => {
+                        NotificationService.sendNotification(Notification.WSBServerMessage, data)
+                    }))
+                    disposables.push(NotificationService.registerNotificationListener(Notification.WSBClientMessage, (data) => {
+                        matlabConn.publish('/MobileWSB/ClientMsg', data)
+                    }))
+
+                    // Connect to Variable Viewer
+                    subscriptions.push(matlabConn.subscribe('/VariableViewer/ServerMsg', (data) => {
+                        NotificationService.sendNotification(Notification.VVServerMessage, data)
+                    }))
+                    disposables.push(NotificationService.registerNotificationListener(Notification.VVClientMessage, (data) => {
+                        matlabConn.publish('/VariableViewer/ClientMsg', data)
+                    }))
+
+                    wsbVvSessionCleanup = () => {
+                        for (const disposable of disposables) {
+                            disposable.dispose()
+                        }
+                        for (const subscription of subscriptions) {
+                            try {
+                                matlabConn.unsubscribe(subscription)
+                            } catch {
+                                // Ignore unsubscribe failures on closed connections
+                            }
+                        }
+                    }
+                } catch (err) {
+                    Logger.warn(`Failed to initialize WSB/VV bridge after MATLAB connect: ${String(err)}`)
+                }
+            })()
+        })
     })
 
     async function startMatlabIfOnStartLaunch (): Promise<void> {
@@ -484,6 +528,8 @@ export async function startServer (): Promise<void> {
 
     // Handles a shutdown request
     connection.onShutdown(async () => {
+        wsbVvConnectGen++
+        cleanupWsbVvBridge()
         analysisProtocol.reset()
         cleanReadOnlyOpens.clear()
         pendingCleanCloseExpectedText.clear()
@@ -501,6 +547,8 @@ export async function startServer (): Promise<void> {
 
     // Ensure MATLAB child processes and licensing server are torn down if the client exits without completing shutdown
     connection.onExit(() => {
+        wsbVvConnectGen++
+        cleanupWsbVvBridge()
         analysisProtocol.reset()
         cleanReadOnlyOpens.clear()
         pendingCleanCloseExpectedText.clear()

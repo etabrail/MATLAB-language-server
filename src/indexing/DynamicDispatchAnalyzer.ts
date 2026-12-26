@@ -3466,6 +3466,11 @@ export function parseTypedProperties (
         return result
     }
     for (const prop of classInfo.properties.values()) {
+        // A property with a `get.<propName>` accessor can return a subclass or arbitrary value
+        // without the typed-property declaration constraining what callers observe at runtime.
+        if (classInfo.functionScopes.has(`get.${prop.name}`)) {
+            continue
+        }
         const lineIdx = prop.range.start.line
         const lineText = sourceIndex.lineText(lineIdx)
         const parsed = parseTypedEntryLine(lineText)

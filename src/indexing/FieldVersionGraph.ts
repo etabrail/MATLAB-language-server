@@ -1361,6 +1361,7 @@ export class VersionGraph {
                 !this.shouldSuppressNodeTaint(node, t, frame)
             ) === true) return false
             if (node?.kind === 'copy') {
+                if (node.nonScalarReplica === true && path.length > 0) return false
                 if (!primitive && node.structPaths?.has(pathToKey(path)) === true) continue
                 pending.push(node.from, path, false, frame)
             } else if (node?.kind === 'call_return' && node.body.size > 0) {
@@ -2798,6 +2799,7 @@ export class VersionGraph {
                     stack.push(node.prev, path, false, frame)
                     break
                 case 'copy':
+                    if (node.nonScalarReplica === true) return true
                     stack.push(node.from, path, false, frame)
                     break
                 case 'project':

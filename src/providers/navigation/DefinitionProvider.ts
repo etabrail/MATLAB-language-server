@@ -2219,8 +2219,14 @@ class DefinitionProvider {
                         }
                     }
 
-                    // 2. Primary public function matching selectedName
-                    const primaryFn = defCodeInfo.globalScopeInfo.functionScopes.get(selectedName)
+                    // 2. Primary public function matching selectedName (or filename-routed primary function when fileStem === selectedName)
+                    const fileStem = FileNameUtils.getFilePathFromUri(defCodeInfo.uri).split(/[\\/]/).pop()?.replace(/\.m$/i, '')
+                    const primaryFn = defCodeInfo.globalScopeInfo.functionScopes.get(selectedName) ??
+                        (defClassScope == null && defCodeInfo.associatedClassInfo == null && fileStem === selectedName
+                            ? Array.from(defCodeInfo.globalScopeInfo.functionScopes.values()).find(
+                                fn => fn.isPublic && !fn.isMethod && fn.functionScopeInfo != null
+                            )
+                            : undefined)
                     if (primaryFn?.isPublic === true && primaryFn.functionScopeInfo != null && !primaryFn.isMethod) {
                         return {
                             locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), primaryFn.functionScopeInfo.declarationNameId.range)],
@@ -2271,17 +2277,16 @@ class DefinitionProvider {
                         }
                     }
 
-                    // 4. Plain MATLAB script (no classdef and no matching primary function, e.g., `startup.m`)
-                    const fileStem = FileNameUtils.getFilePathFromUri(defCodeInfo.uri).split(/[\\/]/).pop()?.replace(/\.m$/i, '')
-                    if (defClassScope == null && defCodeInfo.globalScopeInfo.functionScopes.size === 0 && fileStem === selectedName) {
-                        return {
-                            locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), Range.create(0, 0, 0, 0))],
-                            status: 'resolved'
-                        }
-                    }
-
-                    // Also allow scripts with local functions at the bottom when fileStem === selectedName
-                    if (defClassScope == null && primaryFn == null && fileStem === selectedName) {
+                    // 4. Plain MATLAB script (no classdef, no associatedClassInfo, and no public/method function, e.g., `startup.m`)
+                    const hasPublicOrMethodFn = Array.from(defCodeInfo.globalScopeInfo.functionScopes.values()).some(
+                        fn => fn.isPublic || fn.isMethod
+                    )
+                    if (
+                        defClassScope == null &&
+                        defCodeInfo.associatedClassInfo == null &&
+                        !hasPublicOrMethodFn &&
+                        fileStem === selectedName
+                    ) {
                         return {
                             locations: [Location.create(toCanonicalFileUri(defCodeInfo.uri), Range.create(0, 0, 0, 0))],
                             status: 'resolved'

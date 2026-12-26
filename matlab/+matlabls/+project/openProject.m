@@ -5,10 +5,14 @@ function openProject (projectPath)
 
     % Copyright 2026 The MathWorks, Inc.
     matlabls.internal.CommunicationManager.publish("/matlabls/events/input", struct("promptString", "Do you want to continue? [YES/no]:"));
+    cleanupObj = onCleanup(@resetPromptAndNotifyIfClosed); %#ok<NASGU>
     matlab.project.loadProject(projectPath);
+end
+
+function resetPromptAndNotifyIfClosed ()
     matlabls.internal.CommunicationManager.publish("/matlabls/events/input", struct("promptString", "? ")); % Clear the prompt string
 
-    % Check if the project failed to open (e.g. if the user declined the prompt)
+    % Check if the project failed to open (e.g. if the user declined the prompt or loadProject errored)
     if isempty(matlab.project.rootProject())
         % Notify that a project is closed (no longer opening)
         event = struct(Event = "closed");

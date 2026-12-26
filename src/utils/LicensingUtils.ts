@@ -199,6 +199,9 @@ export async function handleSignInChanged (configuration: Settings): Promise<voi
  */
 export function handleInstallPathSettingChanged (configuration: Settings): void {
     setInstallPath(configuration.installPath)
+    if (!configuration.signIn) {
+        return
+    }
     const licensing = new Licensing()
 
     // Entitlements are based on the MATLAB version

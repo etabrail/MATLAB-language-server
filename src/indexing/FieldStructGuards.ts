@@ -68,7 +68,18 @@ export class FieldStructGuards {
 
     private inspect (caller: Scope, call: Call, active: Set<Scope>): Fact[] {
         const fn = this.calls.getBound(caller, call.calleeName)
+        const isFixedSingleArgValidator =
+            typeof fn === 'object' &&
+            call.args.length === 1 &&
+            fn.inputParams.length === 1 &&
+            !fn.hasVarargin &&
+            !fn.hasRepeatingArgs &&
+            fn.nameValueParams.length === 0 &&
+            fn.positionalParamDefaults.length === 0
         const mayExpandArg = (arg: FieldExpr): boolean => {
+            // A 1-arg fixed-arity validator throws on 0 or 2+ expanded args, so a normal return
+            // proves a dotted/dynamic single argument produced exactly one value.
+            if (!isFixedSingleArgValidator && (arg.kind === 'dotted_access' || arg.kind === 'dynamic_field')) return true
             if (arg.kind !== 'indexed_access') return false
             if (arg.indexKind === 'brace') return true
             if (arg.indexKind === 'paren' && arg.trailingSegments.length > 0) return true

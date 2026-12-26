@@ -197,7 +197,12 @@ export function evaluateLogicalExpr (
         if (expr.logicalValue === false) {
             return FALSE_LOGICAL_OUTCOME
         }
-        if (expr.numericValue != null) {
+        if (
+            expr.handleName == null &&
+            expr.numericValue != null &&
+            !Number.isNaN(expr.numericValue) &&
+            (expr.numericText == null || !/[ij]$/i.test(expr.numericText.trim()))
+        ) {
             return expr.numericValue === 0 ? FALSE_LOGICAL_OUTCOME : TRUE_LOGICAL_OUTCOME
         }
         return evaluateOther(expr, conditional)
