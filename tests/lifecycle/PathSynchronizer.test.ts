@@ -619,8 +619,14 @@ describe('PathSynchronizer', () => {
         const events: string[] = []
         let failRmpathOnce = true
 
-        const matlabFolderFsPath = process.platform === 'win32' ? 'C:\\repo\\matlab' : '/C:/repo/matlab'
-        const testsFolderFsPath = process.platform === 'win32' ? 'C:\\repo\\matlab\\tests' : '/C:/repo/matlab/tests'
+        const matlabFolderUri = process.platform === 'win32' ? 'file:///C:/repo/matlab' : 'file:///repo/matlab'
+        const testsFolderUri = process.platform === 'win32' ? 'file:///C:/repo/matlab/tests' : 'file:///repo/matlab/tests'
+        const matlabFolderFsPath = process.platform === 'win32' ? 'C:\\repo\\matlab' : '/repo/matlab'
+        const testsFolderFsPath = process.platform === 'win32' ? 'C:\\repo\\matlab\\tests' : '/repo/matlab/tests'
+        workspaceFolders = [
+            { uri: matlabFolderUri, name: 'matlab' },
+            { uri: testsFolderUri, name: 'tests' }
+        ]
 
         mockMvm.isReady.returns(true)
         mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
@@ -649,7 +655,7 @@ describe('PathSynchronizer', () => {
             async () => {
                 await pathSynchronizer.handleWorkspaceFoldersChanged({
                     added: [],
-                    removed: [{ uri: 'file:///C:/repo/matlab', name: 'matlab' }]
+                    removed: [{ uri: matlabFolderUri, name: 'matlab' }]
                 })
             },
             /rmpath partial failure/

@@ -17,7 +17,7 @@ import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManage
 import Logger from '../../../src/logging/Logger'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
-import { canonicalFileKey, normalizeFileSystemPath, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
+import { canonicalFileKey, normalizeFileSystemPath, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../../src/utils/CanonicalUriUtils'
 
 type RangeTuple = [number, number, number, number]
 
@@ -515,7 +515,7 @@ describe('ImplementationProvider (Wave 4)', () => {
         const classdefUri = 'file:///C:/repo/@MyBase/MyBase.m'
         const extMethodUri = 'file:///C:/repo/@MyBase/compute.m'
         const subUri = 'file:///C:/repo/MySub.m'
-        const classDefFolder = 'C:/repo/@MyBase'
+        const classDefFolder = tryGetNormalizedFsPath('file:///C:/repo/@MyBase')!
 
         const classdefSrc = [
             'classdef MyBase',
@@ -967,7 +967,7 @@ describe('ImplementationProvider (Wave 4)', () => {
                     open: true,
                     src: protoOnlySrc,
                     codeInfo: makeClassCodeInfo('MissingProto', protoOnlySrc, {
-                        classDefFolder: 'C:/repo/@MissingProto',
+                        classDefFolder: tryGetNormalizedFsPath('file:///C:/repo/@MissingProto')!,
                         methodsBlocks: [[1, 4, 3, 7]],
                         methods: [{ name: 'orphanMethod', declRange: [2, 12, 2, 24], range: [2, 8, 2, 29], isPrototype: true }]
                     })
@@ -982,7 +982,7 @@ describe('ImplementationProvider (Wave 4)', () => {
                 [privFolderUri]: {
                     open: true,
                     src: privFolderSrc,
-                    codeInfo: makeClassCodeInfo('Hidden', privFolderSrc, { classDefFolder: 'C:/repo/private/@Hidden' })
+                    codeInfo: makeClassCodeInfo('Hidden', privFolderSrc, { classDefFolder: tryGetNormalizedFsPath('file:///C:/repo/private/@Hidden')! })
                 },
                 [unrelatedMissingUri]: {
                     src: unrelatedMissingSrc,
@@ -1244,10 +1244,11 @@ describe('ImplementationProvider (Wave 4)', () => {
         // Register external @ExtProto/ExtProto.m + @ExtProto/compute.m OUTSIDE workspace eligibleFileKeys
         const canExtProto = toCanonicalFileUri(extProtoUri)
         const canExtProtoImpl = toCanonicalFileUri(extProtoImplUri)
+        const extProtoFolder = tryGetNormalizedFsPath('file:///C:/external_lib/@ExtProto')!
         h.fileInfoIndex.parseAndStoreCodeInfo(
             canExtProto,
             makeClassCodeInfo('ExtProto', extProtoSrc, {
-                classDefFolder: 'C:/external_lib/@ExtProto',
+                classDefFolder: extProtoFolder,
                 methodsBlocks: [[1, 4, 4, 7]],
                 methods: [
                     { name: 'compute', declRange: [2, 12, 2, 19], range: [2, 8, 2, 27], isPrototype: true },
@@ -1258,7 +1259,7 @@ describe('ImplementationProvider (Wave 4)', () => {
         )
         h.fileInfoIndex.parseAndStoreCodeInfo(
             canExtProtoImpl,
-            makeExternalMethodCodeInfo('compute', extProtoImplSrc, 'C:/external_lib/@ExtProto', [0, 13, 0, 20], [0, 0, 2, 3]),
+            makeExternalMethodCodeInfo('compute', extProtoImplSrc, extProtoFolder, [0, 13, 0, 20], [0, 0, 2, 3]),
             extProtoImplSrc
         )
         const origGet = h.deps.documentManager.get
