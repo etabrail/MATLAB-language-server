@@ -477,6 +477,8 @@ async function buildWorkspaceFieldGraphCore (
     const scopeCallerEvalTainted = new Set<string>()
     const scopeBaseEvalTainted = new Set<string>()
     const persistentArgDependentGuards = new Set<string>()
+    const handleParams = new Set<string>()
+    const nonLogicalParams = new Set<string>()
     const helperCalledUnspecialized = new Set<string>()
 
     const collectFlattenedBranchJoinIds = (
@@ -604,11 +606,16 @@ async function buildWorkspaceFieldGraphCore (
         const initialCallerTaintCount = scopeCallerEvalTainted.size
         const initialBaseTaintCount = scopeBaseEvalTainted.size
         const initialPersistentGuardCount = persistentArgDependentGuards.size
+        const initialHandleParamCount = handleParams.size
+        const initialNonLogicalParamCount = nonLogicalParams.size
         // A new unspecialized call only invalidates work which already
         // assumed that the helper was exclusively specialized.
         const suppressedCallees = new Set<string>()
         const iterGraph = new VersionGraph(maxWorkspaceGraphNodes)
+        iterGraph.setScopeOpenToIndirectCalls(scopeKey => keyFacts.isScopeOpenToIndirectCalls(scopeKey))
         activeGraphRef.current = iterGraph
+        const inspectedHandleParamIds = new Set<VersionId>()
+        const inspectedNonLogicalParamIds = new Set<VersionId>()
         let nextLazyFrameId = 1
         let totalEagerClonedNodes = 0
         const symOutSizeCache = new Map<string, number>()
@@ -672,7 +679,7 @@ async function buildWorkspaceFieldGraphCore (
         const truncatedEnvVarSigKeys = new Set<string>()
         const handleCtorIds = new Set<VersionId>()
         const isHandleVersion = (vs: VersionSet, initialPath: readonly string[] = []): boolean => {
-            if (vs.size === 0 || handleCtorIds.size === 0) return false
+            if (vs.size === 0 || (handleCtorIds.size === 0 && handleParams.size === 0)) return false
             const seen = new Set<string>()
             const stack: Array<{ readonly id: VersionId, readonly path: readonly string[] }> = []
             for (const id of vs) stack.push({ id, path: initialPath })
@@ -734,6 +741,10 @@ async function buildWorkspaceFieldGraphCore (
                         for (const initId of node.init) stack.push({ id: initId, path })
                         break
                     case 'param': {
+                        inspectedHandleParamIds.add(id)
+                        if (path.length === 0 && handleParams.has(`${node.scopeKey}#${node.paramIndex}`)) {
+                            return true
+                        }
                         const incoming = iterGraph.paramIncomingArgs.get(id)
                         if (incoming != null) {
                             for (const argId of incoming) stack.push({ id: argId, path })
@@ -759,33 +770,98 @@ async function buildWorkspaceFieldGraphCore (
             }
             return false
         }
-        const isDefiniteNonScalarStruct = (vs: VersionSet): boolean => {
+        const isDefiniteNonScalarStruct = (
+            vs: VersionSet,
+            initialPath: readonly string[] = [],
+            followParams = false
+        ): boolean => {
             if (vs.size === 0) return false
-            const seen = new Set<VersionId>()
-            const stack = [...vs]
+            const seen = new Set<string>()
+            const stack: Array<{ readonly id: VersionId, readonly path: readonly string[] }> = []
+            for (const id of vs) stack.push({ id, path: initialPath })
             while (stack.length > 0) {
-                const id = stack.pop() as VersionId
-                if (seen.has(id)) continue
-                seen.add(id)
-                const taints = iterGraph.nodeTaints.get(id)
-                if (taints?.some(t => t.kind === 'non_scalar_indexing') === true) return true
+                const top = stack.pop()
+                if (top == null) continue
+                const { id, path } = top
+                const key = path.length === 0 ? `${id}` : `${id}:${pathToKey(path)}`
+                if (seen.has(key)) continue
+                seen.add(key)
+                if (path.length === 0) {
+                    const taints = iterGraph.nodeTaints.get(id)
+                    if (taints?.some(t => t.kind === 'non_scalar_indexing') === true) return true
+                }
                 const node = iterGraph.nodes.get(id)
                 if (node == null) continue
-                if (node.kind === 'struct_literal') {
-                    if (node.shape === 'non_scalar' || (node.shape === 'unknown_cell' && !iterGraph.isResolvedScalarStructLiteral(node, null))) return true
-                } else if (node.kind === 'copy') {
-                    if (node.nonScalarReplica === true) return true
-                    stack.push(...node.from)
-                } else if (node.kind === 'write') {
-                    if (node.nonScalarReplica === true) return true
-                    stack.push(...node.prev)
-                } else if (node.kind === 'call_return') {
-                    stack.push(...node.body)
-                } else if (node.kind === 'branch_join') {
-                    if (node.unmodeledAlternative === true) return true
-                    for (const br of node.branches) stack.push(...br)
-                } else if (node.kind === 'unknown' && (node.originClass === 'aggregate_element' || node.cell != null)) {
-                    return true
+                switch (node.kind) {
+                    case 'struct_literal':
+                        if (path.length === 0) {
+                            if (node.shape === 'non_scalar' || (node.shape === 'unknown_cell' && !iterGraph.isResolvedScalarStructLiteral(node, null))) {
+                                return true
+                            }
+                        } else {
+                            const fieldVs = node.fields.get(path[0])
+                            if (fieldVs != null) {
+                                for (const fId of fieldVs) stack.push({ id: fId, path: path.slice(1) })
+                            }
+                        }
+                        break
+                    case 'project':
+                        for (const bId of node.base) stack.push({ id: bId, path: [...node.prefix, ...path] })
+                        break
+                    case 'copy':
+                        if (path.length === 0 && node.nonScalarReplica === true) return true
+                        for (const fId of node.from) stack.push({ id: fId, path })
+                        break
+                    case 'write':
+                        if (path.length === 0 && node.nonScalarReplica === true) return true
+                        if (path.length > 0 && node.path.length > 0 && node.path.length <= path.length &&
+                            node.path.every((seg, idx) => seg === path[idx])) {
+                            const rest = path.slice(node.path.length)
+                            for (const rId of node.rhs) stack.push({ id: rId, path: rest })
+                            if (node.occurrence.conditional) {
+                                for (const pId of node.prev) stack.push({ id: pId, path })
+                            }
+                        } else {
+                            for (const pId of node.prev) stack.push({ id: pId, path })
+                        }
+                        break
+                    case 'call_return':
+                        for (const bId of node.body) stack.push({ id: bId, path })
+                        break
+                    case 'branch_join':
+                        if (path.length === 0 && node.unmodeledAlternative === true) return true
+                        for (const br of node.branches) {
+                            for (const bId of br) stack.push({ id: bId, path })
+                        }
+                        break
+                    case 'merge':
+                        for (const dId of node.dst) stack.push({ id: dId, path })
+                        for (const sId of node.src) stack.push({ id: sId, path })
+                        break
+                    case 'persistent':
+                        for (const iId of node.init) stack.push({ id: iId, path })
+                        break
+                    case 'param':
+                        if (followParams) {
+                            if (iterGraph.isParamOpen(node)) return true
+                            const incoming = iterGraph.paramIncomingArgs.get(id)
+                            if (incoming != null) {
+                                for (const argId of incoming) stack.push({ id: argId, path })
+                            }
+                        }
+                        break
+                    case 'unknown':
+                        if (
+                            node.originClass === 'aggregate_element' ||
+                            node.cell != null ||
+                            ((node.originClass === 'independent_external_api' || node.originClass === 'dependent_external_api') &&
+                                /\b(?:dir|ver|whos|dbstack|regexp|regexpi)\b/.test(node.reason))
+                        ) {
+                            return true
+                        }
+                        break
+                    default:
+                        break
                 }
             }
             return false
@@ -810,7 +886,13 @@ async function buildWorkspaceFieldGraphCore (
                     case 'persistent':
                         return true
                     case 'unknown':
-                        if (node.cell != null || node.originClass === 'aggregate_element' || node.originClass === 'opaque_expr') {
+                        if (
+                            node.cell != null ||
+                            node.originClass === 'aggregate_element' ||
+                            node.originClass === 'opaque_expr' ||
+                            ((node.originClass === 'independent_external_api' || node.originClass === 'dependent_external_api') &&
+                                node.nonCell !== true)
+                        ) {
                             return true
                         }
                         break
@@ -824,8 +906,14 @@ async function buildWorkspaceFieldGraphCore (
                         for (const br of node.branches) stack.push(...br)
                         break
                     case 'param': {
+                        inspectedNonLogicalParamIds.add(id)
+                        if (iterGraph.isParamOpen(node) || nonLogicalParams.has(`${node.scopeKey}#${node.paramIndex}`)) {
+                            return true
+                        }
                         const incoming = iterGraph.paramIncomingArgs.get(id)
-                        if (incoming != null) stack.push(...incoming)
+                        if (incoming != null) {
+                            stack.push(...incoming)
+                        }
                         break
                     }
                     default:
@@ -1698,8 +1786,8 @@ async function buildWorkspaceFieldGraphCore (
                                 .slice(0, -1)
                                 .map(seg => seg.kind === 'static' ? seg.name : '')
                             if (slotVs != null && slotVs.size > 0) {
-                                if (isDefiniteNonScalarStruct(slotVs)) return true
-                                if (trailPrefix.length > 0 && isDefiniteNonScalarStruct(iterGraph.projectVersions(slotVs, trailPrefix, sc.uri, arg.range))) {
+                                if (isDefiniteNonScalarStruct(slotVs, [], true)) return true
+                                if (trailPrefix.length > 0 && isDefiniteNonScalarStruct(slotVs, trailPrefix, true)) {
                                     return true
                                 }
                                 if (!iterGraph.isScalarStructValue(slotVs, trailPrefix, undefined, slotFrame)) {
@@ -1720,21 +1808,19 @@ async function buildWorkspaceFieldGraphCore (
                 }
                 if (arg.kind === 'dotted_access') {
                     const rootVs = curEnv.getVersions(arg.rootName)
-                    if (rootVs != null && isDefiniteNonScalarStruct(rootVs)) return true
+                    if (rootVs != null && isDefiniteNonScalarStruct(rootVs, [], true)) return true
                     if (rootVs != null && arg.path.length > 1) {
-                        const prefixVs = iterGraph.projectVersions(rootVs, arg.path.slice(0, -1), sc.uri, arg.range)
-                        if (isDefiniteNonScalarStruct(prefixVs)) return true
+                        if (isDefiniteNonScalarStruct(rootVs, arg.path.slice(0, -1), true)) return true
                     }
                 }
                 if (arg.kind === 'dynamic_field') {
-                    let baseVs: VersionSet | undefined
                     if (arg.base.kind === 'var') {
-                        baseVs = curEnv.getVersions(arg.base.name)
+                        const baseVs = curEnv.getVersions(arg.base.name)
+                        if (baseVs != null && isDefiniteNonScalarStruct(baseVs, [], true)) return true
                     } else if (arg.base.kind === 'dotted_access') {
                         const r = curEnv.getVersions(arg.base.rootName)
-                        baseVs = r != null ? iterGraph.projectVersions(r, arg.base.path, sc.uri, arg.base.range) : undefined
+                        if (r != null && (isDefiniteNonScalarStruct(r, [], true) || isDefiniteNonScalarStruct(r, arg.base.path, true))) return true
                     }
-                    if (baseVs != null && isDefiniteNonScalarStruct(baseVs)) return true
                 }
                 return false
             }
@@ -1766,6 +1852,7 @@ async function buildWorkspaceFieldGraphCore (
                 }
             }
             const validatedValues = new Set<VersionId>()
+            const validatedNonCellValues = new Set<VersionId>()
             const structVectors = new Set<VersionId>()
             const emptyReplicas = new Set<VersionId>()
             const replicas = new Set<VersionId>()
@@ -1807,11 +1894,12 @@ async function buildWorkspaceFieldGraphCore (
                     }
                 }
             }
-            const refineNonStruct = (env: FieldVarEnv, arg: Extract<FieldExpr, { kind: 'var' }>): void => {
+            const refineNonStruct = (env: FieldVarEnv, arg: Extract<FieldExpr, { kind: 'var' }>, isNonCell = true): void => {
                 const from = env.getVersions(arg.name)
                 if (from == null || from.size === 0) return
                 const id = iterGraph.addNode({ kind: 'copy', id: iterGraph.allocId('validated'), uri: sc.uri, range: arg.range, from })
                 validatedValues.add(id)
+                if (isNonCell) validatedNonCellValues.add(id)
                 env.assign(arg.name, new Set([id]))
             }
             const immediateCallbacks = new Set<FieldExpr>()
@@ -2183,8 +2271,17 @@ async function buildWorkspaceFieldGraphCore (
                             evaluatedIdxArgs.push({ idx, vs: idxVs })
                         }
                         // A direct slice passed to a read-only comparison has no
-                        // field selector. Its index expressions still run above.
-                        if (comparedSlices.has(expr)) return baseVs
+                        // field selector. Only take the shortcut when no argument carries
+                        // tracked versions/named args and no shared/global state or callable handle can run.
+                        if (
+                            comparedSlices.has(expr) &&
+                            evaluatedIdxArgs.every(({ idx, vs }) => idx.kind !== 'name_value_arg' && vs.size === 0) &&
+                            sc.nestedSharedVars.size === 0 &&
+                            sc.globalVars.size === 0 &&
+                            !isHandleVersion(baseVs)
+                        ) {
+                            return baseVs
+                        }
                         if (expr.indexKind === 'paren' && expr.trailingSegments.length === 0 && expr.base.kind === 'var' &&
                             expr.indexExprs.length === 1 && isVectorView(baseVs)) {
                             const isSingleLiteralOne = isSinglePosIntLiteralArg(expr.indexExprs) &&
@@ -2397,7 +2494,7 @@ async function buildWorkspaceFieldGraphCore (
                             }
                             const ids = value.kind === 'var' ? curEnv.getVersions(value.name) : undefined
                             return (ids != null && (iterGraph.isNonCellValue(ids) ||
-                                (ids.size > 0 && [...ids].every(id => validatedValues.has(id))))) ||
+                                (ids.size > 0 && [...ids].every(id => validatedNonCellValues.has(id))))) ||
                                 isProvenNonCellValueExpr(value, name => fieldCalls.getBound(sc, name) === 'external' &&
                                     !fieldCalls.isBuiltinShadowedInWorkspace(sc, name))
                         }
@@ -3145,8 +3242,93 @@ async function buildWorkspaceFieldGraphCore (
                     }
                     case 'orderfields': {
                         const baseVs = evalExpr(expr.base, conditional, curEnv, suppressBaseRead)
-                        for (let i = 1; i < expr.allArgs.length; i++) {
+                        const secondArgVs = expr.allArgs.length >= 2 ? evalExpr(expr.allArgs[1], conditional, curEnv) : undefined
+                        for (let i = 2; i < expr.allArgs.length; i++) {
                             evalExpr(expr.allArgs[i], conditional, curEnv)
+                        }
+                        if (expr.allArgs.length >= 2) {
+                            if (secondArgVs != null && secondArgVs.size > 0) {
+                                const reason = `orderfields("${expr.rawText}") inspects field names of its second struct argument.`
+                                iterGraph.addTaint(secondArgVs, {
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    pathScope: { kind: 'all' },
+                                    role: 'existence_check',
+                                    kind: 'fieldnames_introspection',
+                                    reason
+                                })
+                                iterUnlinked.push({
+                                    uri: sc.uri,
+                                    range: expr.range,
+                                    expression: expr.rawText,
+                                    role: 'existence_check',
+                                    isDynamic: true,
+                                    path: [],
+                                    baseVersions: secondArgVs,
+                                    kind: 'fieldnames_introspection',
+                                    reason
+                                })
+                            }
+                            if (baseVs.size > 0) {
+                                const orderArg = expr.allArgs[1]
+                                const staticKeys: string[] = []
+                                let allStaticKeys = orderArg?.kind === 'cell_literal' && orderArg.elements.length > 0
+                                if (allStaticKeys && orderArg.kind === 'cell_literal') {
+                                    for (const el of orderArg.elements) {
+                                        if (el.kind === 'literal' && el.scalarType === 'string' && el.stringValue != null && isValidMatlabFieldName(el.stringValue)) {
+                                            staticKeys.push(el.stringValue)
+                                        } else {
+                                            allStaticKeys = false
+                                            break
+                                        }
+                                    }
+                                }
+                                if (allStaticKeys) {
+                                    for (const key of staticKeys) {
+                                        recordAccessVisit(
+                                            `${sc.uri}:${expr.range.start.line}:${expr.range.start.character}:orderfields:${key}`,
+                                            'existence_check',
+                                            baseVs,
+                                            [key],
+                                            {
+                                                uri: sc.uri,
+                                                range: expr.range,
+                                                enclosingScope: sc.qualifiedName,
+                                                expression: expr.rawText,
+                                                syntaxKind: 'helper_existence_check',
+                                                matchRole: 'exact',
+                                                conditional,
+                                                originLabel: sc.qualifiedName
+                                            },
+                                            expr.base.kind === 'var' ? expr.base.name : expr.rawText,
+                                            conditional
+                                        )
+                                    }
+                                } else {
+                                    const reason = `orderfields("${expr.rawText}") validates field names against a dynamic or struct ordering argument.`
+                                    iterGraph.addTaint(baseVs, {
+                                        uri: sc.uri,
+                                        range: expr.range,
+                                        expression: expr.rawText,
+                                        pathScope: { kind: 'all' },
+                                        role: 'existence_check',
+                                        kind: 'fieldnames_introspection',
+                                        reason
+                                    })
+                                    iterUnlinked.push({
+                                        uri: sc.uri,
+                                        range: expr.range,
+                                        expression: expr.rawText,
+                                        role: 'existence_check',
+                                        isDynamic: true,
+                                        path: [],
+                                        baseVersions: baseVs,
+                                        kind: 'fieldnames_introspection',
+                                        reason
+                                    })
+                                }
+                            }
                         }
                         const cpId = iterGraph.addNode({
                             kind: 'copy',
@@ -3934,84 +4116,120 @@ async function buildWorkspaceFieldGraphCore (
                 let cslApplyStart = firstCslIdx
                 // Bind MATLAB R2021a+ `arguments` name-value struct parameters (Name=Value, 'Name', Value, or scalar struct)
                 if (callee.nameValueParams.length > 0) {
-                    const nvParam = callee.nameValueParams[callee.nameValueParams.length - 1]
-                    const nvIdx = nvParam.paramIndex
-                    const resolveNvField = (rawName: string): string | null => {
+                    const sortedNvParams = [...callee.nameValueParams].sort((a, b) => a.paramIndex - b.paramIndex)
+                    const firstNvIdxInSignature = sortedNvParams[0].paramIndex
+                    const anyClassExpansion = sortedNvParams.some(p => p.classPropertyExpansions.length > 0)
+                    const resolveNvTarget = (rawName: string): { nvParam: typeof sortedNvParams[number], fieldName: string } | null => {
                         if (rawName.length === 0) {
                             return null
                         }
-                        const exactCase = nvParam.fields.find(f => f.fieldName === rawName)
-                        if (exactCase != null) {
-                            return exactCase.fieldName
+                        const exactMatches: Array<{ nvParam: typeof sortedNvParams[number], fieldName: string }> = []
+                        for (const p of sortedNvParams) {
+                            const exactCase = p.fields.find(f => f.fieldName === rawName)
+                            if (exactCase != null) {
+                                exactMatches.push({ nvParam: p, fieldName: exactCase.fieldName })
+                            }
+                        }
+                        if (exactMatches.length === 1) {
+                            return exactMatches[0]
+                        }
+                        if (exactMatches.length > 1) {
+                            return null
                         }
                         const lower = rawName.toLowerCase()
-                        const ciMatches = new Set<string>()
-                        for (const f of nvParam.fields) {
-                            if (f.fieldName.toLowerCase() === lower) {
-                                ciMatches.add(f.fieldName)
+                        const ciMatches: Array<{ nvParam: typeof sortedNvParams[number], fieldName: string }> = []
+                        for (const p of sortedNvParams) {
+                            for (const f of p.fields) {
+                                if (f.fieldName.toLowerCase() === lower) {
+                                    ciMatches.push({ nvParam: p, fieldName: f.fieldName })
+                                }
                             }
                         }
-                        if (ciMatches.size === 1) {
-                            return Array.from(ciMatches)[0]
+                        if (ciMatches.length === 1) {
+                            return ciMatches[0]
                         }
-                        if (ciMatches.size > 1) {
+                        if (ciMatches.length > 1) {
                             return null
                         }
-                        // Prefix matching is unsound when `opts.?Class` expansions can introduce additional fields
-                        if (nvParam.classPropertyExpansions.length > 0) {
+                        // Prefix matching is unsound when any `opts.?Class` expansion can introduce additional fields
+                        if (anyClassExpansion) {
                             return null
                         }
-                        const prefixMatches = new Set<string>()
-                        for (const f of nvParam.fields) {
-                            if (f.fieldName.toLowerCase().startsWith(lower)) {
-                                prefixMatches.add(f.fieldName)
+                        const prefixMatches: Array<{ nvParam: typeof sortedNvParams[number], fieldName: string }> = []
+                        for (const p of sortedNvParams) {
+                            for (const f of p.fields) {
+                                if (f.fieldName.toLowerCase().startsWith(lower)) {
+                                    prefixMatches.push({ nvParam: p, fieldName: f.fieldName })
+                                }
                             }
                         }
-                        return prefixMatches.size === 1 ? Array.from(prefixMatches)[0] : null
+                        return prefixMatches.length === 1 ? prefixMatches[0] : null
                     }
 
-                    const nvFields = new Map<string, VersionSet>()
-                    const nvFieldWrites = new Map<string, FieldPathOccurrence>()
-                    const nvCursorPlaceholders = new Map<string, Omit<RecordedCursorSite, 'versions'>>()
+                    const nvStates = new Map<typeof sortedNvParams[number], {
+                        fields: Map<string, VersionSet>
+                        fieldWrites: Map<string, FieldPathOccurrence>
+                        cursorPlaceholders: Map<string, Omit<RecordedCursorSite, 'versions'>>
+                    }>()
+                    for (const p of sortedNvParams) {
+                        nvStates.set(p, {
+                            fields: new Map(),
+                            fieldWrites: new Map(),
+                            cursorPlaceholders: new Map()
+                        })
+                    }
+                    const recordResolvedNv = (
+                        resolvedTarget: { nvParam: typeof sortedNvParams[number], fieldName: string },
+                        valVs: VersionSet,
+                        keyRange: Range,
+                        expression: string
+                    ): void => {
+                        const state = nvStates.get(resolvedTarget.nvParam)
+                        if (state == null) {
+                            return
+                        }
+                        state.fields.set(resolvedTarget.fieldName, valVs)
+                        state.fieldWrites.set(resolvedTarget.fieldName, {
+                            uri: sc.uri,
+                            range: keyRange,
+                            enclosingScope: sc.qualifiedName,
+                            expression,
+                            syntaxKind: 'struct_literal',
+                            matchRole: 'exact',
+                            conditional,
+                            originLabel: sc.qualifiedName
+                        })
+                        if (shouldRecordUsageCursor(keyRange)) {
+                            state.cursorPlaceholders.set(resolvedTarget.fieldName, {
+                                range: keyRange,
+                                rootVarName: resolvedTarget.nvParam.paramName,
+                                path: [resolvedTarget.fieldName],
+                                enclosingScope: sc.qualifiedName,
+                                scopeKey: sc.scopeKey,
+                                cursorKind: 'struct_key'
+                            })
+                        } else {
+                            state.cursorPlaceholders.delete(resolvedTarget.fieldName)
+                        }
+                    }
+
                     const dynamicSources = new Set<VersionId>()
                     let hasDynamicNv = false
                     let directStructVs: VersionSet | null = null
-                    let positionalProvidedCount = Math.min(callExpr.args.length, nvIdx)
+                    let positionalProvidedCount = Math.min(callExpr.args.length, firstNvIdxInSignature)
 
                     if (callee.hasRepeatingArgs || callee.hasVarargin) {
-                        // Variable-length positional args before `opts`: bind explicit `Name=Value` args cleanly,
-                        // and conservatively taint any positional arg at or past `firstRepeatingParamIndex` (or `nvIdx`).
-                        const repeatingBoundary = callee.firstRepeatingParamIndex ?? nvIdx
+                        // Variable-length positional args before NV structs: bind explicit `Name=Value` args cleanly,
+                        // and conservatively taint any positional arg at or past `firstRepeatingParamIndex` (or `firstNvIdxInSignature`).
+                        const repeatingBoundary = callee.firstRepeatingParamIndex ?? firstNvIdxInSignature
                         let positionalCount = 0
                         for (let aIdx = 0; aIdx < callExpr.args.length; aIdx++) {
                             const arg = callExpr.args[aIdx]
                             const aVs = argVersions[aIdx] ?? new Set<VersionId>()
                             if (arg.kind === 'name_value_arg') {
-                                const canonicalField = resolveNvField(arg.name)
-                                if (canonicalField != null) {
-                                    nvFields.set(canonicalField, aVs)
-                                    nvFieldWrites.set(canonicalField, {
-                                        uri: sc.uri,
-                                        range: arg.nameRange,
-                                        enclosingScope: sc.qualifiedName,
-                                        expression: arg.rawText,
-                                        syntaxKind: 'struct_literal',
-                                        matchRole: 'exact',
-                                        conditional,
-                                        originLabel: sc.qualifiedName
-                                    })
-                                    if (shouldRecordUsageCursor(arg.nameRange)) {
-                                        nvCursorPlaceholders.set(canonicalField, {
-                                            range: arg.nameRange,
-                                            rootVarName: nvParam.paramName,
-                                            path: [canonicalField],
-                                            enclosingScope: sc.qualifiedName,
-                                            scopeKey: sc.scopeKey,
-                                            cursorKind: 'struct_key'
-                                        })
-                                    } else {
-                                        nvCursorPlaceholders.delete(canonicalField)
-                                    }
+                                const resolvedTarget = resolveNvTarget(arg.name)
+                                if (resolvedTarget != null) {
+                                    recordResolvedNv(resolvedTarget, aVs, arg.nameRange, arg.rawText)
                                 } else {
                                     hasDynamicNv = true
                                     for (const id of aVs) dynamicSources.add(id)
@@ -4025,12 +4243,12 @@ async function buildWorkspaceFieldGraphCore (
                                 }
                             }
                         }
-                        positionalProvidedCount = Math.min(positionalCount, nvIdx)
+                        positionalProvidedCount = Math.min(positionalCount, firstNvIdxInSignature)
                     } else {
                         // Omitted optional positional arguments may precede `Name=Value` arguments:
-                        // start NV parsing at `min(nvIdx, firstNvIdx)` and mark skipped positional slots omitted.
+                        // start NV parsing at `min(firstNvIdxInSignature, firstNvIdx)` and mark skipped positional slots omitted.
                         const firstNvIdx = callExpr.args.findIndex(a => a.kind === 'name_value_arg')
-                        const nvStartIdx = firstNvIdx >= 0 ? Math.min(nvIdx, firstNvIdx) : nvIdx
+                        const nvStartIdx = firstNvIdx >= 0 ? Math.min(firstNvIdxInSignature, firstNvIdx) : firstNvIdxInSignature
                         positionalProvidedCount = Math.min(callExpr.args.length, nvStartIdx)
                         const trailingArgs = callExpr.args.slice(nvStartIdx)
                         const trailingVs = argVersions.slice(nvStartIdx)
@@ -4040,38 +4258,21 @@ async function buildWorkspaceFieldGraphCore (
                             !(trailingArgs[0].kind === 'literal' && trailingArgs[0].scalarType === 'string')
                         ) {
                             // MATLAB allows passing a scalar struct directly in place of name-value pairs (`f(x, s)`)
-                            directStructVs = trailingVs[0] ?? new Set<VersionId>()
+                            if (sortedNvParams.length === 1) {
+                                directStructVs = trailingVs[0] ?? new Set<VersionId>()
+                            } else {
+                                hasDynamicNv = true
+                                for (const id of trailingVs[0] ?? []) dynamicSources.add(id)
+                            }
                         } else {
                             let t = 0
                             while (t < trailingArgs.length) {
                                 const arg = trailingArgs[t]
                                 if (arg.kind === 'name_value_arg') {
                                     const valVs = trailingVs[t] ?? new Set<VersionId>()
-                                    const canonicalField = resolveNvField(arg.name)
-                                    if (canonicalField != null) {
-                                        nvFields.set(canonicalField, valVs)
-                                        nvFieldWrites.set(canonicalField, {
-                                            uri: sc.uri,
-                                            range: arg.nameRange,
-                                            enclosingScope: sc.qualifiedName,
-                                            expression: arg.rawText,
-                                            syntaxKind: 'struct_literal',
-                                            matchRole: 'exact',
-                                            conditional,
-                                            originLabel: sc.qualifiedName
-                                        })
-                                        if (shouldRecordUsageCursor(arg.nameRange)) {
-                                            nvCursorPlaceholders.set(canonicalField, {
-                                                range: arg.nameRange,
-                                                rootVarName: nvParam.paramName,
-                                                path: [canonicalField],
-                                                enclosingScope: sc.qualifiedName,
-                                                scopeKey: sc.scopeKey,
-                                                cursorKind: 'struct_key'
-                                            })
-                                        } else {
-                                            nvCursorPlaceholders.delete(canonicalField)
-                                        }
+                                    const resolvedTarget = resolveNvTarget(arg.name)
+                                    if (resolvedTarget != null) {
+                                        recordResolvedNv(resolvedTarget, valVs, arg.nameRange, arg.rawText)
                                     } else {
                                         hasDynamicNv = true
                                         for (const id of valVs) dynamicSources.add(id)
@@ -4086,31 +4287,9 @@ async function buildWorkspaceFieldGraphCore (
                                 ) {
                                     const valVs = trailingVs[t + 1] ?? new Set<VersionId>()
                                     const keyRange = arg.innerRange ?? arg.range
-                                    const canonicalField = resolveNvField(arg.stringValue)
-                                    if (canonicalField != null) {
-                                        nvFields.set(canonicalField, valVs)
-                                        nvFieldWrites.set(canonicalField, {
-                                            uri: sc.uri,
-                                            range: keyRange,
-                                            enclosingScope: sc.qualifiedName,
-                                            expression: `${arg.stringValue}`,
-                                            syntaxKind: 'struct_literal',
-                                            matchRole: 'exact',
-                                            conditional,
-                                            originLabel: sc.qualifiedName
-                                        })
-                                        if (shouldRecordUsageCursor(keyRange)) {
-                                            nvCursorPlaceholders.set(canonicalField, {
-                                                range: keyRange,
-                                                rootVarName: nvParam.paramName,
-                                                path: [canonicalField],
-                                                enclosingScope: sc.qualifiedName,
-                                                scopeKey: sc.scopeKey,
-                                                cursorKind: 'struct_key'
-                                            })
-                                        } else {
-                                            nvCursorPlaceholders.delete(canonicalField)
-                                        }
+                                    const resolvedTarget = resolveNvTarget(arg.stringValue)
+                                    if (resolvedTarget != null) {
+                                        recordResolvedNv(resolvedTarget, valVs, keyRange, `${arg.stringValue}`)
                                     } else {
                                         hasDynamicNv = true
                                         for (const id of valVs) dynamicSources.add(id)
@@ -4132,56 +4311,62 @@ async function buildWorkspaceFieldGraphCore (
                         if (rawCslInputs != null) {
                             for (const id of rawCslInputs) dynamicSources.add(id)
                         }
-                        cslApplyStart = Math.min(firstCslIdx, nvIdx)
+                        cslApplyStart = Math.min(firstCslIdx, firstNvIdxInSignature)
                     }
 
-                    let nvOverrideSet: VersionSet
-                    if (directStructVs != null) {
-                        nvOverrideSet = directStructVs
-                    } else {
-                        const nvSlId = iterGraph.addNode({
-                            kind: 'struct_literal',
-                            id: iterGraph.allocId('nv_call'),
-                            closedKeys: !hasDynamicNv && nvParam.classPropertyExpansions.length === 0,
-                            uri: sc.uri,
-                            range: callExpr.range,
-                            shape: 'scalar',
-                            fields: nvFields,
-                            fieldWrites: nvFieldWrites,
-                            label: `${sc.qualifiedName}#nvCall(${callee.qualifiedName})@${callExpr.range.start.line + 1}`
-                        })
-                        nvOverrideSet = new Set([nvSlId])
-                        if (hasDynamicNv) {
-                            const dynNvId = iterGraph.addNode({
-                                kind: 'dynamic_write',
-                                id: iterGraph.allocId('dyn_nv'),
-                                prev: nvOverrideSet,
-                                sourceVersions: dynamicSources,
-                                keyExpr: callExpr.rawText,
-                                uri: sc.uri,
-                                range: callExpr.range,
-                                pathScope: { kind: 'all' },
-                                kindTag: 'dynamic_field_access',
-                                reason: `Dynamic, repeating, or unrecognized name-value argument in "${callExpr.rawText}" cannot be statically resolved.`
-                            })
-                            nvOverrideSet = new Set([dynNvId])
-                        }
-                        for (const placeholder of nvCursorPlaceholders.values()) {
-                            iterCursors.push({ ...placeholder, versions: nvOverrideSet })
-                        }
-                    }
-
-                    // Mark positional slots [positionalProvidedCount .. nvIdx - 1] explicitly omitted unless a CSL precedes them
-                    for (let k = positionalProvidedCount; k < nvIdx; k++) {
+                    // Mark positional slots [positionalProvidedCount .. firstNvIdxInSignature - 1] explicitly omitted unless a CSL precedes them
+                    for (let k = positionalProvidedCount; k < firstNvIdxInSignature; k++) {
                         if (firstCslIdx < 0 || k < firstCslIdx) {
                             omittedArgIndices.add(k)
                         }
                     }
+                    const maxNvIdx = sortedNvParams[sortedNvParams.length - 1].paramIndex
                     const nextArgVersions: VersionSet[] = argVersions.slice(0, positionalProvidedCount)
-                    while (nextArgVersions.length < nvIdx) {
+                    while (nextArgVersions.length <= maxNvIdx) {
                         nextArgVersions.push(new Set())
                     }
-                    nextArgVersions.push(nvOverrideSet)
+                    for (const nvParam of sortedNvParams) {
+                        const state = nvStates.get(nvParam)
+                        if (state == null) {
+                            continue
+                        }
+                        let nvOverrideSet: VersionSet
+                        if (directStructVs != null && sortedNvParams.length === 1) {
+                            nvOverrideSet = directStructVs
+                        } else {
+                            const nvSlId = iterGraph.addNode({
+                                kind: 'struct_literal',
+                                id: iterGraph.allocId('nv_call'),
+                                closedKeys: !hasDynamicNv && nvParam.classPropertyExpansions.length === 0,
+                                uri: sc.uri,
+                                range: callExpr.range,
+                                shape: 'scalar',
+                                fields: state.fields,
+                                fieldWrites: state.fieldWrites,
+                                label: `${sc.qualifiedName}#nvCall(${callee.qualifiedName}:${nvParam.paramName})@${callExpr.range.start.line + 1}`
+                            })
+                            nvOverrideSet = new Set([nvSlId])
+                            if (hasDynamicNv) {
+                                const dynNvId = iterGraph.addNode({
+                                    kind: 'dynamic_write',
+                                    id: iterGraph.allocId('dyn_nv'),
+                                    prev: nvOverrideSet,
+                                    sourceVersions: dynamicSources,
+                                    keyExpr: callExpr.rawText,
+                                    uri: sc.uri,
+                                    range: callExpr.range,
+                                    pathScope: { kind: 'all' },
+                                    kindTag: 'dynamic_field_access',
+                                    reason: `Dynamic, repeating, or unrecognized name-value argument in "${callExpr.rawText}" cannot be statically resolved.`
+                                })
+                                nvOverrideSet = new Set([dynNvId])
+                            }
+                            for (const placeholder of state.cursorPlaceholders.values()) {
+                                iterCursors.push({ ...placeholder, versions: nvOverrideSet })
+                            }
+                        }
+                        nextArgVersions[nvParam.paramIndex] = nvOverrideSet
+                    }
                     argVersions.splice(0, argVersions.length, ...nextArgVersions)
                 } else if (callee.hasRepeatingArgs && callee.firstRepeatingParamIndex != null) {
                     const repStart = callee.firstRepeatingParamIndex
@@ -5816,7 +6001,7 @@ async function buildWorkspaceFieldGraphCore (
                                 refineNonStruct(block.env, call.args[0])
                             } else {
                                 const member = numericFacts.validatedMember(sc, call)
-                                if (member != null) refineNonStruct(block.env, member)
+                                if (member != null) refineNonStruct(block.env, member.expr, member.isNonCell)
                             }
                             break
                         }
@@ -6706,8 +6891,35 @@ async function buildWorkspaceFieldGraphCore (
                 break
             }
         }
+        // Harvest cross-iteration monotonic parameter facts ONLY for params actually inspected by each predicate,
+        // so an earlier-evaluated callee observes arguments supplied by a later-evaluated caller on the next pass
+        // without forcing spurious re-iterations on unrelated struct parameters.
+        for (const paramId of inspectedHandleParamIds) {
+            const incoming = iterGraph.paramIncomingArgs.get(paramId)
+            if (incoming == null || incoming.size === 0) continue
+            const paramNode = iterGraph.nodes.get(paramId)
+            if (paramNode?.kind !== 'param') continue
+            const paramKey = `${paramNode.scopeKey}#${paramNode.paramIndex}`
+            if (!handleParams.has(paramKey) && isHandleVersion(incoming)) {
+                handleParams.add(paramKey)
+            }
+        }
+        for (const paramId of inspectedNonLogicalParamIds) {
+            const incoming = iterGraph.paramIncomingArgs.get(paramId)
+            if (incoming == null || incoming.size === 0) continue
+            const paramNode = iterGraph.nodes.get(paramId)
+            if (paramNode?.kind !== 'param') continue
+            const paramKey = `${paramNode.scopeKey}#${paramNode.paramIndex}`
+            if (!nonLogicalParams.has(paramKey) && isNonLogicalControlValue(incoming)) {
+                nonLogicalParams.add(paramKey)
+            }
+        }
+        const paramFactsChanged =
+            handleParams.size > initialHandleParamCount ||
+            nonLogicalParams.size > initialNonLogicalParamCount
         const persistentGuardChanged = persistentArgDependentGuards.size > initialPersistentGuardCount
         const canFinishAfterFirstPass = !hasWorkspaceMutation &&
+            !paramFactsChanged &&
             scopeCallerEvalTainted.size === initialCallerTaintCount &&
             scopeBaseEvalTainted.size === initialBaseTaintCount &&
             !persistentGuardChanged &&
@@ -6725,6 +6937,7 @@ async function buildWorkspaceFieldGraphCore (
             changed,
             dirtyScopes,
             persistentGuardChanged,
+            paramFactsChanged,
             canFinishAfterFirstPass
         }
     }
@@ -6757,7 +6970,7 @@ async function buildWorkspaceFieldGraphCore (
             prevCallEdgeSigs = res.callEdgeSigs
             if (
                 (iter === 0 && res.canFinishAfterFirstPass) ||
-                (iter > 0 && !res.changed && !res.persistentGuardChanged)
+                (iter > 0 && !res.changed && !res.persistentGuardChanged && res.paramFactsChanged !== true)
             ) {
                 Logger.log(`Field solve converged ${JSON.stringify({ iterations: iter + 1, fixedPointMs: Date.now() - tFpStart, nodes: res.graph.nodes.size })}`)
                 return successfulCoreOutcome(res)

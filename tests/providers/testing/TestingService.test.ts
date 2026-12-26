@@ -121,7 +121,7 @@ describe('TestingService', () => {
         sinon.assert.calledOnce(mockMatlabConnection.subscribe)
         sinon.assert.calledWith(
             mockMatlabConnection.subscribe,
-            '/matlabls/testing/run/response/test-channel-123',
+            '/matlabls/testing/run/response/test-channel-123/1',
             sinon.match.func
         )
 
@@ -133,9 +133,69 @@ describe('TestingService', () => {
             [
                 { mwtype: 'string', mwsize: [1, 2], mwdata: ['/path/to/TestA.m', '/path/to/TestB.m'] },
                 { mwtype: 'string', mwsize: [1, 0], mwdata: [] },
-                '/matlabls/testing/run/response/test-channel-123'
+                '/matlabls/testing/run/response/test-channel-123/1'
             ]
         )
+    })
+
+    it('should isolate response channels for concurrent test runs', async () => {
+        mockMvm.isReady.returns(true)
+        const channels: string[] = []
+        const callbacks = new Map<string, (message: unknown) => void>()
+        let resolveRunA!: () => void
+        let resolveRunB!: () => void
+        const promiseA = new Promise<Record<string, never>>(resolve => { resolveRunA = () => resolve({}) })
+        const promiseB = new Promise<Record<string, never>>(resolve => { resolveRunB = () => resolve({}) })
+        mockMvm.feval.onFirstCall().returns(promiseA)
+        mockMvm.feval.onSecondCall().returns(promiseB)
+        mockMatlabConnection.subscribe.callsFake((channel: string, cb: (message: unknown) => void) => {
+            channels.push(channel)
+            callbacks.set(channel, cb)
+            return `sub-${channels.length}`
+        })
+
+        new TestingService(mockMatlabLifecycleManager, mockMvm)
+
+        mockConnection._triggerNotification(Notification.TestRunRequest, {
+            runId: 'run-a',
+            testFiles: ['/path/to/TestA.m']
+        })
+        mockConnection._triggerNotification(Notification.TestRunRequest, {
+            runId: 'run-b',
+            testFiles: ['/path/to/TestB.m']
+        })
+
+        await new Promise(resolve => setTimeout(resolve, 0))
+
+        assert.strictEqual(channels.length, 2)
+        assert.notStrictEqual(channels[0], channels[1])
+        callbacks.get(channels[0])!({ type: 'passed', testName: 'TestA/t1' })
+        callbacks.get(channels[1])!({ type: 'failed', testName: 'TestB/t2' })
+
+        sinon.assert.calledWith(mockConnection.sendNotification, Notification.TestRunEvent, {
+            runId: 'run-a',
+            event: { type: 'passed', testName: 'TestA/t1' }
+        })
+        sinon.assert.calledWith(mockConnection.sendNotification, Notification.TestRunEvent, {
+            runId: 'run-b',
+            event: { type: 'failed', testName: 'TestB/t2' }
+        })
+
+        callbacks.get(channels[0])!({ type: 'complete', testName: '' })
+        resolveRunA()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        sinon.assert.calledOnceWithExactly(mockMatlabConnection.unsubscribe, 'sub-1')
+
+        callbacks.get(channels[1])!({ type: 'started', testName: 'TestB/t3' })
+        sinon.assert.calledWith(mockConnection.sendNotification, Notification.TestRunEvent, {
+            runId: 'run-b',
+            event: { type: 'started', testName: 'TestB/t3' }
+        })
+
+        callbacks.get(channels[1])!({ type: 'complete', testName: '' })
+        resolveRunB()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        sinon.assert.calledWithExactly(mockMatlabConnection.unsubscribe.secondCall, 'sub-2')
     })
 
     it('should encode test names as MDA when provided', async () => {

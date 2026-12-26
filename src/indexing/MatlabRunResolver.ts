@@ -65,26 +65,58 @@ export interface MatlabRunResolverDependencies {
     readonly pathExistsOnDisk?: (fsPath: string) => Promise<boolean>
 }
 
+function exciseFunctionSpans (text: string, codeInfo: Readonly<MatlabCodeInfo>): string {
+    const lines = text.split('\n')
+    const lineStarts: number[] = []
+    let offset = 0
+    for (const line of lines) {
+        lineStarts.push(offset)
+        offset += line.length + 1
+    }
+    const toOffset = (line: number, character: number): number => {
+        if (line < 0) return 0
+        if (line >= lineStarts.length) return text.length
+        return Math.min(text.length, lineStarts[line] + Math.max(0, character))
+    }
+    const spans: Array<{ start: number, end: number }> = []
+    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
+        if (fn.functionScopeInfo != null) {
+            const start = toOffset(fn.functionScopeInfo.range.start.line, fn.functionScopeInfo.range.start.character)
+            const end = toOffset(fn.functionScopeInfo.range.end.line, fn.functionScopeInfo.range.end.character)
+            if (end > start) {
+                spans.push({ start, end })
+            }
+        }
+    }
+    if (spans.length === 0) {
+        return text
+    }
+    spans.sort((a, b) => a.start - b.start)
+    let result = ''
+    let cursor = 0
+    for (const span of spans) {
+        if (span.start > cursor) {
+            result += text.slice(cursor, span.start)
+        }
+        if (span.end > cursor) {
+            cursor = span.end
+        }
+    }
+    if (cursor < text.length) {
+        result += text.slice(cursor)
+    }
+    return result
+}
+
 function hasExecutableCodeOutsideFunctions (
     text: string,
     codeInfo: Readonly<MatlabCodeInfo>
 ): boolean {
-    const lines = text.split('\n')
-    const fnSpans: Array<{ startLine: number, endLine: number }> = []
-    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
-        if (fn.functionScopeInfo != null) {
-            fnSpans.push({
-                startLine: fn.functionScopeInfo.range.start.line,
-                endLine: fn.functionScopeInfo.range.end.line
-            })
-        }
-    }
+    const outsideText = exciseFunctionSpans(text, codeInfo)
+    const lines = outsideText.split('\n')
     let blockCommentDepth = 0
-    for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
-        if (fnSpans.some(span => lineIdx >= span.startLine && lineIdx <= span.endLine)) {
-            continue
-        }
-        const trimmed = lines[lineIdx].trim()
+    for (const line of lines) {
+        const trimmed = line.trim()
         if (trimmed === '%{') {
             blockCommentDepth += 1
             continue

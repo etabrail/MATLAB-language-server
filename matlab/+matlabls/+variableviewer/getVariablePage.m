@@ -126,7 +126,7 @@ function response = buildNumericPage(response, varValue, startRow, startCol, pag
     end
     cellStrings = string(page);
     if isfloat(page)
-        nanMask = isnan(page);
+        nanMask = isnan(page) & ismissing(cellStrings);
         if any(nanMask, 'all')
             cellStrings(nanMask) = "NaN";
         end

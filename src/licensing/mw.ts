@@ -159,11 +159,37 @@ export async function fetchEntitlements (mhlmUrl: string, accessToken: string, m
         throw new EntitlementError(`Your MathWorks account is not linked to a valid license for MATLAB ${matlabVersion}.\nSign out and login with a licensed user.`)
     }
 
-    const entitlements: Entitlement[] = flattenedEntitlements.map(entitlement => ({
-        id: String(entitlement.id),
-        label: String(entitlement.label),
-        license_number: String(entitlement.license_number)
-    }))
+    const extractXmlString = (val: unknown): string | null => {
+        if (Array.isArray(val)) {
+            return val.length > 0 ? extractXmlString(val[0]) : null
+        }
+        if (typeof val === 'string') {
+            return val
+        }
+        if (typeof val === 'number' || typeof val === 'boolean') {
+            return String(val)
+        }
+        return null
+    }
+
+    const entitlements: Entitlement[] = []
+    for (const entitlement of flattenedEntitlements) {
+        const id = extractXmlString((entitlement as unknown as Record<string, unknown>).id)?.trim()
+        if (id == null || id.length === 0) {
+            continue
+        }
+        const label = extractXmlString((entitlement as unknown as Record<string, unknown>).label) ?? ''
+        const licenseNumber = extractXmlString((entitlement as unknown as Record<string, unknown>).license_number) ?? ''
+        entitlements.push({
+            id,
+            label,
+            license_number: licenseNumber
+        })
+    }
+
+    if (entitlements.length === 0) {
+        throw new EntitlementError(`Your MathWorks account is not linked to a valid license for MATLAB ${matlabVersion}.\nSign out and login with a licensed user.`)
+    }
 
     return entitlements;
 }

@@ -1,6 +1,5 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { requestMember } from './MemoizedValue'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild } from './FieldControlFlow'
 import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isProvenNonCellValueExpr, isTrackableLocalVar } from './FieldPathExtractor'
@@ -49,7 +48,7 @@ export class FieldNumericFacts {
 
     /** Trace a request member through a local check record and a predicate.
      * A successful return narrows only the variable supplied for that member. */
-    validatedMember (scope: BoundScopeFieldIR, call: FieldExpr): Extract<FieldExpr, { kind: 'var' }> | undefined {
+    validatedMember (scope: BoundScopeFieldIR, call: FieldExpr): { readonly expr: Extract<FieldExpr, { kind: 'var' }>, readonly isNonCell: boolean } | undefined {
         if (call.kind !== 'call' || call.args[0]?.kind !== 'struct_literal') return
         const fn = this.calls.getBound(scope, call.calleeName)
         if (typeof fn !== 'object' || fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || fn.inputParams[0] == null) return
@@ -70,9 +69,12 @@ export class FieldNumericFacts {
         if (result.kind !== 'assign' || result.lhs.kind !== 'var' || result.lhs.name !== predicate.outputParams[0]) return
         let test = result.rhs
         while (test.kind === 'short_circuit' && test.operator === '&&') test = test.operands[0]
-        if (test.kind !== 'call' || test.calleeName !== 'isnumeric' || test.args[0]?.kind !== 'dotted_access' ||
-            test.args[0].rootName !== predicate.inputParams[0] || test.args[0].path.length !== 1) return
-        const source = requestMember(forward.rhs, test.args[0].path[0])
+        const testArg = test.kind === 'call' && test.calleeName === 'isnumeric' ? test.args[0] : undefined
+        if (testArg?.kind !== 'dotted_access' || testArg.rootName !== predicate.inputParams[0] || testArg.path.length !== 1) return
+        const sourceOp = forward.rhs.operands.some(op => op.knownKey == null)
+            ? undefined
+            : forward.rhs.operands.filter(op => op.knownKey?.key === testArg.path[0])
+        const source = sourceOp?.length === 1 ? sourceOp[0].valueExpr : undefined
         if (source?.kind !== 'dotted_access' || source.rootName !== input || source.path.length !== 1) return
         const field = source.path[0]
         // Optional defaults may set other members. No path can skip the guard.
@@ -80,8 +82,14 @@ export class FieldNumericFacts {
             ? collectLhsRootVar(s.lhs) !== input || (s.lhs.kind === 'dotted' && s.lhs.path[0] !== field)
             : s.kind === 'branch' && s.branches.every(arm => arm.body.every(safe))
         if (!fn.statements.slice(0, -2).every(safe) || !isTrackableLocalVar(fn, input)) return
-        const arg = requestMember(call.args[0], field)
-        if (arg?.kind === 'var' && isTrackableLocalVar(scope, arg.name)) return arg
+        const argOps = call.args[0].operands.some(op => op.knownKey == null)
+            ? undefined
+            : call.args[0].operands.filter(op => op.knownKey?.key === field)
+        const arg = argOps?.length === 1 ? argOps[0].valueExpr : undefined
+        if (arg?.kind === 'var' && isTrackableLocalVar(scope, arg.name)) {
+            const isNonCell = sourceOp?.[0].valueWrapper === 'singleton_cell' && argOps?.[0].valueWrapper === 'singleton_cell'
+            return { expr: arg, isNonCell }
+        }
     }
 
     /** Follow only unconditional forwarding of the original input. */

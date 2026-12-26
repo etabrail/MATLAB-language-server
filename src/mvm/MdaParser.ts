@@ -30,11 +30,56 @@ function isMatlabDataArray (obj: any): obj is MatlabDataArray {
  */
 export default function parse (obj: any): any {
     if (isMatlabDataArray(obj)) {
-        if (obj.mwsize.length !== 2) {
-            Logger.error(`Unexpected size when parsing: [${obj.mwsize.join(', ')}]`)
+        if (!Array.isArray(obj.mwsize) || obj.mwsize.length !== 2) {
+            if (Array.isArray(obj.mwsize) && obj.mwsize.some((d: number) => d === 0)) {
+                return obj.mwtype === 'char' ? '' : []
+            }
+            Logger.error(`Unexpected size when parsing: [${Array.isArray(obj.mwsize) ? obj.mwsize.join(', ') : String(obj.mwsize)}]`)
+            if (obj.mwtype === 'char') {
+                return typeof obj.mwdata?.[0] === 'string' ? obj.mwdata[0] : ''
+            }
+            if (Array.isArray(obj.mwsize) && obj.mwsize.length > 2 && obj.mwsize.every((d: unknown) => typeof d === 'number' && Number.isInteger(d) && d > 0)) {
+                const dims = obj.mwsize as number[]
+                const pageSize = dims[0] * dims[1]
+                const values = obj.mwtype === 'logical' && Array.isArray(obj.mwdata)
+                    ? obj.mwdata.map(Boolean)
+                    : (obj.mwtype === 'struct'
+                            ? Array.from({ length: dims.reduce((a, b) => a * b, 1) }, (_, idx) => parseStruct(obj.mwdata, idx))
+                            : (Array.isArray(obj.mwdata) ? obj.mwdata : []))
+                const shouldParseElem = obj.mwtype === 'cell'
+                const buildSlices = (dimIdx: number, offset: number): any => {
+                    if (dimIdx === 1) {
+                        return reformatData(values.slice(offset, offset + pageSize), [dims[0], dims[1]], shouldParseElem)
+                    }
+                    const stride = dims.slice(0, dimIdx).reduce((a, b) => a * b, 1)
+                    const out: any[] = []
+                    for (let i = 0; i < dims[dimIdx]; i++) {
+                        out.push(buildSlices(dimIdx - 1, offset + i * stride))
+                    }
+                    return out
+                }
+                return buildSlices(dims.length - 1, 0)
+            }
+            if (obj.mwtype === 'struct') {
+                const total = Array.isArray(obj.mwsize) ? (obj.mwsize as number[]).reduce((a, b) => a * b, 1) : 0
+                const items: any[] = []
+                for (let i = 0; i < total; i++) {
+                    items.push(parseStruct(obj.mwdata, i))
+                }
+                return items
+            }
+            if (obj.mwtype === 'cell') {
+                return Array.isArray(obj.mwdata) ? obj.mwdata.map(parse) : []
+            }
+            if (obj.mwtype === 'logical') {
+                return Array.isArray(obj.mwdata) ? obj.mwdata.map(Boolean) : Boolean(obj.mwdata)
+            }
+            return Array.isArray(obj.mwdata) ? [...obj.mwdata] : obj.mwdata
         }
 
         switch (obj.mwtype) {
+            case 'logical':
+                return parseLogical(obj)
             case 'int8':
             case 'uint8':
             case 'int16':
@@ -108,6 +153,13 @@ function parseStructArray (obj: MatlabDataArray): any {
 
     // Now, still may need to reformat the data, but do not need to re-parse
     return reformatData(parsedStructArray, obj.mwsize, false)
+}
+
+function parseLogical (obj: MatlabDataArray): boolean | boolean[] | boolean[][] {
+    if (obj.mwsize[0] === 1 && obj.mwsize[1] === 1) {
+        return Boolean(obj.mwdata[0])
+    }
+    return reformatData(Array.isArray(obj.mwdata) ? obj.mwdata.map(Boolean) : [], obj.mwsize, false)
 }
 
 /**

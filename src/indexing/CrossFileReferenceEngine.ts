@@ -70,9 +70,12 @@ import {
     getScopeUri,
     hasSingleExplicitParameter,
     isExplicitFirstParameter,
+    isTransposeQuote,
     parsePersistentDeclarations,
     recoverClassRefMember,
     recoverDottedChainAt,
+    skipDoubleQuotedString,
+    skipSingleQuotedCharVector,
     ScopeImportTable,
     ScopedVisitContext,
     skipBlockCommentFromLineStart,
@@ -2723,50 +2726,15 @@ function isPositionInsideLoop (
     let i = startOffset
 
     const isIdentChar = (ch: string | undefined): boolean => ch != null && /[A-Za-z0-9_]/.test(ch)
-    const isTransposePrev = (idx: number): boolean => {
-        if (idx <= 0) {
-            return false
-        }
-        const prev = text[idx - 1]
-        return /[A-Za-z0-9_)\]}]/.test(prev) || prev === '.' || prev === '\''
-    }
 
     while (i < targetOffset) {
         const ch = text[i]
         if (ch === '"') {
-            i += 1
-            while (i < targetOffset) {
-                if (text[i] === '"') {
-                    if (text[i + 1] === '"') {
-                        i += 2
-                        continue
-                    }
-                    i += 1
-                    break
-                }
-                if (text[i] === '\n') {
-                    break
-                }
-                i += 1
-            }
+            i = Math.min(targetOffset, skipDoubleQuotedString(text, i))
             continue
         }
-        if (ch === '\'' && !isTransposePrev(i)) {
-            i += 1
-            while (i < targetOffset) {
-                if (text[i] === '\'') {
-                    if (text[i + 1] === '\'') {
-                        i += 2
-                        continue
-                    }
-                    i += 1
-                    break
-                }
-                if (text[i] === '\n') {
-                    break
-                }
-                i += 1
-            }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(targetOffset, skipSingleQuotedCharVector(text, i))
             continue
         }
         if (ch === '%') {
@@ -6009,6 +5977,35 @@ async function verifyAndScanEntries (
         const fileUri = prep.uri
         const { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents } = buildPrepScopeHelpers(prep)
 
+        // 5a0. In standalone scripts, `clear`/`clearvars` can dynamically unshadow a previously assigned
+        // variable so subsequent bare calls resolve to a workspace target instead of the variable.
+        if (
+            prep.codeInfo.globalScopeInfo.functionOrUnboundReferences.has('clear') ||
+            prep.codeInfo.globalScopeInfo.functionOrUnboundReferences.has('clearvars')
+        ) {
+            const globalScope = prep.codeInfo.globalScopeInfo
+            const globalCtx = scopeCtxByKey?.get('global')
+            const globalLeads = getTargetLeadingNames(
+                globalCtx?.importTable.getScopeImports() ?? EMPTY_SCOPE_IMPORT_TABLE.getScopeImports()
+            )
+            for (const lead of globalLeads) {
+                const varInfo = globalScope.variables.get(lead)
+                if (varInfo == null) {
+                    continue
+                }
+                const refSite = varInfo.references[0]?.range ?? globalScope.functionOrUnboundReferences.get(lead)?.references[0]?.range
+                if (refSite != null) {
+                    unresolvedCandidates.push({
+                        causeCode: 'dynamic_dispatch',
+                        uri: fileUri,
+                        range: refSite,
+                        expression: lead,
+                        reason: `Script "${fileUri}" invokes clear/clearvars and also binds variable "${lead}", which may unshadow "${lead}" to resolve to target "${targetDisplayName}".`
+                    })
+                }
+            }
+        }
+
         // 5a. Preserve variable taint even for calls proven disjoint from this function.
         const sortedEvals = [...prep.dynamic.evalCalls].sort((a, b) =>
             a.range.start.line !== b.range.start.line
@@ -6099,7 +6096,7 @@ async function verifyAndScanEntries (
                 const directCallee = handler == null && !evalEnvTainted
                     ? (mentionsTargetSensitiveName
                             ? null
-                            : capturedDirectCall(evalCall.expression, binding.name))
+                            : capturedDirectCall(evalCall.expression, evalGuardNames))
                     : null
                 const directLead = directCallee?.split('.')[0]
                 const injectedBeforeEval = directLead != null && (

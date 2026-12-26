@@ -1042,56 +1042,54 @@ export function readDottedIdentifierAt (
 }
 
 function previousLineEndsWithContinuation (text: string, newlineOffset: number): boolean {
-    let lineEnd = newlineOffset
-    if (lineEnd > 0 && text[lineEnd - 1] === '\r') {
-        lineEnd -= 1
-    }
-    let lineStart = lineEnd
-    while (lineStart > 0 && text[lineStart - 1] !== '\n') {
-        lineStart -= 1
-    }
-    let inDoubleQuote = false
-    let inSingleQuote = false
-    let prevNonSpace = ''
-    for (let i = lineStart; i < lineEnd; i++) {
-        const ch = text[i]
-        if (inDoubleQuote) {
+    let curNewline = newlineOffset
+    let blockCommentDepth = 0
+    while (curNewline >= 0) {
+        let lineEnd = curNewline
+        if (lineEnd > 0 && text[lineEnd - 1] === '\r') {
+            lineEnd -= 1
+        }
+        let lineStart = lineEnd
+        while (lineStart > 0 && text[lineStart - 1] !== '\n') {
+            lineStart -= 1
+        }
+        const trimmed = text.slice(lineStart, lineEnd).trim()
+        if (trimmed === '%}') {
+            blockCommentDepth += 1
+            curNewline = lineStart - 1
+            continue
+        }
+        if (blockCommentDepth > 0) {
+            if (trimmed === '%{') {
+                blockCommentDepth -= 1
+            }
+            curNewline = lineStart - 1
+            continue
+        }
+        if (trimmed.length === 0 || trimmed.startsWith('%')) {
+            curNewline = lineStart - 1
+            continue
+        }
+        let i = lineStart
+        while (i < lineEnd) {
+            const ch = text[i]
             if (ch === '"') {
-                if (i + 1 < lineEnd && text[i + 1] === '"') {
-                    i += 1
-                } else {
-                    inDoubleQuote = false
-                }
+                i = skipDoubleQuotedString(text, i)
+                continue
             }
-            continue
-        }
-        if (inSingleQuote) {
-            if (ch === '\'') {
-                if (i + 1 < lineEnd && text[i + 1] === '\'') {
-                    i += 1
-                } else {
-                    inSingleQuote = false
-                }
+            if (ch === '\'' && !isTransposeQuote(text, i)) {
+                i = skipSingleQuotedCharVector(text, i)
+                continue
             }
-            continue
-        }
-        if (ch === '%') {
-            return false
-        }
-        if (ch === '.' && i + 2 < lineEnd && text[i + 1] === '.' && text[i + 2] === '.') {
-            return true
-        }
-        if (ch === '"') {
-            inDoubleQuote = true
-        } else if (ch === '\'') {
-            // Single quote starts a char literal unless acting as transpose after identifier/number/closing delimiter
-            if (!/[A-Za-z0-9_)\]}]/.test(prevNonSpace)) {
-                inSingleQuote = true
+            if (ch === '%') {
+                return false
             }
+            if (ch === '.' && i + 2 < lineEnd && text[i + 1] === '.' && text[i + 2] === '.') {
+                return true
+            }
+            i += 1
         }
-        if (!isHorizontalSpace(ch)) {
-            prevNonSpace = ch
-        }
+        return false
     }
     return false
 }
@@ -3793,13 +3791,26 @@ export function findAnonymousLambdaParamAtPosition (
         return null
     }
 
-    // Walk backward across continued lines (including intervening comment/blank lines) to find
-    // the start of the logical statement
+    // Walk backward across continued lines (including intervening comment/block-comment/blank lines)
+    // to find the start of the logical statement.
     let scanLine = position.line
     while (scanLine > 0) {
         let probeLine = scanLine - 1
+        let blockCommentDepth = 0
         while (probeLine > 0) {
             const trimmed = sourceIndex.lineText(probeLine).trim()
+            if (trimmed === '%}') {
+                blockCommentDepth += 1
+                probeLine -= 1
+                continue
+            }
+            if (blockCommentDepth > 0) {
+                if (trimmed === '%{') {
+                    blockCommentDepth -= 1
+                }
+                probeLine -= 1
+                continue
+            }
             if (trimmed.length === 0 || trimmed.startsWith('%')) {
                 probeLine -= 1
                 continue
@@ -3834,14 +3845,17 @@ export function findAnonymousLambdaParamAtPosition (
             continue
         }
         if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            if (getBlockCommentMarkerOnLine(text, lineStart)?.kind === 'open') {
+                i = skipBlockCommentFromLineStart(text, lineStart)
+                continue
+            }
             i = skipLineComment(text, i)
             continue
         }
         if (text.startsWith('...', i)) {
-            i = skipLineComment(text, i + 3)
-            if (i < text.length && text[i] === '\n') {
-                i += 1
-            }
+            const ws = skipHorizontalWhitespaceAndContinuations(text, i)
+            i = ws.offset > i ? ws.offset : i + 3
             continue
         }
 

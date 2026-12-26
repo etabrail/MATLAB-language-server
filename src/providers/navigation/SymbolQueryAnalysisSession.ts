@@ -299,11 +299,13 @@ export default class SymbolQueryAnalysisSession {
             return scope.kind !== 'directory' || isPathWithinFolder(uri, scope.uri)
         }
 
-        await this.raceCancel(documentIndexer.ensureAllOpenDocumentsIndexed(this.documents.all()))
-        const openVersionsBeforeBarrier = new Map<string, number>()
+        // Capture open document versions BEFORE flushing so edits or newly opened documents
+        // arriving during ensureAllOpenDocumentsIndexed or ensureWorkspaceIndexed trigger a retry.
+        const openVersionsBeforeFlush = new Map<string, number>()
         for (const doc of this.documents.all()) {
-            openVersionsBeforeBarrier.set(canonicalFileKey(doc.uri), doc.version)
+            openVersionsBeforeFlush.set(canonicalFileKey(doc.uri), doc.version)
         }
+        await this.raceCancel(documentIndexer.ensureAllOpenDocumentsIndexed(this.documents.all()))
 
         let wsState: WorkspaceIndexState
         try {
@@ -317,15 +319,23 @@ export default class SymbolQueryAnalysisSession {
             return this.query({ eligibleKeys: new Set(), failedFiles: [], skippedFiles: [] }, new Set([limitation]))
         }
 
-        // If any open document was opened, closed, or edited while ensureWorkspaceIndexed was in flight,
+        // If any open document was opened, closed, or edited while flushing or ensureWorkspaceIndexed
+        // was in flight, or if any open eligible document is not indexed at its current version,
         // retry so the next attempt flushes the updated open buffer instead of misclassifying it as failed.
         const currentDocsAfterBarrier = this.documents.all()
-        if (currentDocsAfterBarrier.length !== openVersionsBeforeBarrier.size) {
+        if (currentDocsAfterBarrier.length !== openVersionsBeforeFlush.size) {
             return 'retry'
         }
         for (const doc of currentDocsAfterBarrier) {
-            if (openVersionsBeforeBarrier.get(canonicalFileKey(doc.uri)) !== doc.version) {
+            const key = canonicalFileKey(doc.uri)
+            if (openVersionsBeforeFlush.get(key) !== doc.version) {
                 return 'retry'
+            }
+            if (workspaceIndexer.isUriEligibleForWorkspace(doc.uri, config)) {
+                const openEntry = fileInfoIndex.getEntryByCanonicalKey(key)
+                if (openEntry?.lifecycleState !== 'open' || openEntry.indexedOpenVersion !== doc.version) {
+                    return 'retry'
+                }
             }
         }
 

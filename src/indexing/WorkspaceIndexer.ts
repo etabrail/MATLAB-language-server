@@ -888,17 +888,25 @@ export default class WorkspaceIndexer {
         // Advance mutationEpoch synchronously upon accepting standalone sibling work
         // so concurrent snapshots observe the in-flight rebuild before any await.
         this.mutationEpoch++
+        const mutationSet = this.pendingMutations
         // Standalone tracked sibling task: NEVER switches to awaiting activeIndexPromise on retries!
         const runTask = (async () => {
             for (let pass = 0; pass < MAX_REINDEX_CONVERGENCE_PASSES; pass++) {
+                if (this.pendingMutations !== mutationSet) {
+                    return
+                }
                 const isFolderInWorkspace = this.cachedWorkspaceFolderUris.some(root =>
                     isPathWithinFolder(classDefFolder, root)
                 )
 
                 const siblingEpoch = this.epoch
                 const result = await this.indexer.indexFolders([classDefFolder], {
-                    isRunActive: () => this.epoch === siblingEpoch
+                    isRunActive: () => this.pendingMutations === mutationSet && this.epoch === siblingEpoch
                 })
+
+                if (this.pendingMutations !== mutationSet) {
+                    return
+                }
 
                 if (result.status === 'cancelled' || this.epoch !== siblingEpoch) {
                     // Retry against the newer stable epoch instead of returning silent success
@@ -956,6 +964,10 @@ export default class WorkspaceIndexer {
 
                 this.epoch++
                 this.mutationEpoch++
+                return
+            }
+
+            if (this.pendingMutations !== mutationSet) {
                 return
             }
 
@@ -1400,6 +1412,7 @@ export default class WorkspaceIndexer {
                     this.failedFilesByKey.delete(canonicalKey)
                     this.skippedFilesByKey.delete(canonicalKey)
                 } else if (res.status === 'unavailable') {
+                    this.fileInfoIndex.deleteFileIfTokenMatches(canonicalUri, diskToken)
                     this.skippedFilesByKey.delete(canonicalKey)
                     this.failedFilesByKey.set(canonicalKey, canonicalUri)
                     this.needsReindex = true
@@ -1564,14 +1577,23 @@ export default class WorkspaceIndexer {
                     continue
                 }
 
-                // Evict stale closed entries that were previously tracked in the workspace
-                // but are no longer present in the discovered eligible set.
+                // Evict stale closed entries that were previously tracked or indexed on demand inside
+                // the workspace folders but are no longer present in the discovered eligible set.
                 for (const prevKey of Array.from(this.eligibleFileKeys)) {
                     if (!result.discoveredFileKeys.has(prevKey)) {
                         const prevEntry = this.fileInfoIndex.getEntryByCanonicalKey(prevKey)
                         if (prevEntry != null && prevEntry.lifecycleState !== 'open') {
                             this.fileInfoIndex.deleteFile(prevEntry.uri)
                         }
+                    }
+                }
+                for (const entry of this.fileInfoIndex.getAllEntries()) {
+                    if (
+                        entry.lifecycleState !== 'open' &&
+                        !result.discoveredFileKeys.has(entry.canonicalKey) &&
+                        folderUris.some(root => isPathWithinFolder(entry.uri, root))
+                    ) {
+                        this.fileInfoIndex.deleteFile(entry.uri)
                     }
                 }
 

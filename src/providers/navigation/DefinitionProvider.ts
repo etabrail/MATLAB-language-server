@@ -44,7 +44,9 @@ import {
     collectOwnedScopes,
     findEnclosingScopeContext,
     findOpenDocumentByUri,
+    getBlockCommentMarkerOnLine,
     getScopeUri,
+    isTransposeQuote,
     parseEventDeclarations,
     parsePersistentDeclarations,
     readDottedIdentifierAt,
@@ -54,7 +56,10 @@ import {
     RecoveredDottedChain,
     ScopeImportTable,
     ScopedVisitContext,
+    skipBlockCommentFromLineStart,
+    skipDoubleQuotedString,
     skipHorizontalWhitespaceAndContinuations,
+    skipSingleQuotedCharVector,
     SourceIndex,
     splitClassRefComponents
 } from '../../indexing/MatlabSourceRecovery'
@@ -103,7 +108,12 @@ import {
     tryGetNormalizedFsPath
 } from '../../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../../utils/FileNameUtils'
-import { isPositionWithinRange } from '../../utils/PositionUtils'
+import {
+    hasUtf8Bom,
+    isPositionWithinRange,
+    lspPositionToAnalysisPosition,
+    shiftLocationsForOpenBom
+} from '../../utils/PositionUtils'
 
 export type DefinitionStatus = 'resolved' | 'external' | 'ambiguous' | 'unsupported' | 'not_found'
 
@@ -759,6 +769,49 @@ interface SuperclassDispatchSite {
  *   - `obj.method@SuperClass(...)` / `obj.method@pkg.SuperClass(...)`
  *   - `method@SuperClass(obj, ...)` / `method@pkg.SuperClass(obj, ...)`
  */
+function isOffsetInCommentOrStringForDefinition (text: string, targetOffset: number): boolean {
+    let i = 0
+    while (i <= targetOffset && i < text.length) {
+        const ch = text[i]
+        if (ch === '"') {
+            const end = skipDoubleQuotedString(text, i)
+            if (targetOffset < end) {
+                return true
+            }
+            i = end
+            continue
+        }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            const end = skipSingleQuotedCharVector(text, i)
+            if (targetOffset < end) {
+                return true
+            }
+            i = end
+            continue
+        }
+        if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            if (getBlockCommentMarkerOnLine(text, lineStart)?.kind === 'open') {
+                const afterBlock = skipBlockCommentFromLineStart(text, lineStart)
+                if (targetOffset < afterBlock) {
+                    return true
+                }
+                i = afterBlock
+                continue
+            }
+            const nl = text.indexOf('\n', i)
+            const lineEnd = nl < 0 ? text.length : nl
+            if (targetOffset < lineEnd) {
+                return true
+            }
+            i = nl < 0 ? text.length : nl + 1
+            continue
+        }
+        i += 1
+    }
+    return false
+}
+
 function inspectSuperclassDispatchAtPosition (
     sourceIndex: SourceIndex,
     position: Position
@@ -774,6 +827,9 @@ function inspectSuperclassDispatchAtPosition (
         } else {
             return null
         }
+    }
+    if (isOffsetInCommentOrStringForDefinition(text, idStart)) {
+        return null
     }
     while (idStart > 0 && IDENT_CONT_RE.test(text[idStart - 1])) {
         idStart -= 1
@@ -904,15 +960,20 @@ class DefinitionProvider {
             return []
         }
 
+        const analysisPosition = lspPositionToAnalysisPosition(params.position, hasUtf8Bom(textDocument))
+        if (analysisPosition == null) {
+            return []
+        }
+
         try {
-            const result = await this.resolveDefinitionWithStatus(textDocument, params.position, documentManager)
+            const result = await this.resolveDefinitionWithStatus(textDocument, analysisPosition, documentManager)
             if (result.status === 'ambiguous' || result.status === 'unsupported') {
                 Logger.warn(
                     `textDocument/definition returned ${result.status}` +
                     (result.reason != null ? `: ${result.reason}` : '')
                 )
             }
-            return result.locations
+            return shiftLocationsForOpenBom(result.locations, documentManager)
         } catch (err) {
             Logger.error(`Error handling textDocument/definition: ${String(err)}`)
             return []
@@ -3076,7 +3137,23 @@ class DefinitionProvider {
             // =====================================================================
             if (sourceIndex != null) {
                 const superDispatch = inspectSuperclassDispatchAtPosition(sourceIndex, position)
-                if (superDispatch != null) {
+                const isConstructorOutputObj = (() => {
+                    if (superDispatch == null || superDispatch.cursorTarget !== 'method') {
+                        return false
+                    }
+                    if (!(enclosingCtx.scope instanceof MatlabFunctionScopeInfo)) {
+                        return false
+                    }
+                    if (!enclosingCtx.scope.functionInfo.isConstructor || !enclosingCtx.scope.outputArgs.has(superDispatch.methodName)) {
+                        return false
+                    }
+                    let prevIdx = sourceIndex.positionToOffset(superDispatch.methodRange.start) - 1
+                    while (prevIdx >= 0 && (sourceIndex.text[prevIdx] === ' ' || sourceIndex.text[prevIdx] === '\t')) {
+                        prevIdx -= 1
+                    }
+                    return prevIdx < 0 || sourceIndex.text[prevIdx] !== '.'
+                })()
+                if (superDispatch != null && !isConstructorOutputObj) {
                     if (
                         superDispatch.cursorTarget === 'superclass' &&
                     superDispatch.selectedSuperComponentIndex < superDispatch.superClassComponents.length - 1

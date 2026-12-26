@@ -11,6 +11,11 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
+import {
+    hasUtf8Bom,
+    lspPositionToAnalysisPosition,
+    shiftLocationsForOpenBom
+} from '../../utils/PositionUtils'
 import { findOpenDocumentByUri } from '../../indexing/MatlabSourceRecovery'
 import FileInfoIndex from '../../indexing/FileInfoIndex'
 import {
@@ -39,7 +44,7 @@ import PathResolver from './PathResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
-import { toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 
 const MAX_SNAPSHOT_ATTEMPTS = 2
 
@@ -115,7 +120,11 @@ export async function findImplementations (
     const timeoutMs = resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
 
     for (let attempt = 0; attempt < MAX_SNAPSHOT_ATTEMPTS; attempt++) {
-        // 1. Flush ALL open MATLAB documents so class hierarchy reflects live editor buffers
+        // 1. Capture open versions before flushing so mid-flush edits/opens trigger a retry
+        const openVersionsBeforeFlush = new Map<string, number>()
+        for (const doc of deps.documentManager.all()) {
+            openVersionsBeforeFlush.set(canonicalFileKey(doc.uri), doc.version)
+        }
         await deps.documentIndexer.ensureAllOpenDocumentsIndexed(deps.documentManager.all())
 
         const refreshedTargetEntry = deps.fileInfoIndex.getEntry(canonicalUri)
@@ -150,6 +159,29 @@ export async function findImplementations (
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err)
             throw new ResponseError(ErrorCodes.InternalError, `MATLAB path synchronization failed: ${msg}`)
+        }
+
+        // Verify no open document changed or was added/closed while barriers were in flight
+        const currentOpenDocs = deps.documentManager.all()
+        let openDocsStale = currentOpenDocs.length !== openVersionsBeforeFlush.size
+        if (!openDocsStale) {
+            for (const doc of currentOpenDocs) {
+                const docKey = canonicalFileKey(doc.uri)
+                if (openVersionsBeforeFlush.get(docKey) !== doc.version) {
+                    openDocsStale = true
+                    break
+                }
+                if (deps.workspaceIndexer.isUriEligibleForWorkspace(doc.uri, config)) {
+                    const docEntry = deps.fileInfoIndex.getEntryByCanonicalKey(docKey)
+                    if (docEntry == null || (docEntry.lifecycleState === 'open' && docEntry.indexedOpenVersion !== doc.version)) {
+                        openDocsStale = true
+                        break
+                    }
+                }
+            }
+        }
+        if (openDocsStale) {
+            continue
         }
 
         // 4. Capture immutable snapshot
@@ -230,10 +262,16 @@ class ImplementationProvider {
             throw new ResponseError(LSPErrorCodes.RequestFailed, 'MATLAB is unavailable.')
         }
 
+        const openDoc = findOpenDocumentByUri(documentManager, params.textDocument.uri)
+        const analysisPos = lspPositionToAnalysisPosition(params.position, hasUtf8Bom(openDoc))
+        if (analysisPos == null) {
+            return { locations: [], status: 'complete', ...EMPTY_IMPLEMENTATION_DIAGNOSTICS }
+        }
+
         const inheritNestedImports = await implementationImportPolicy(this.renameEnvProvider)
-        return await findImplementations(
+        const result = await findImplementations(
             params.textDocument.uri,
-            params.position,
+            analysisPos,
             {
                 fileInfoIndex: this.fileInfoIndex,
                 documentManager,
@@ -246,6 +284,10 @@ class ImplementationProvider {
                 inheritNestedImports
             }
         )
+        return {
+            ...result,
+            locations: shiftLocationsForOpenBom(result.locations, documentManager)
+        }
     }
 
     async handleImplementationRequest (

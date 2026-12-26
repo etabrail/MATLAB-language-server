@@ -3581,6 +3581,7 @@ export function collectWrittenVarsInStmts (stmts: readonly FieldStmt[], out: Set
 export interface PersistentGuardBinding {
     readonly isAlwaysThrowExpr: (expr: FieldExpr) => boolean
     readonly isEmptyGuard: (expr: FieldExpr) => boolean
+    readonly hasSelfWorkspaceMutation?: boolean
 }
 
 function exprHasPossibleThrowCall (
@@ -3731,6 +3732,33 @@ function classifyPersistentVars (
         }
     }
 
+    if (binding.hasSelfWorkspaceMutation === true) {
+        markAllMutated()
+    }
+
+    const exprHasDynamicPersistentMutation = (e: FieldExpr): boolean => {
+        if (e.kind === 'call') {
+            const lower = e.calleeName.toLowerCase()
+            if (!shadowedBuiltins.has(lower)) {
+                if (['eval', 'evalc', 'evalin', 'assignin', 'run', 'load', 'clear', 'clearvars'].includes(lower)) {
+                    return true
+                }
+                if (lower === 'feval') {
+                    const firstArg = e.args[0]
+                    if (
+                        firstArg == null ||
+                        firstArg.kind !== 'literal' ||
+                        firstArg.stringValue == null ||
+                        ['eval', 'evalc', 'evalin', 'assignin', 'run', 'load', 'clear', 'clearvars'].includes(firstArg.stringValue.toLowerCase())
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return someFieldExprChild(e, exprHasDynamicPersistentMutation)
+    }
+
     const checkDynamicPersistentMutations = (block: readonly FieldStmt[]): void => {
         for (const s of block) {
             if (s.kind === 'bare_load') {
@@ -3748,10 +3776,7 @@ function classifyPersistentVars (
                 continue
             }
             if (someFieldStmtChild(s, {
-                onExpr: e =>
-                    e.kind === 'call' &&
-                    !shadowedBuiltins.has(e.calleeName.toLowerCase()) &&
-                    ['eval', 'evalc', 'evalin', 'assignin', 'run'].includes(e.calleeName.toLowerCase()),
+                onExpr: exprHasDynamicPersistentMutation,
                 onBlock: inner => {
                     checkDynamicPersistentMutations(inner)
                     return false

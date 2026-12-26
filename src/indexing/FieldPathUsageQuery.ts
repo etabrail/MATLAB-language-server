@@ -210,6 +210,7 @@ export function canExcludeUnlinkedAccess (
                     break
                 }
                 if (pRes.kind === 'omitted') return false
+                if (graph.isParamOpen(node)) return false
                 const incoming = graph.paramIncomingArgs.get(id)
                 if (incoming == null && graph.primitiveArguments.has(id)) break
                 if (incoming == null || incoming.size === 0) return false
@@ -606,6 +607,19 @@ export async function findFieldPathUsagesFromGraph (
                             reason: pRes.reason
                         })
                     } else {
+                        const isOpen = graph.isParamOpen(node)
+                        if (isOpen) {
+                            backwardHasUncertainFieldPresence = true
+                            originLabels.add(node.label)
+                            candidates.add({
+                                uri: targetIR.uri,
+                                range: selected.range,
+                                expression: node.label,
+                                category: 'producer',
+                                kind: 'unresolved_call_edge',
+                                reason: `Input parameter "${node.label}" belongs to a scope reachable via indirect or dynamic calls.`
+                            })
+                        }
                         const incoming = graph.paramIncomingArgs.get(node.id)
                         if (incoming != null && incoming.size > 0) {
                             for (const argId of incoming) {

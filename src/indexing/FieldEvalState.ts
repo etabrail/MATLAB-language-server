@@ -1264,7 +1264,7 @@ export class ScopeExecutionState {
                     const written = new Set<string>()
                     collectWrittenVarsInStmts(body, written)
                     const iter = stmt.iterOrCondExpr
-                    if (iter != null && 'rawText' in iter && /^\s*1\s*:/.test(iter.rawText) && !written.has(counter)) {
+                    if (isTrackableLocalVar(this.sc, counter) && iter != null && 'rawText' in iter && /^\s*1\s*:/.test(iter.rawText) && !written.has(counter)) {
                         this.scalarCounters.add(counter)
                     }
                     try {
@@ -1561,6 +1561,26 @@ export function fieldAnalysis<D> (
     }
 }
 
+function isProvablyScalarLogical (
+    expr: FieldExpr,
+    keySubst: ReadonlyMap<string, KeyLiteralItem> | null
+): boolean {
+    if (expr.kind === 'isfield') {
+        if (expr.literalKeys != null) return expr.literalKeys.length === 1
+        return expr.keyVarName != null && keySubst?.has(expr.keyVarName) === true
+    }
+    if (expr.kind === 'unary_not') {
+        return isProvablyScalarLogical(expr.operand, keySubst)
+    }
+    if (expr.kind === 'short_circuit') {
+        return expr.operands.length > 0 && expr.operands.every(op => isProvablyScalarLogical(op, keySubst))
+    }
+    if (expr.kind === 'literal') {
+        return expr.logicalValue != null || expr.numericValue != null
+    }
+    return false
+}
+
 export function collectEnforcingIsfieldNodes (
     condExpr: FieldExpr,
     keySubst: ReadonlyMap<string, KeyLiteralItem> | null,
@@ -1568,7 +1588,11 @@ export function collectEnforcingIsfieldNodes (
     negated = false
 ): void {
     if (!negated) {
-        if (condExpr.kind === 'short_circuit' && (condExpr.operator === '||' || condExpr.operator === '|')) {
+        if (
+            condExpr.kind === 'short_circuit' &&
+            (condExpr.operator === '||' ||
+                (condExpr.operator === '|' && condExpr.operands.every(op => isProvablyScalarLogical(op, keySubst))))
+        ) {
             for (const op of condExpr.operands) {
                 collectEnforcingIsfieldNodes(op, keySubst, out, false)
             }
@@ -1577,7 +1601,11 @@ export function collectEnforcingIsfieldNodes (
         }
         return
     }
-    if (condExpr.kind === 'short_circuit' && condExpr.operator === '&&') {
+    if (
+        condExpr.kind === 'short_circuit' &&
+        (condExpr.operator === '&&' ||
+            (condExpr.operator === '&' && condExpr.operands.every(op => isProvablyScalarLogical(op, keySubst))))
+    ) {
         for (const op of condExpr.operands) {
             collectEnforcingIsfieldNodes(op, keySubst, out, true)
         }

@@ -28,10 +28,18 @@ function filesToParse = getAllMFilesToParse (folders)
     % Gathers a list of all M files within the given folders
 
     filesToParse = strings(0, 1);
+    if ischar(folders)
+        folders = {folders};
+    elseif isstring(folders)
+        folders = cellstr(folders);
+    end
 
     for n = 1:numel(folders)
         folderPath = char(folders{n});
         fileListing = dir(fullfile(folderPath, '**', '*.m'));
+        if ~isempty(fileListing)
+            fileListing = fileListing(~[fileListing.isdir]);
+        end
         fileNames = strings(numel(fileListing), 1);
         for m = 1:numel(fileListing)
             fileNames(m) = fullfile(fileListing(m).folder, fileListing(m).name);

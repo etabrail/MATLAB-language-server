@@ -16,10 +16,13 @@ enum BreakpointChangeType {
 type MatlabData = any;
 
 const mdaLength = function (obj: MatlabData): number {
+    if (obj == null) {
+        return 0;
+    }
     if (obj instanceof Array) {
         return obj.length;
-    } else if (obj.mwsize !== undefined) {
-        return obj.mwsize[0];
+    } else if (Array.isArray(obj.mwsize)) {
+        return (obj.mwsize as number[]).reduce((acc, dim) => acc * dim, 1);
     } else {
         return 1;
     }
@@ -69,7 +72,7 @@ export default class MatlabDebugAdaptor {
     private _currentMATLABFrame: number = -1;
     private _pendingStackPromise?: ResolvablePromise<void>;
     private _followUpStackRequested: boolean = false;
-    private readonly _ignoreWorkspaceUpdates: boolean = false;
+    private _ignoreWorkspaceUpdatesCount: number = 0;
 
     private _pendingSetBreakpointPromise?: ResolvablePromise<void>;
     private _pendingTemporaryStackChangePromise?: ResolvablePromise<void>;
@@ -251,7 +254,14 @@ export default class MatlabDebugAdaptor {
         this._debugServices.on(DebugServices.Events.BreakpointAdded, async (breakpoint: BreakpointInfo) => {
             breakpoint.filePath = this._mapToMFile(breakpoint.filePath, false);
 
-            this._matlabBreakpoints.push(breakpoint);
+            // Replace any existing breakpoint at the same (file, line, anonymousFunctionIndex)
+            // so condition updates do not accumulate stale duplicates.
+            const existingIdx = this._matlabBreakpoints.findIndex((existing) => existing.equals(breakpoint, true));
+            if (existingIdx !== -1) {
+                this._matlabBreakpoints[existingIdx] = breakpoint;
+            } else {
+                this._matlabBreakpoints.push(breakpoint);
+            }
 
             this._breakpointChangeListeners.forEach((listener) => {
                 listener(BreakpointChangeType.ADD, breakpoint);
@@ -328,7 +338,7 @@ export default class MatlabDebugAdaptor {
         });
 
         this._debugServices.on(DebugServices.Events.DBWorkspaceChanged, () => {
-            if (!this._ignoreWorkspaceUpdates) {
+            if (this._ignoreWorkspaceUpdatesCount === 0) {
                 void this._requestStackUpdate();
             }
         });
@@ -425,6 +435,9 @@ export default class MatlabDebugAdaptor {
     }
 
     async setBreakPointsRequest (response: DebugProtocol.SetBreakpointsResponse, args: DebugProtocol.SetBreakpointsArguments, request?: DebugProtocol.Request): Promise<void> {
+        response.body = {
+            breakpoints: []
+        };
         const source = args.source as debug.Source;
 
         if (source.path === undefined || !fs.existsSync(source.path)) {
@@ -436,6 +449,7 @@ export default class MatlabDebugAdaptor {
         try {
             bpLockToken = (await this._waitForPendingBreakpointsRequest()).token;
         } catch (e) {
+            response.success = false;
             this.sendResponse(response);
             return;
         }
@@ -445,6 +459,7 @@ export default class MatlabDebugAdaptor {
             try {
                 canonicalizedPath = await this._getCanonicalPath(source.path);
             } catch (e) {
+                response.success = false;
                 return;
             }
 
@@ -508,10 +523,20 @@ export default class MatlabDebugAdaptor {
                     }
                 });
 
+                let setRes: MatlabData;
                 try {
-                    await this._mvm.setBreakpoint(pathToSetOrClear, newBreakpoint.info.lineNumber, newBreakpoint.info.condition);
+                    setRes = await this._mvm.setBreakpoint(pathToSetOrClear, newBreakpoint.info.lineNumber, newBreakpoint.info.condition);
                 } finally {
                     listener.remove();
+                }
+
+                if (isError(setRes)) {
+                    const rejectedBp = new debug.Breakpoint(false, newBreakpoint.info.lineNumber, undefined, source);
+                    if (typeof setRes.error?.msg === 'string' && setRes.error.msg.length > 0) {
+                        (rejectedBp as DebugProtocol.Breakpoint).message = setRes.error.msg;
+                    }
+                    response.body.breakpoints.push(rejectedBp);
+                    continue;
                 }
 
                 if (matlabBreakpointInfos.length === 0) {
@@ -623,24 +648,37 @@ export default class MatlabDebugAdaptor {
         }
 
         const transformStack = (stack: MatlabData): debug.StackFrame[] => {
-            if (stack[0]?.mwtype !== undefined) {
-                stack = stack[0]
-                const size = stack.mwsize[0];
-                const transformedStack = [];
+            let entries: MatlabData[] = [];
+            if (Array.isArray(stack) && stack[0]?.mwtype !== undefined) {
+                const mda = stack[0];
+                const size = mdaLength(mda);
                 for (let i = 0; i < size; i++) {
-                    transformedStack.push({ name: stack.mwdata.name[i], file: stack.mwdata.file[i], line: stack.mwdata.line[i] });
+                    entries.push({
+                        name: mda.mwdata?.name?.[i],
+                        file: mda.mwdata?.file?.[i],
+                        line: mda.mwdata?.line?.[i]
+                    });
                 }
-                stack = transformedStack;
+            } else if (Array.isArray(stack)) {
+                entries = stack.filter((entry: MatlabData) =>
+                    entry != null && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.file === 'string'
+                );
             }
 
-            const numberOfStackFrames: number = stack.length;
-            return stack.map((stackFrame: MatlabData, i: number) => {
+            const numberOfStackFrames: number = entries.length;
+            return entries.map((stackFrame: MatlabData, i: number) => {
                 const fileName: string = this._mapToMFile(stackFrame.file, true);
-                return new debug.StackFrame(numberOfStackFrames - i + 1, stackFrame.name, new debug.Source(stackFrame.name as string, fileName), Math.abs(stackFrame.line), 1)
+                const lineNum = typeof stackFrame.line === 'number' ? Math.abs(stackFrame.line) : 1;
+                return new debug.StackFrame(numberOfStackFrames - i + 1, stackFrame.name, new debug.Source(stackFrame.name as string, fileName), lineNum, 1);
             });
         };
 
-        const stack = transformStack(stackResponse.result);
+        let stack: debug.StackFrame[] = [];
+        try {
+            stack = transformStack(stackResponse.result);
+        } catch {
+            stack = [];
+        }
         const baseFrame = new debug.StackFrame(1, 'Base');
         baseFrame.presentationHint = 'label';
         stack.push(baseFrame);
@@ -747,19 +785,27 @@ export default class MatlabDebugAdaptor {
         }
 
         let maybeResult: MatlabData;
-        let oldHotlinks: MatlabData;
+        let oldHotlinksValue: MatlabData | undefined;
         let shouldRestoreHotlinks = false;
         try {
-            oldHotlinks = await this._mvm.feval('feature', 1, ['HotLinks']);
-            shouldRestoreHotlinks = true;
             if (args.context === 'repl') {
-                maybeResult = await this._mvm.feval('evalc', 1, ['try, feature(\'HotLinks\', 0); ' + args.expression + ', catch exceptionObj; try; showReport(exceptionObj), end; clear exceptionObj; end']);
+                const oldHotlinks = await this._mvm.feval('feature', 1, ['HotLinks']);
+                if (!isError(oldHotlinks) && Array.isArray(oldHotlinks?.result) && oldHotlinks.result.length > 0) {
+                    oldHotlinksValue = oldHotlinks.result[0];
+                    shouldRestoreHotlinks = true;
+                }
+                const errVar = '__matlabls_dbg_err__';
+                maybeResult = await this._mvm.feval('evalc', 1, [
+                    `try\nfeature('HotLinks', 0);\n${args.expression}\ncatch ${errVar}\ntry, showReport(${errVar}); end\nclear ${errVar};\nend`
+                ]);
                 if (this._hasShownReplWarning < 3) {
                     this.sendEvent(new debug.OutputEvent('For best results, evaluate expressions in the MATLAB Terminal.', 'console'));
                     this._hasShownReplWarning++;
                 }
             } else if (args.context === 'watch') {
-                maybeResult = await this._mvm.feval('evalc', 1, ['try, disp(' + args.expression + "), catch, disp('Error evaluating expression'); end"]);
+                maybeResult = await this._mvm.feval('evalc', 1, [
+                    `try\ndisp(${args.expression}\n);\ncatch\ndisp('Error evaluating expression');\nend`
+                ]);
             } else {
                 const escapedHoverExpr = args.expression.replace(/[\r\n]+/g, ' ').replace(/'/g, "''");
                 maybeResult = await this._mvm.feval('evalc', 1, ["try, datatipinfo('" + escapedHoverExpr + "'), catch, disp('Error evaluating expression'); end"]);
@@ -770,7 +816,7 @@ export default class MatlabDebugAdaptor {
         } finally {
             if (shouldRestoreHotlinks) {
                 try {
-                    await this._mvm.feval('feature', 0, ['HotLinks', (oldHotlinks?.result?.[0] ?? true)]);
+                    await this._mvm.feval('feature', 0, ['HotLinks', oldHotlinksValue]);
                 } catch (e) {
                     // Best-effort HotLinks restoration
                 }
@@ -861,36 +907,46 @@ export default class MatlabDebugAdaptor {
         this.sendEvent(new debug.TerminatedEvent(false));
     }
 
-    private async _moveToFrame (frameId?: number): Promise<{ revert: () => Promise<void> } | null> {
-        if (frameId === undefined) {
-            return null;
-        }
+    private async _moveToFrame (frameId?: number): Promise<{ revert: () => Promise<void> }> {
+        // Always serialize under the temporary stack-change lock (even for frameless evaluateRequest)
+        // so evaluations never interleave inside another request's temporary dbup/dbdown window.
+        const lockToken = (await this._waitForPendingStackChanges())?.token;
 
-        let lockToken: ResolvablePromise<void> | undefined;
-        try {
-            lockToken = (await this._waitForPendingStackChanges())?.token;
-        } catch (e) {
-            return null;
+        if (frameId === undefined) {
+            return {
+                revert: async () => {
+                    this._clearPendingStackChanges(lockToken);
+                }
+            };
         }
 
         try {
             await this._waitForStack();
         } catch (e) {
             this._clearPendingStackChanges(lockToken);
-            return null;
+            throw e;
         }
 
-        const movedAmount = (this._numberOfStackFrames - this._currentMATLABFrame + 1) - frameId;
+        if (this._numberOfStackFrames <= 0 || this._currentMATLABFrame <= 0) {
+            this._clearPendingStackChanges(lockToken);
+            throw new Error('Stack frame information is unavailable.');
+        }
+
+        const originalFrame = this._currentMATLABFrame;
+        const movedAmount = (this._numberOfStackFrames - originalFrame + 1) - frameId;
         if (movedAmount !== 0) {
+            this._ignoreWorkspaceUpdatesCount++;
             try {
                 const moveRes = movedAmount > 0
                     ? await this._mvm.feval('dbup', 0, [movedAmount])
                     : await this._mvm.feval('dbdown', 0, [-movedAmount]);
                 if (isError(moveRes)) {
+                    this._ignoreWorkspaceUpdatesCount = Math.max(0, this._ignoreWorkspaceUpdatesCount - 1);
                     this._clearPendingStackChanges(lockToken);
-                    return null;
+                    throw new Error(moveRes.error?.msg ?? 'Failed to switch MATLAB stack frame.');
                 }
             } catch (e) {
+                this._ignoreWorkspaceUpdatesCount = Math.max(0, this._ignoreWorkspaceUpdatesCount - 1);
                 this._clearPendingStackChanges(lockToken);
                 throw e;
             }
@@ -899,12 +955,6 @@ export default class MatlabDebugAdaptor {
         return {
             revert: async () => {
                 try {
-                    try {
-                        await this._waitForStack();
-                    } catch (e) {
-                        return;
-                    }
-
                     if (movedAmount !== 0) {
                         try {
                             if (movedAmount > 0) {
@@ -912,8 +962,12 @@ export default class MatlabDebugAdaptor {
                             } else {
                                 await this._mvm.feval('dbup', 0, [-movedAmount]);
                             }
+                            this._currentMATLABFrame = originalFrame;
                         } catch (e) {
-                            // Best-effort revert; lock is released in finally
+                            // Best-effort revert; resync stack asynchronously if revert failed
+                            void this._requestStackUpdate();
+                        } finally {
+                            this._ignoreWorkspaceUpdatesCount = Math.max(0, this._ignoreWorkspaceUpdatesCount - 1);
                         }
                     }
                 } finally {
@@ -970,15 +1024,20 @@ export default class MatlabDebugAdaptor {
         this._pendingStackPromise = pendingStack;
 
         const finishStackUpdate = (): void => {
-            if (this._pendingStackPromise === pendingStack) {
-                this._pendingStackPromise = undefined;
+            if (this._pendingStackPromise !== pendingStack) {
+                pendingStack.resolve();
+                return;
             }
+            this._pendingStackPromise = undefined;
             this._followUpStackRequested = false;
             pendingStack.resolve();
         };
 
         const requestStackHelper = (): void => {
             this._mvm.feval('dbstack', 2, []).then((maybeResult: MatlabData) => {
+                if (this._pendingStackPromise !== pendingStack) {
+                    return;
+                }
                 if (isError(maybeResult) || !Array.isArray(maybeResult?.result) || typeof maybeResult.result[1] !== 'number') {
                     if (isError(maybeResult)) {
                         console.error(maybeResult.error);

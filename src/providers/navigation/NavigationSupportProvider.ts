@@ -41,6 +41,13 @@ import NotificationService, { Notification } from '../../notifications/Notificat
 import { findOpenDocumentByUri, parseEventDeclarations, SourceIndex } from '../../indexing/MatlabSourceRecovery'
 import { createHierarchicalDocumentSymbols } from '../../indexing/MatlabSymbolTree'
 import { canonicalFileKey, normalizeMatlabSourceText } from '../../utils/CanonicalUriUtils'
+import {
+    hasUtf8Bom,
+    lspPositionToAnalysisPosition,
+    shiftDocumentSymbolsForBom,
+    shiftLocationsForOpenBom,
+    shiftSymbolInformationsForBom
+} from '../../utils/PositionUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
 import DefinitionProvider, { DefinitionWithStatusResult } from './DefinitionProvider'
 import {
@@ -176,9 +183,15 @@ class NavigationSupportProvider {
             }
         }
 
+        const openDoc = findOpenDocumentByUri(documentManager, params.textDocument.uri)
+        const analysisPos = lspPositionToAnalysisPosition(params.position, hasUtf8Bom(openDoc))
+        if (analysisPos == null) {
+            return null
+        }
+
         const result = await findCrossFileReferences(
             params.textDocument.uri,
-            params.position,
+            analysisPos,
             params.context?.includeDeclaration ?? true,
             {
                 fileInfoIndex: this.fileInfoIndex,
@@ -197,11 +210,17 @@ class NavigationSupportProvider {
         if (missingReleaseEnv && result?.status === 'complete') {
             return {
                 ...result,
+                locations: shiftLocationsForOpenBom(result.locations, documentManager),
                 status: 'partial',
                 reason: 'Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.'
             }
         }
-        return result
+        return result != null
+            ? {
+                    ...result,
+                    locations: shiftLocationsForOpenBom(result.locations, documentManager)
+                }
+            : null
     }
 
     /**
@@ -343,8 +362,9 @@ class NavigationSupportProvider {
             ? SourceIndex.forNormalizedText(entry ?? codeInfo, sourceText)
             : null
 
+        const hasBom = hasUtf8Bom(textDocument)
         if (hierarchicalDocumentSymbolSupport) {
-            return this._createHierarchicalDocumentSymbols(codeInfo, sourceIndex)
+            return shiftDocumentSymbolsForBom(this._createHierarchicalDocumentSymbols(codeInfo, sourceIndex), hasBom)
         }
 
         // Result symbols in document
@@ -399,7 +419,7 @@ class NavigationSupportProvider {
             }
         })
 
-        return result
+        return shiftSymbolInformationsForBom(result, hasBom)
     }
 
     private _createHierarchicalDocumentSymbols (codeInfo: MatlabCodeInfo, sourceIndex: SourceIndex | null = null): DocumentSymbol[] {

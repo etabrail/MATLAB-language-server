@@ -532,6 +532,7 @@ export interface FieldSolverPassResult {
     readonly changed: boolean
     readonly dirtyScopes: Set<string>
     readonly persistentGuardChanged: boolean
+    readonly paramFactsChanged?: boolean
     readonly canFinishAfterFirstPass: boolean
 }
 
@@ -1202,6 +1203,14 @@ export class VersionGraph {
     private finalScopes?: ReadonlyMap<string, BoundScopeFieldIR>
     private isScopeOpenToIndirectCalls?: (scopeKey: string) => boolean
 
+    setScopeOpenToIndirectCalls (fn: (scopeKey: string) => boolean): void {
+        this.isScopeOpenToIndirectCalls = fn
+    }
+
+    isParamOpen (node: Extract<ValueVersionNode, { kind: 'param' }>): boolean {
+        return !this.payloadParameters.has(node.id) && this.isScopeOpenToIndirectCalls?.(node.scopeKey) === true
+    }
+
     isPrimitiveField (versions: VersionSet, path: readonly string[], frame: SubstFrame | null = null): boolean {
         return this.checkValue(versions, path, true, this.finalScopes, new Set(), frame)
     }
@@ -1753,6 +1762,11 @@ export class VersionGraph {
                     for (const fv of node.fields.values()) {
                         for (const f of fv) stack.push(f)
                     }
+                    if (node.scalarCheckBases != null) {
+                        for (const b of node.scalarCheckBases) {
+                            for (const f of b.versions) stack.push(f)
+                        }
+                    }
                     break
                 case 'call_return':
                     if (node.lazyBinding != null) {
@@ -1829,6 +1843,11 @@ export class VersionGraph {
                 case 'struct_literal':
                     for (const fv of node.fields.values()) {
                         for (const f of fv) stack.push(f)
+                    }
+                    if (node.scalarCheckBases != null) {
+                        for (const b of node.scalarCheckBases) {
+                            for (const f of b.versions) stack.push(f)
+                        }
                     }
                     break
                 case 'call_return':
@@ -2205,6 +2224,8 @@ export class VersionGraph {
                             nodeCycle = sub.hitCycle
                         } else if (pRes.kind === 'omitted') {
                             nodeVal = 'unknown'
+                        } else if (this.isParamOpen(node)) {
+                            nodeVal = 'unknown'
                         } else {
                             const incoming = this.paramIncomingArgs.get(node.id)
                             if (incoming != null && incoming.size > 0) {
@@ -2374,6 +2395,11 @@ export class VersionGraph {
                     for (const fv of node.fields.values()) {
                         for (const dep of fv) stack.push({ id: dep, frame })
                     }
+                    if (node.scalarCheckBases != null) {
+                        for (const b of node.scalarCheckBases) {
+                            for (const dep of b.versions) stack.push({ id: dep, frame })
+                        }
+                    }
                     break
                 case 'call_return':
                     if (node.lazyBinding != null) {
@@ -2401,6 +2427,20 @@ export class VersionGraph {
                     if (node.missingNamesSource != null) {
                         for (const dep of node.missingNamesSource.dst) stack.push({ id: dep, frame })
                         for (const dep of node.missingNamesSource.src) stack.push({ id: dep, frame })
+                    }
+                    if (node.cell != null) {
+                        for (const slot of node.cell.slots) {
+                            for (const dep of slot) stack.push({ id: dep, frame })
+                        }
+                    }
+                    if (node.container != null) {
+                        for (const dep of node.container) stack.push({ id: dep, frame })
+                    }
+                    if (node.elements != null) {
+                        for (const dep of node.elements) stack.push({ id: dep, frame })
+                    }
+                    if (node.payload != null) {
+                        for (const dep of node.payload) stack.push({ id: dep, frame })
                     }
                     if (node.originClass !== 'independent_external_api') {
                         for (const dep of node.inputVersions) stack.push({ id: dep, frame })
@@ -2652,6 +2692,9 @@ export class VersionGraph {
                         } else if (pRes.kind === 'omitted') {
                             nodeComplete = false
                         } else {
+                            if (this.isParamOpen(node)) {
+                                nodeComplete = false
+                            }
                             const incoming = this.paramIncomingArgs.get(node.id)
                             if (incoming != null && incoming.size > 0) {
                                 mergeSub(yield this.collectKnownTopLevelKeysInner(incoming, prefix, inProgress, activeNodeCounts, null))
@@ -2725,6 +2768,9 @@ export class VersionGraph {
                 t.kind === taint.kind &&
                 t.role === taint.role &&
                 t.onlyForScopeKey === taint.onlyForScopeKey &&
+                t.elementTransfer === taint.elementTransfer &&
+                t.pathScope.kind === taint.pathScope.kind &&
+                (t.pathScope.kind !== 'subtree' || (taint.pathScope.kind === 'subtree' && pathToKey(t.pathScope.path) === pathToKey(taint.pathScope.path))) &&
                 t.range.start.line === taint.range.start.line &&
                 t.range.start.character === taint.range.start.character &&
                 t.reason === taint.reason

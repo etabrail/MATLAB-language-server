@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import Logger from '../logging/Logger'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import NotificationService, { Notification } from '../notifications/NotificationService'
 
@@ -25,16 +26,23 @@ interface EventSubscription {
  */
 export default class ProjectEventNotifier {
     private eventSubscription?: EventSubscription
+    private connectGen = 0
 
     constructor (private readonly matlabLifecycleManager: MatlabLifecycleManager) {
-        matlabLifecycleManager.eventEmitter.on('connected', this.setupListeners.bind(this))
+        matlabLifecycleManager.eventEmitter.on('connected', () => {
+            void this.setupListeners().catch(err => {
+                Logger.warn(`Failed to set up MATLAB project event listeners: ${String(err)}`)
+            })
+        })
         matlabLifecycleManager.eventEmitter.on('disconnected', this.removeListeners.bind(this))
     }
 
     private async setupListeners (): Promise<void> {
+        const gen = ++this.connectGen
+        this.clearSubscription()
         const matlabConnection = await this.matlabLifecycleManager.getMatlabConnection()
 
-        if (matlabConnection == null) {
+        if (matlabConnection == null || gen !== this.connectGen) {
             return
         }
 
@@ -56,7 +64,20 @@ export default class ProjectEventNotifier {
         })
     }
 
+    private clearSubscription (): void {
+        const sub = this.eventSubscription
+        this.eventSubscription = undefined
+        if (sub != null) {
+            try {
+                sub.unsubscribe()
+            } catch {
+                // Ignore unsubscribe errors on closed connections so other 'disconnected' listeners still run
+            }
+        }
+    }
+
     private removeListeners (): void {
-        this.eventSubscription?.unsubscribe()
+        this.connectGen++
+        this.clearSubscription()
     }
 }

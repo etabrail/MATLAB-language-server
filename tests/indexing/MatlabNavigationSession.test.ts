@@ -3482,6 +3482,72 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             assert.strictEqual(subUnresolved[0].expression, 'unknownObj.mystery')
         })
 
+        it('keeps else branch of if isfield(cfg, ...) unguarded in outgoing calls analysis', async () => {
+            const h = createHarness(false)
+            const runUri = toCanonicalFileUri('file:///ws/runIfElse.m')
+            const runSrc = [
+                'function runIfElse(cfg)',
+                "    if isfield(cfg, 'arr')",
+                '        v = cfg.arr(1);',
+                '    else',
+                '        w = cfg.other(2);',
+                '    end',
+                'end',
+                ''
+            ].join('\n')
+            const runInfo: CodeInfo = {
+                package: '',
+                sections: [],
+                classReferences: [],
+                conditionalBlocks: [{
+                    range: [1, 4, 5, 7],
+                    startKeywordRange: [1, 4, 1, 6],
+                    middleKeywordRanges: [[3, 4, 3, 8]],
+                    endKeywordRange: [5, 4, 5, 7]
+                }],
+                hasClassInfo: false,
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [{
+                        declarationNameId: { name: 'runIfElse', range: [0, 9, 0, 18] },
+                        range: [0, 0, 6, 3],
+                        isPublic: true,
+                        isPrototype: false,
+                        isConstructor: false,
+                        isStaticMethod: false,
+                        variableDefinitions: [],
+                        variableReferences: [
+                            makeRawIdentifier(2, 12, 'cfg.arr'),
+                            makeRawIdentifier(4, 12, 'cfg.other')
+                        ],
+                        functionOrUnboundReferences: [{
+                            ...makeRawIdentifier(1, 7, 'isfield'),
+                            firstArgIdName: 'cfg'
+                        }],
+                        globals: [],
+                        nestedScopes: [],
+                        inputArgs: ['cfg'],
+                        outputArgs: [],
+                        argumentsBlocks: []
+                    }]
+                }
+            }
+            h.seedClosed(runUri, runSrc, { codeInfo: runInfo })
+            h.pathMap.set('isfield', toCanonicalFileUri('/matlab/toolbox/matlab/datatypes/isfield.m'))
+
+            const res = await h.session.resolveOutgoingCalls(
+                { target: { kind: 'name', source: sourceFor(h, runUri), selector: { kind: 'namePath', segments: [{ name: 'runIfElse' }], matchMode: 'exact' } } },
+                h.documentManager
+            )
+            assertAnalyzedCalls(res)
+            const unresolved = res.sites.filter((s): s is Extract<typeof s, { issueId: number }> => 'issueId' in s)
+            assert.ok(unresolved.some(s => s.expression === 'cfg.other'), 'else branch must remain unguarded')
+            assert.ok(!unresolved.some(s => s.expression === 'cfg.arr'), 'positive if isfield branch should be guarded')
+        })
+
         it('links @Class prototype to its concrete body in a second file with prototypeId and physical body coordinates', async () => {
             const h = createHarness(false)
             const classFolder = toCanonicalFileUri('file:///ws/@Widget')

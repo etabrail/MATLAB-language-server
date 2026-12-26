@@ -462,57 +462,59 @@ export async function startServer (): Promise<void> {
         }
 
         void startMatlabIfOnStartLaunch()
+    })
 
-        matlabLifecycleManager.eventEmitter.on('disconnected', () => {
-            wsbVvConnectGen++
-            cleanupWsbVvBridge()
-        })
+    // Register WSB/VV bridge listeners synchronously during server startup (before onInitialized awaits)
+    // so early MATLAB connections (e.g. --matlabUrl or cached signIn) never miss the initial 'connected' event.
+    matlabLifecycleManager.eventEmitter.on('disconnected', () => {
+        wsbVvConnectGen++
+        cleanupWsbVvBridge()
+    })
 
-        matlabLifecycleManager.eventEmitter.on('connected', () => {
-            const connectGen = ++wsbVvConnectGen
-            cleanupWsbVvBridge()
-            void (async () => {
-                try {
-                    const matlabConn = await matlabLifecycleManager.getMatlabConnection()
-                    if (matlabConn == null || connectGen !== wsbVvConnectGen) {
-                        return
-                    }
-                    const disposables: Disposable[] = []
-                    const subscriptions: Array<ReturnType<typeof matlabConn.subscribe>> = []
-
-                    // Connect to Workspace Browser
-                    subscriptions.push(matlabConn.subscribe('/MobileWSB/ServerMsg', (data) => {
-                        NotificationService.sendNotification(Notification.WSBServerMessage, data)
-                    }))
-                    disposables.push(NotificationService.registerNotificationListener(Notification.WSBClientMessage, (data) => {
-                        matlabConn.publish('/MobileWSB/ClientMsg', data)
-                    }))
-
-                    // Connect to Variable Viewer
-                    subscriptions.push(matlabConn.subscribe('/VariableViewer/ServerMsg', (data) => {
-                        NotificationService.sendNotification(Notification.VVServerMessage, data)
-                    }))
-                    disposables.push(NotificationService.registerNotificationListener(Notification.VVClientMessage, (data) => {
-                        matlabConn.publish('/VariableViewer/ClientMsg', data)
-                    }))
-
-                    wsbVvSessionCleanup = () => {
-                        for (const disposable of disposables) {
-                            disposable.dispose()
-                        }
-                        for (const subscription of subscriptions) {
-                            try {
-                                matlabConn.unsubscribe(subscription)
-                            } catch {
-                                // Ignore unsubscribe failures on closed connections
-                            }
-                        }
-                    }
-                } catch (err) {
-                    Logger.warn(`Failed to initialize WSB/VV bridge after MATLAB connect: ${String(err)}`)
+    matlabLifecycleManager.eventEmitter.on('connected', () => {
+        const connectGen = ++wsbVvConnectGen
+        cleanupWsbVvBridge()
+        void (async () => {
+            try {
+                const matlabConn = await matlabLifecycleManager.getMatlabConnection()
+                if (matlabConn == null || connectGen !== wsbVvConnectGen) {
+                    return
                 }
-            })()
-        })
+                const disposables: Disposable[] = []
+                const subscriptions: Array<ReturnType<typeof matlabConn.subscribe>> = []
+
+                // Connect to Workspace Browser
+                subscriptions.push(matlabConn.subscribe('/MobileWSB/ServerMsg', (data) => {
+                    NotificationService.sendNotification(Notification.WSBServerMessage, data)
+                }))
+                disposables.push(NotificationService.registerNotificationListener(Notification.WSBClientMessage, (data) => {
+                    matlabConn.publish('/MobileWSB/ClientMsg', data)
+                }))
+
+                // Connect to Variable Viewer
+                subscriptions.push(matlabConn.subscribe('/VariableViewer/ServerMsg', (data) => {
+                    NotificationService.sendNotification(Notification.VVServerMessage, data)
+                }))
+                disposables.push(NotificationService.registerNotificationListener(Notification.VVClientMessage, (data) => {
+                    matlabConn.publish('/VariableViewer/ClientMsg', data)
+                }))
+
+                wsbVvSessionCleanup = () => {
+                    for (const disposable of disposables) {
+                        disposable.dispose()
+                    }
+                    for (const subscription of subscriptions) {
+                        try {
+                            matlabConn.unsubscribe(subscription)
+                        } catch {
+                            // Ignore unsubscribe failures on closed connections
+                        }
+                    }
+                }
+            } catch (err) {
+                Logger.warn(`Failed to initialize WSB/VV bridge after MATLAB connect: ${String(err)}`)
+            }
+        })()
     })
 
     async function startMatlabIfOnStartLaunch (): Promise<void> {
@@ -576,7 +578,10 @@ export async function startServer (): Promise<void> {
                     })
                     break
                 case 'disconnect':
-                    matlabLifecycleManager.disconnectFromMatlab()
+                    void matlabLifecycleManager.disconnectFromMatlabAndWait().catch(reason => {
+                        Logger.error(`Disconnect request failed: ${String(reason)}`)
+                    })
+                    break
             }
         }
     )

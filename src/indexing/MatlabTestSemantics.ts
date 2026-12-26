@@ -163,22 +163,38 @@ export function classifyMatlabFileKind (
         return 'empty'
     }
 
-    // Check executable code outside all top-level function definitions (supports R2024a+
-    // scripts with local functions while distinguishing mismatched-name function files).
-    const lines = sourceIndex.text.split('\n')
-    const fnSpans: Array<{ startLine: number, endLine: number }> = []
+    // Check executable code outside all top-level function definitions by character offset
+    // (supports R2024a+ scripts with local functions on the same or separate lines while
+    // distinguishing mismatched-name function files).
+    const fnSpans: Array<{ start: number, end: number }> = []
     for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
         if (fn.functionScopeInfo != null) {
-            fnSpans.push({
-                startLine: fn.functionScopeInfo.range.start.line,
-                endLine: fn.functionScopeInfo.range.end.line
-            })
+            const start = sourceIndex.positionToOffset(fn.functionScopeInfo.range.start)
+            const end = sourceIndex.positionToOffset(fn.functionScopeInfo.range.end)
+            if (end > start) {
+                fnSpans.push({ start, end })
+            }
         }
     }
-    const outsideLines = fnSpans.length === 0
-        ? lines
-        : lines.filter((_, idx) => !fnSpans.some(span => idx >= span.startLine && idx <= span.endLine))
-    if (hasExecutableMatlabCode(outsideLines.join('\n'))) {
+    let outsideText = sourceIndex.text
+    if (fnSpans.length > 0) {
+        fnSpans.sort((a, b) => a.start - b.start)
+        let built = ''
+        let cursor = 0
+        for (const span of fnSpans) {
+            if (span.start > cursor) {
+                built += sourceIndex.text.slice(cursor, span.start)
+            }
+            if (span.end > cursor) {
+                cursor = span.end
+            }
+        }
+        if (cursor < sourceIndex.text.length) {
+            built += sourceIndex.text.slice(cursor)
+        }
+        outsideText = built
+    }
+    if (hasExecutableMatlabCode(outsideText)) {
         return 'script'
     }
     return codeInfo.globalScopeInfo.functionScopes.size > 0 ? 'function' : 'empty'

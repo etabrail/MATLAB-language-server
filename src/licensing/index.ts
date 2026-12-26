@@ -38,6 +38,8 @@ export default class Licensing {
     data: LicensingData = null;
     error: AppError | null = null;
     private readonly initPromise: Promise<void> = Promise.resolve();
+    private stateGeneration = 0;
+    private diskOpQueue: Promise<void> = Promise.resolve();
 
     /**
      * Creates an instance of the `Licensing` class.
@@ -93,7 +95,10 @@ export default class Licensing {
                 Logger.log('Found cached licensing information...')
                 const cachedLicensingData = data.licensing as ValidCachedLicensingData
 
-                if (cachedLicensingData.type === NLMLicenseType) {
+                if (cachedLicensingData == null || typeof cachedLicensingData !== 'object') {
+                    await this.resetAndDeleteCachedConfig();
+                    NotificationService.sendNotification(Notification.LicensingError, 'Failed to determine licensing type. Resetting cached licensing information.')
+                } else if (cachedLicensingData.type === NLMLicenseType) {
                     this.data = {
                         type: NLMLicenseType,
                         conn_str: cachedLicensingData.conn_str
@@ -114,8 +119,15 @@ export default class Licensing {
                         entitlement_id: cachedLicensingData.entitlement_id
                     }
 
-                    // If 'matlab' field exists in the data, then update it in the config.
-                    if ('matlab' in data) {
+                    // Prefer live detected MATLAB version (e.g. from configured installPath); only fall back
+                    // to the cached version when detection returned null.
+                    const detectedVersion = await getMatlabVersion()
+                    if (
+                        detectedVersion === null &&
+                        data.matlab != null &&
+                        typeof data.matlab.version === 'string' &&
+                        data.matlab.version.length > 0
+                    ) {
                         config.setMatlabVersion(data.matlab.version)
                     }
 
@@ -127,22 +139,22 @@ export default class Licensing {
                         if (successfulUpdate) {
                             console.debug('Using cached Online Licensing to launch MATLAB.');
                         } else {
-                            void this.resetAndDeleteCachedConfig();
+                            await this.resetAndDeleteCachedConfig();
                             NotificationService.sendNotification(Notification.LicensingError, 'Failed to fetch entitlements. Resetting cached licensing information.')
                         }
                     } else {
                         Logger.log('Cached Online Licensing token has expired. Resetting cached licensing information.');
-                        void this.resetAndDeleteCachedConfig();
+                        await this.resetAndDeleteCachedConfig();
                     }
                 } else if (cachedLicensingData.type === ExistingLicenseType) {
                     this.data = cachedLicensingData
                 } else {
-                    void this.resetAndDeleteCachedConfig();
+                    await this.resetAndDeleteCachedConfig();
                     NotificationService.sendNotification(Notification.LicensingError, 'Failed to determine licensing type. Resetting cached licensing information.')
                 }
             } catch (e) {
                 NotificationService.sendNotification(Notification.LicensingError, 'Something went wrong when reading cached licensing info. Resetting cached licensing information.')
-                void this.resetAndDeleteCachedConfig();
+                await this.resetAndDeleteCachedConfig();
             }
         } else {
             Logger.log('Cached licensing not found...');
@@ -232,6 +244,7 @@ export default class Licensing {
      * Unsets the licensing information and deletes the cached configuration file.
      */
     async unsetLicensing (): Promise<void> {
+        this.stateGeneration += 1
         this.data = null
         if ((this.error != null) && this.error instanceof LicensingError) {
             this.error = null
@@ -254,9 +267,9 @@ export default class Licensing {
         if (type === MHLMLicenseType) {
             await this.setLicensingToMHLM(licenseData)
         } else if (type === NLMLicenseType) {
-            this.setLicensingToNLM(licenseData)
+            await this.setLicensingToNLM(licenseData)
         } else {
-            this.setLicensingToExistingLicense()
+            await this.setLicensingToExistingLicense()
         }
     }
 
@@ -329,11 +342,22 @@ export default class Licensing {
                 this.error = null;
             }
         } catch (error) {
+            this.stateGeneration += 1
             if (error instanceof OnlineLicensingError || error instanceof EntitlementError) {
                 this.error = error;
                 this.data = {
                     type: MHLMLicenseType,
-                    email_addr: emailAddress
+                    email_addr: emailAddress,
+                    identity_token: null,
+                    source_id: null,
+                    expiry: null,
+                    first_name: null,
+                    last_name: null,
+                    display_name: null,
+                    user_id: null,
+                    profile_id: null,
+                    entitlements: [],
+                    entitlement_id: null
                 } as FailedMHLMLicensingData
             } else {
                 this.error = error as AppError
@@ -349,12 +373,13 @@ export default class Licensing {
      * @param connectionStr - The NLM connection string.
      * @private
      */
-    private setLicensingToNLM (data: any): void {  // eslint-disable-line
+    private async setLicensingToNLM (data: any): Promise<void> {  // eslint-disable-line
         const { connectionString } = data;
         if (typeof connectionString !== 'string' || connectionString.trim().length === 0) {
             this.error = new LicensingError('Network License Manager connection string must be non-empty.');
             return;
         }
+        this.stateGeneration += 1
         this.error = null;
         this.data = {
             type: NLMLicenseType,
@@ -362,19 +387,20 @@ export default class Licensing {
         }
 
         Logger.log('Persisting NLM info.')
-        void this.persistConfigData();
+        await this.persistConfigData();
     }
 
     /**
      * Sets the licensing information to an existing license.
      * @private
      */
-    private setLicensingToExistingLicense (): void {
+    private async setLicensingToExistingLicense (): Promise<void> {
+        this.stateGeneration += 1
         this.error = null;
         this.data = {
             type: ExistingLicenseType
         }
-        void this.persistConfigData()
+        await this.persistConfigData()
     }
 
     /**
@@ -383,6 +409,7 @@ export default class Licensing {
      */
     async updateUserSelectedEntitlementInfo (entitlementId: string): Promise<void> {
         if (this.isMHLMLicensing()) {
+            this.stateGeneration += 1
             this.error = null
             const licensingData = this.data as MHLMLicensingData
             licensingData.entitlement_id = entitlementId
@@ -484,7 +511,7 @@ export default class Licensing {
         const successfulUpdate = await this.updateEntitlements();
         if (successfulUpdate) {
             if (this.isLicensed()) {
-                void this.persistConfigData();
+                await this.persistConfigData();
             }
         } else if (this.error instanceof EntitlementError) {
             // Preserve FailedMHLMLicensingData on this.data for the status response while removing stale cache
@@ -495,24 +522,40 @@ export default class Licensing {
         return successfulUpdate;
     }
 
+    private enqueueDiskOp (op: () => Promise<void>): Promise<void> {
+        const next = this.diskOpQueue.then(op, op)
+        this.diskOpQueue = next.then(() => undefined, () => undefined)
+        return next
+    }
+
     /**
      * Persists the licensing and MATLAB version information to the cached configuration file.
      * @private
      */
     private async persistConfigData (): Promise<void> {
-        if (this.isNoLicensing()) {
+        const expectedGen = this.stateGeneration
+        const snapshotData = this.data != null ? structuredClone(this.data) : null
+        if (snapshotData == null) {
             await this.deleteCachedConfigFile()
-        } else {
-            const matlabVersion = await getMatlabVersion()
+            return
+        }
+        const matlabVersion = await getMatlabVersion()
+        await this.enqueueDiskOp(async () => {
+            if (this.stateGeneration !== expectedGen || this.data == null) {
+                return
+            }
             const dataToWrite = {
-                licensing: this.data,
+                licensing: snapshotData,
                 matlab: {
                     version: matlabVersion
                 }
             }
             await this.createCachedConfigDirectory()
+            if (this.stateGeneration !== expectedGen || this.data == null) {
+                return
+            }
             await writeJSONDataToFile(Licensing.mwiConfigFilePath, dataToWrite, { mode: 0o600 })
-        }
+        })
     }
 
     /**
@@ -520,6 +563,7 @@ export default class Licensing {
      * @private
      */
     private async resetAndDeleteCachedConfig (): Promise<void> {
+        this.stateGeneration += 1
         this.data = null
         await this.deleteCachedConfigFile()
         Logger.log('Successfully unset licensing')
@@ -530,7 +574,9 @@ export default class Licensing {
      * @private
      */
     private async deleteCachedConfigFile (): Promise<void> {
-        await deleteFile(Licensing.mwiConfigFilePath)
+        await this.enqueueDiskOp(async () => {
+            await deleteFile(Licensing.mwiConfigFilePath)
+        })
     }
 
     /**

@@ -1412,7 +1412,7 @@ export async function describeStructShapeFromGraph (
                                 }
                             } else if (!fromDst && selfP === 'conditional' && otherP !== 'never') {
                                 nextUncond = null
-                            } else if (fromDst && selfP === 'conditional' && otherP === 'always') {
+                            } else if (fromDst && selfP !== 'always' && otherP !== 'never') {
                                 nextUncond = null
                             }
                             enqueueConsumedState(childId, st.currentPath, st.consumerRelPrefix, st.canCrossSymbolicOutput, st.anyMask, nextUncond, mergeFrame)
@@ -1519,10 +1519,13 @@ export async function describeStructShapeFromGraph (
                                 if (dstP === 'never' && otherP !== 'never') {
                                     addedAny.push([ok])
                                     addedUncond?.push([ok])
-                                } else if (dstP === 'conditional' && otherP === 'always') {
+                                } else if (dstP !== 'always' && otherP !== 'never') {
                                     addedUncond?.push([ok])
                                 }
                             }
+                        }
+                        if (child.mode === 'fill_missing' && !otherKeys.isComplete) {
+                            addedUncond = null
                         }
                         if (child.mode === 'overwrite' && !otherKeys.isComplete) {
                             sawStructTaintInForward = true
@@ -2583,6 +2586,7 @@ export async function describeStructShapeFromGraph (
                                 reason: pRes.reason
                             })
                         } else {
+                            const isOpen = graph.isParamOpen(node)
                             const incoming = graph.paramIncomingArgs.get(node.id)
                             if (incoming != null && incoming.size > 0) {
                                 const argTrees: ProducedTreeAcc[] = []
@@ -2593,19 +2597,36 @@ export async function describeStructShapeFromGraph (
                                     }
                                     argTrees.push(sub.tree)
                                 }
-                                const hasAbsentCaller = graph.primitiveArguments.has(node.id) || graph.omittedParamCallers.has(node.id)
+                                const hasAbsentCaller = isOpen || graph.primitiveArguments.has(node.id) || graph.omittedParamCallers.has(node.id)
                                 resTree = joinProducedTrees(argTrees, hasAbsentCaller, materializationBudget)
+                                if (isOpen) {
+                                    backwardHasEscapeTaint = true
+                                    resTree.origins.add(node.label)
+                                    resTree.unresolved.add({
+                                        uri: targetIR.uri,
+                                        range: selected.range,
+                                        expression: node.label,
+                                        category: 'producer',
+                                        kind: 'unresolved_call_edge',
+                                        reason: `Input parameter "${node.label}" belongs to a scope reachable via indirect or dynamic calls.`
+                                    })
+                                }
                             } else {
                                 resTree.origins.add(node.label)
-                                const reason = `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
+                                const reason = isOpen
+                                    ? `Input parameter "${node.label}" belongs to a scope reachable via indirect or dynamic calls.`
+                                    : `Input parameter "${node.label}" has no statically linked callers in the indexed workspace.`
                                 resTree.unresolved.add({
                                     uri: targetIR.uri,
                                     range: selected.range,
                                     expression: node.label,
                                     category: 'producer',
-                                    kind: 'unbound_param',
+                                    kind: isOpen ? 'unresolved_call_edge' : 'unbound_param',
                                     reason
                                 })
+                                if (isOpen) {
+                                    backwardHasEscapeTaint = true
+                                }
                             }
                         }
                         break

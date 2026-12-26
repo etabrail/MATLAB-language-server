@@ -134,6 +134,9 @@ export default class DocumentIndexer {
                 return deleted ? { status: 'deleted' } : { status: 'stale' }
             }
             const res = await this.indexer.indexFileFromDisk(uri, closedToken)
+            if (res.status === 'unavailable') {
+                this.fileInfoIndex.deleteFileIfTokenMatches(uri, closedToken)
+            }
             if (res.status === 'ok' && res.classDefFolder != null && this.classSiblingCoordinator != null) {
                 await this.classSiblingCoordinator(res.classDefFolder, { insidePendingMutation: true })
             }

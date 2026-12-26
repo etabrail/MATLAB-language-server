@@ -175,6 +175,16 @@ function computeSafePropertyDeclarationRange (
     let bracketDepth = 0
     let braceDepth = 0
     let sawTerminator = false
+    let inContinuation = false
+
+    const hasOtherPropertyOnLine = (targetLine: number): boolean => {
+        for (const [otherName, otherProp] of classInfo.properties.entries()) {
+            if (otherName !== prop.name && otherProp.range.start.line === targetLine) {
+                return true
+            }
+        }
+        return false
+    }
 
     while (line < enclosingBlock.end.line && line < totalLines) {
         const lineStartOffset = sourceIndex.lineStartOffset(line)
@@ -190,6 +200,9 @@ function computeSafePropertyDeclarationRange (
                 if (nextLine >= enclosingBlock.end.line) {
                     return null
                 }
+                if (inContinuation && hasOtherPropertyOnLine(nextLine)) {
+                    return null
+                }
                 line = nextLine
                 col = 0
                 continue
@@ -197,9 +210,14 @@ function computeSafePropertyDeclarationRange (
         }
         const lineText = sourceIndex.lineText(line)
         let continued = false
+        let sawCodeOnLine = false
         let i = col
         while (i < lineText.length) {
             const ch = lineText[i]
+            if (ch === ' ' || ch === '\t') {
+                i += 1
+                continue
+            }
             if (ch === '%') {
                 break
             }
@@ -207,6 +225,7 @@ function computeSafePropertyDeclarationRange (
                 continued = true
                 break
             }
+            sawCodeOnLine = true
             if (ch === '"') {
                 i += 1
                 while (i < lineText.length) {
@@ -267,15 +286,27 @@ function computeSafePropertyDeclarationRange (
         }
 
         if (continued) {
+            inContinuation = true
             line += 1
             col = 0
-            // Verify no other property starts on this continuation line
-            for (const [otherName, otherProp] of classInfo.properties.entries()) {
-                if (otherName !== prop.name && otherProp.range.start.line === line) {
-                    return null
-                }
+            if (hasOtherPropertyOnLine(line)) {
+                return null
             }
             continue
+        }
+
+        // Blank lines or `%` comment lines immediately following `...` remain part of the continuation
+        if (inContinuation && !sawCodeOnLine) {
+            line += 1
+            col = 0
+            if (hasOtherPropertyOnLine(line)) {
+                return null
+            }
+            continue
+        }
+
+        if (sawCodeOnLine) {
+            inContinuation = false
         }
 
         if (parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) {
@@ -288,7 +319,7 @@ function computeSafePropertyDeclarationRange (
         break
     }
 
-    if (line >= enclosingBlock.end.line || parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) {
+    if (inContinuation || line >= enclosingBlock.end.line || parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0) {
         return null
     }
 

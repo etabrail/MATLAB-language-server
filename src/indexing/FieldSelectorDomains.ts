@@ -272,7 +272,9 @@ export class FieldSelectorDomains {
                 s.rhs.name !== fn.outputParams[0])) {
                 const stmt = fn.statements.slice().reverse().find(s => s.kind === 'assign' && s.lhs.kind === 'dotted' && s.lhs.path[0] === member)
                 if (stmt?.kind !== 'assign' || stmt.rhs.kind !== 'var') return
+                if (stmt.rhs.name === 'varargin') return
                 const slot = fn.inputParams.indexOf(stmt.rhs.name)
+                if (fn.hasRepeatingArgs && fn.firstRepeatingParamIndex != null && slot >= fn.firstRepeatingParamIndex) return
                 if (slot >= 0 && expr.args[slot] != null && !this.isExpandedBefore(expr, slot)) return follow(expr.args[slot])
             }
             return

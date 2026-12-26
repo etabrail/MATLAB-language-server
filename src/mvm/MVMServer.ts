@@ -13,12 +13,19 @@ function formatMvmError (id: string, err: unknown): { error: { id: string, msg: 
     };
 }
 
+interface PendingMvmRequest {
+    readonly notification: Notification
+    readonly errorId: string
+    readonly wrapInResult: boolean
+}
+
 /**
  * Provides an interface for sending evals and fevals and listening to the results.
  */
 export default class MVMServer {
     private readonly _mvm: MVM;
     private readonly _notificationService: typeof NotificationService;
+    private readonly _pendingRequests = new Map<string | number, PendingMvmRequest>();
 
     constructor (mvm: MVM, notificationService: typeof NotificationService) {
         this._mvm = mvm;
@@ -44,7 +51,64 @@ export default class MVMServer {
     }
 
     private _handleMvmStateChange (state: MatlabMVMConnectionState, release?: string): void {
+        if (state === MatlabMVMConnectionState.DISCONNECTED) {
+            this._failAllPendingRequests('MATLAB disconnected while request was in flight.');
+        }
         this._notificationService.sendNotification(Notification.MVMStateChange, { state, release });
+    }
+
+    private _failAllPendingRequests (message: string): void {
+        const entries = Array.from(this._pendingRequests.entries());
+        this._pendingRequests.clear();
+        for (const [requestId, pending] of entries) {
+            const errPayload = formatMvmError(pending.errorId, message);
+            if (pending.wrapInResult) {
+                this._notificationService.sendNotification(pending.notification, {
+                    requestId,
+                    result: errPayload
+                });
+            } else {
+                this._notificationService.sendNotification(pending.notification, {
+                    requestId,
+                    ...errPayload
+                });
+            }
+        }
+    }
+
+    private _trackRequest (
+        requestId: string | number,
+        pending: PendingMvmRequest,
+        promise: Promise<unknown> | undefined,
+        onSuccess: (result: unknown) => void
+    ): void {
+        if (promise == null) {
+            const errPayload = formatMvmError(pending.errorId, 'MATLAB MVM is not ready.');
+            this._notificationService.sendNotification(
+                pending.notification,
+                pending.wrapInResult ? { requestId, result: errPayload } : { requestId, ...errPayload }
+            );
+            return;
+        }
+        this._pendingRequests.set(requestId, pending);
+        void promise.then((result: unknown) => {
+            if (this._pendingRequests.get(requestId) !== pending) {
+                return;
+            }
+            this._pendingRequests.delete(requestId);
+            onSuccess(result);
+        }, (err: unknown) => {
+            if (this._pendingRequests.get(requestId) !== pending) {
+                return;
+            }
+            this._pendingRequests.delete(requestId);
+            Logger.error(`MVM request ${String(requestId)} (${pending.errorId}) failed: ${String(err)}`);
+            const errPayload = formatMvmError(pending.errorId, err);
+            this._notificationService.sendNotification(
+                pending.notification,
+                pending.wrapInResult ? { requestId, result: errPayload } : { requestId, ...errPayload }
+            );
+        });
     }
 
     private _doEval (data: EvalRequest): void {
@@ -54,17 +118,21 @@ export default class MVMServer {
             return;
         }
 
-        void this._mvm.eval(data.command, data.isUserEval, data.capabilitiesToRemove)?.then(() => {
-            this._notificationService.sendNotification(Notification.MVMEvalComplete, {
-                requestId
-            } as EvalResponse)
-        }, (err: unknown) => {
-            Logger.error(`MVM eval request ${String(requestId)} failed: ${String(err)}`);
-            this._notificationService.sendNotification(Notification.MVMEvalComplete, {
-                requestId,
-                ...formatMvmError('matlabls:mvm:evalFailed', err)
-            } as EvalResponse);
-        });
+        const pending: PendingMvmRequest = {
+            notification: Notification.MVMEvalComplete,
+            errorId: 'matlabls:mvm:evalFailed',
+            wrapInResult: false
+        };
+        this._trackRequest(
+            requestId,
+            pending,
+            this._mvm.eval(data.command, data.isUserEval, data.capabilitiesToRemove),
+            () => {
+                this._notificationService.sendNotification(Notification.MVMEvalComplete, {
+                    requestId
+                } as EvalResponse);
+            }
+        );
     }
 
     private _doFeval (data: FEvalRequest): void {
@@ -72,18 +140,22 @@ export default class MVMServer {
         if (requestId === undefined) {
             return;
         }
-        void this._mvm.feval(data.functionName, data.nargout, data.args, data.isUserEval, data.capabilitiesToRemove)?.then((result: unknown) => {
-            this._notificationService.sendNotification(Notification.MVMFevalComplete, {
-                requestId,
-                result
-            } as FEvalResponse);
-        }, (err: unknown) => {
-            Logger.error(`MVM feval request ${String(requestId)} failed: ${String(err)}`);
-            this._notificationService.sendNotification(Notification.MVMFevalComplete, {
-                requestId,
-                result: formatMvmError('matlabls:mvm:fevalFailed', err)
-            } as FEvalResponse);
-        });
+        const pending: PendingMvmRequest = {
+            notification: Notification.MVMFevalComplete,
+            errorId: 'matlabls:mvm:fevalFailed',
+            wrapInResult: true
+        };
+        this._trackRequest(
+            requestId,
+            pending,
+            this._mvm.feval(data.functionName, data.nargout, data.args, data.isUserEval, data.capabilitiesToRemove),
+            (result: unknown) => {
+                this._notificationService.sendNotification(Notification.MVMFevalComplete, {
+                    requestId,
+                    result
+                } as FEvalResponse);
+            }
+        );
     }
 
     private _doSetBreakpoint (data: BreakpointRequest): void {
@@ -91,18 +163,22 @@ export default class MVMServer {
         if (requestId === undefined) {
             return;
         }
-        void this._mvm.setBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex)?.then((result: unknown) => {
-            this._notificationService.sendNotification(Notification.MVMSetBreakpointComplete, {
-                requestId,
-                result
-            });
-        }, (err: unknown) => {
-            Logger.error(`MVM setBreakpoint request ${String(requestId)} failed: ${String(err)}`);
-            this._notificationService.sendNotification(Notification.MVMSetBreakpointComplete, {
-                requestId,
-                result: formatMvmError('matlabls:mvm:setBreakpointFailed', err)
-            });
-        });
+        const pending: PendingMvmRequest = {
+            notification: Notification.MVMSetBreakpointComplete,
+            errorId: 'matlabls:mvm:setBreakpointFailed',
+            wrapInResult: true
+        };
+        this._trackRequest(
+            requestId,
+            pending,
+            this._mvm.setBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex),
+            (result: unknown) => {
+                this._notificationService.sendNotification(Notification.MVMSetBreakpointComplete, {
+                    requestId,
+                    result
+                });
+            }
+        );
     }
 
     private _doClearBreakpoint (data: BreakpointRequest): void {
@@ -110,18 +186,22 @@ export default class MVMServer {
         if (requestId === undefined) {
             return;
         }
-        void this._mvm.clearBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex)?.then((result: unknown) => {
-            this._notificationService.sendNotification(Notification.MVMClearBreakpointComplete, {
-                requestId,
-                result
-            });
-        }, (err: unknown) => {
-            Logger.error(`MVM clearBreakpoint request ${String(requestId)} failed: ${String(err)}`);
-            this._notificationService.sendNotification(Notification.MVMClearBreakpointComplete, {
-                requestId,
-                result: formatMvmError('matlabls:mvm:clearBreakpointFailed', err)
-            });
-        });
+        const pending: PendingMvmRequest = {
+            notification: Notification.MVMClearBreakpointComplete,
+            errorId: 'matlabls:mvm:clearBreakpointFailed',
+            wrapInResult: true
+        };
+        this._trackRequest(
+            requestId,
+            pending,
+            this._mvm.clearBreakpoint(data.fileName, data.lineNumber, data.condition, data.anonymousIndex),
+            (result: unknown) => {
+                this._notificationService.sendNotification(Notification.MVMClearBreakpointComplete, {
+                    requestId,
+                    result
+                });
+            }
+        );
     }
 
     private _doInterrupt (): void {

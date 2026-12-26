@@ -123,7 +123,7 @@ export async function startLicensingServer (buildPath: string, mLM: MatlabLifecy
                 boundServer.close();
                 boundServer = null;
                 // Only remove url.json if no newer licensing server has started since this cancellation
-                if (httpServer === null && startPromise === currentStartPromise) {
+                if (httpServer === null && (startPromise === null || startPromise === currentStartPromise)) {
                     void deleteFile(licensingUrlFilePath);
                 }
                 throw new Error('Licensing server startup cancelled');

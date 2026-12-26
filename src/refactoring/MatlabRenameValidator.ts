@@ -1964,8 +1964,29 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
                 if (qualified.startsWith(`${qCls}.`)) {
                     const member = qualified.slice(qCls.length + 1)
-                    if (e.codeInfo.globalScopeInfo.classScope?.functionScopes.has(member) === true) {
-                        return e.uri
+                    const fnInfo = e.codeInfo.globalScopeInfo.classScope?.functionScopes.get(member)
+                    if (fnInfo != null && !fnInfo.isConstructor && fnInfo.isStaticMethod) {
+                        // MATLAB `import Class.*` only imports accessible (non-strictly-private) static methods.
+                        const wsNode = hierarchy?.getWorkspaceClass(wsKey)
+                        let isAccessibleStatic = false
+                        if (wsNode != null) {
+                            const attrs = getWorkspaceMethodAttributes(wsNode, fnInfo)
+                            isAccessibleStatic = attrs.isStatic === true && attrs.isStrictlyPrivateAccess === false
+                        } else {
+                            const classdefInfo = e.codeInfo.globalScopeInfo.classScope?.classdefInfo
+                            const declRange = fnInfo.prototypeDeclaration?.declarationNameId.range ??
+                                fnInfo.functionScopeInfo?.declarationNameId.range
+                            if (classdefInfo != null && declRange != null && isPositionWithinRange(declRange.start, classdefInfo.range)) {
+                                const srcIdx = SourceIndex.forOpenDocumentUri(e.uri, fileInfoIndex, documentManager)
+                                const parsed = classifyMethodAttributes(srcIdx, classdefInfo, declRange.start)
+                                isAccessibleStatic = parsed != null && parsed.isStatic === true && parsed.isStrictlyPrivateAccess === false
+                            } else {
+                                isAccessibleStatic = fnInfo.isPublic
+                            }
+                        }
+                        if (isAccessibleStatic) {
+                            return e.uri
+                        }
                     }
                 }
             }
@@ -3149,6 +3170,34 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             caller.uri,
                             refRange,
                             `Renaming import to "${postRenameQualified}" would capture existing bare reference "${newName}" at line ${refRange.start.line + 1}.`
+                        )
+                    }
+                }
+            }
+            // Under MATLAB Function Precedence Step 4, a non-packaged primary function (`foo.m -> bar.m`)
+            // outranks wildcard imports (R2019b+), `private/` functions, and object methods inside its own
+            // defining file (primary, nested, and local functions). Block if any unedited bare call to
+            // `newName` exists in a scope where `newName` is not already shadowed by Steps 1-3 (or pre-R2019b wildcard).
+            if (
+                target.kind === 'public_function' &&
+                targetPackage.length === 0 &&
+                canonicalFileKey(caller.uri) === canonicalFileKey(targetDefUri)
+            ) {
+                const step12 = importAnalysis.resolve(ctx)
+                const shadowedByHigherStep =
+                    step12.winner !== 'none' ||
+                    hasNestedFunctionInScopeChain(ctx, newName) ||
+                    (!envInfo.isR2019bOrLater && ctx.importTable.getScopeImports().wildcardPrefixes.some(prefix =>
+                        findWorkspaceWildcard(`${prefix}.${newName}`) != null
+                    ))
+                if (!shadowedByHigherStep) {
+                    const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
+                    for (const refRange of uneditedBareRanges) {
+                        emitSiteConflict(
+                            'shadows_bare_reference',
+                            caller.uri,
+                            refRange,
+                            `Renaming primary function "${oldName}" to "${newName}" would cause Step 4 primary-function precedence to hijack existing bare reference "${newName}" at line ${refRange.start.line + 1}.`
                         )
                     }
                 }

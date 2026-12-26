@@ -3,6 +3,7 @@
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
 import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar } from './FieldPathExtractor'
+import { classifyMethodAttributes, classifyPropertyAttributes } from './MatlabSourceRecovery'
 import { eachStatement, MemoizedValue, requestMember } from './MemoizedValue'
 import { exactSearch, PersistentCellFlow, Transfer } from './PersistentCellFlow'
 
@@ -326,6 +327,38 @@ function restoresOwnSnapshot (method: Scope, read: Lookup, calls: FieldCallAnaly
     return found
 }
 
+function isFallbackHeaderStrictlyPrivate (
+    sourceIndex: FileFieldPathIR['sourceIndex'],
+    classStartLine: number,
+    memberLine: number,
+    blockKeyword: 'properties' | 'methods'
+): boolean {
+    const headerPattern = new RegExp(`^\\s*${blockKeyword}\\b(.*)$`)
+    const otherBlockPattern = /^\s*(?:properties|methods|events|enumeration)\b/
+    for (let line = memberLine - 1; line >= classStartLine; line--) {
+        const text = sourceIndex.lineText(line).replace(/%.*$/, '')
+        const match = headerPattern.exec(text)
+        if (match != null) {
+            const attrMatch = /\(([^)]*)\)/.exec(match[1])
+            if (attrMatch == null) return false
+            const attrs = attrMatch[1]
+            const accessMatch = /(?:^|,)\s*Access\s*=\s*([^,]+)/i.exec(attrs)
+            const getMatch = /(?:^|,)\s*GetAccess\s*=\s*([^,]+)/i.exec(attrs)
+            const setMatch = /(?:^|,)\s*SetAccess\s*=\s*([^,]+)/i.exec(attrs)
+            const isPrivate = (v: string | undefined): boolean => v != null && v.trim().toLowerCase() === 'private'
+            if (accessMatch != null) {
+                if (!isPrivate(accessMatch[1])) return false
+                if (getMatch != null && !isPrivate(getMatch[1])) return false
+                if (setMatch != null && !isPrivate(setMatch[1])) return false
+                return true
+            }
+            return blockKeyword === 'properties' && isPrivate(getMatch?.[1]) && isPrivate(setMatch?.[1])
+        }
+        if (otherBlockPattern.test(text)) return false
+    }
+    return false
+}
+
 export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallAnalysis, memo: MemoizedValue, flows: Map<string, Flow>, factories: Set<string>): void {
     const cls = file.codeInfo.globalScopeInfo.classScope
     if (cls?.classdefInfo?.baseClasses.some(base => base.name === 'handle') !== true) return
@@ -337,7 +370,17 @@ export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallA
     const read = lookup(calls, get, request)
     if (read == null || !singleton(read.factory, get.qualifiedName.split('/')[0])) return
     const property = cls.properties.get(read.store)
-    if (property == null || property.isPublic || cls.functionScopes.get(read.factory.shortName)?.isPublic !== false) return
+    const factoryFnInfo = cls.functionScopes.get(read.factory.shortName)
+    const factoryDeclRange = factoryFnInfo?.prototypeDeclaration?.declarationNameId.range ??
+        factoryFnInfo?.functionScopeInfo?.declarationNameId.range
+    if (property == null || property.isPublic || factoryFnInfo?.isPublic !== false || cls.classdefInfo == null || factoryDeclRange == null) return
+    const propPrivate = cls.classdefInfo.propertiesBlocks.length > 0
+        ? classifyPropertyAttributes(file.sourceIndex, cls.classdefInfo, property).isStrictlyPrivateAccess === true
+        : isFallbackHeaderStrictlyPrivate(file.sourceIndex, cls.classdefInfo.range.start.line, property.range.start.line, 'properties')
+    const factoryPrivate = cls.classdefInfo.methodsBlocks.length > 0
+        ? classifyMethodAttributes(file.sourceIndex, cls.classdefInfo, factoryDeclRange.start)?.isStrictlyPrivateAccess === true
+        : isFallbackHeaderStrictlyPrivate(file.sourceIndex, cls.classdefInfo.range.start.line, factoryDeclRange.start.line, 'methods')
+    if (!propPrivate || !factoryPrivate) return
     const declaration = file.sourceIndex.lineText(property.range.start.line).slice(property.range.end.character)
     if (!/^\s*(?:struct\s*)?=\s*struct\s*\(\s*\)\s*;?\s*(?:%.*)?$/.test(declaration)) return
     const values = hitMember(read)
@@ -351,14 +394,61 @@ export function registerSingletonCells (file: FileFieldPathIR, calls: FieldCallA
     }
     for (const method of methods) {
         if (method === get || method === put) continue
+        if (method.hasSelfWorkspaceMutation) return
         let mutates = false
+        let unsafeEscape = false
+        const receiverName = !method.isStaticMethod ? method.inputParams[0] : undefined
+        const factoryName = read.factory.shortName
         eachStatement(method.statements, s => {
-            if (s.kind !== 'assign') return
-            const lhs = s.lhs
-            if ((lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') && lhs.staticPrefix[0] === read.store) mutates = true
-            if (lhs.kind === 'dotted' && lhs.path[0] === read.store && s.rhs.kind !== 'rmfield' &&
-                !(s.rhs.kind === 'struct_literal' && s.rhs.operands.length === 0)) mutates = true
+            if (s.kind === 'bare_load') {
+                unsafeEscape = true
+                return
+            }
+            if (s.kind === 'multi_assign') {
+                for (const lhs of s.targets) {
+                    if (lhs == null) continue
+                    if ((lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') && lhs.staticPrefix[0] === read.store) mutates = true
+                    if (lhs.kind === 'dotted' && lhs.path[0] === read.store) mutates = true
+                }
+            }
+            if (s.kind === 'assign') {
+                const lhs = s.lhs
+                if ((lhs.kind === 'dynamic_field' || lhs.kind === 'indexed') && lhs.staticPrefix[0] === read.store) mutates = true
+                if (lhs.kind === 'dotted' && lhs.path[0] === read.store && s.rhs.kind !== 'rmfield' &&
+                    !(s.rhs.kind === 'struct_literal' && s.rhs.operands.length === 0)) mutates = true
+            }
+            if (receiverName != null) {
+                const checkHandleEscape = (e: FieldExpr): boolean => {
+                    if (e.kind === 'call') {
+                        const callee = calls.getBound(method, e.calleeName)
+                        if (callee !== read.factory && e.args.some(a => a.kind === 'var' && a.name === receiverName)) {
+                            unsafeEscape = true
+                            return true
+                        }
+                    } else if (e.kind === 'indexed_access' && e.indexKind === 'paren') {
+                        if (e.indexExprs.some(a => a.kind === 'var' && a.name === receiverName)) {
+                            unsafeEscape = true
+                            return true
+                        }
+                    }
+                    return someFieldExprChild(e, checkHandleEscape)
+                }
+                someFieldStmtChild(s, { onExpr: checkHandleEscape, onBlock: () => false, includeStructMergeFallback: false })
+            }
+            if (method.shortName !== factoryName) {
+                const checkFactoryEscape = (e: FieldExpr): boolean => {
+                    if (e.kind === 'call' && calls.getBound(method, e.calleeName) === read.factory) {
+                        if (s.kind !== 'assign' || s.rhs !== e) {
+                            unsafeEscape = true
+                            return true
+                        }
+                    }
+                    return someFieldExprChild(e, checkFactoryEscape)
+                }
+                someFieldStmtChild(s, { onExpr: checkFactoryEscape, onBlock: () => false, includeStructMergeFallback: false })
+            }
         })
+        if (unsafeEscape) return
         if (mutates && !restoresOwnSnapshot(method, read, calls)) return
     }
     factories.add(read.factory.scopeKey)

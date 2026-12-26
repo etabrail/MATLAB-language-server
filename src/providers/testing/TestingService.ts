@@ -16,6 +16,7 @@ interface TestRunEvent {
     type: 'started' | 'finished' | 'complete' | 'output'
     testName: string
     text?: string
+    error?: string
     status?: string
     duration?: number
     diagnostics?: unknown[]
@@ -24,6 +25,8 @@ interface TestRunEvent {
 const RUN_RESPONSE_CHANNEL = '/matlabls/testing/run/response'
 
 export default class TestingService {
+    private runCounter = 0
+
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
         private readonly mvm: MVM
@@ -64,7 +67,7 @@ export default class TestingService {
         }
 
         const channelId = matlabConnection.getChannelId()
-        const responseChannel = `${RUN_RESPONSE_CHANNEL}/${channelId}`
+        const responseChannel = `${RUN_RESPONSE_CHANNEL}/${channelId}/${++this.runCounter}`
         let completed = false
 
         let disconnectListener: (() => void) | null = null
@@ -78,7 +81,11 @@ export default class TestingService {
                 clearTimeout(drainTimer)
                 drainTimer = null
             }
-            matlabConnection?.unsubscribe(responseSub)
+            try {
+                matlabConnection?.unsubscribe(responseSub)
+            } catch {
+                // Ignore unsubscribe errors when MATLAB connection is already torn down
+            }
             if (disconnectListener != null) {
                 this.matlabLifecycleManager.eventEmitter?.off('disconnected', disconnectListener)
                 disconnectListener = null
@@ -97,7 +104,7 @@ export default class TestingService {
             const event = message as TestRunEvent
 
             if (event.type === 'complete') {
-                finishRun()
+                finishRun(typeof event.error === 'string' && event.error.length > 0 ? event.error : undefined)
             } else if (event.type === 'output') {
                 NotificationService.sendNotification(Notification.TestRunOutput, {
                     runId: data.runId,
@@ -111,11 +118,22 @@ export default class TestingService {
             }
         })
 
+        disconnectListener = () => {
+            finishRun('MATLAB disconnected during test execution')
+        }
+        this.matlabLifecycleManager.eventEmitter?.once('disconnected', disconnectListener)
+
+        if (!this.mvm.isReady()) {
+            finishRun('MATLAB is not connected')
+            return
+        }
+
         // Wait (bounded) for Faye subscription handshake so fast test suites cannot publish `complete` before active
         const subPromise = responseSub as unknown as { then?: (onFulfilled: () => void, onRejected: () => void) => unknown }
         if (typeof subPromise?.then === 'function') {
             await new Promise<void>(resolve => {
                 const subTimer = setTimeout(resolve, 2000)
+                subTimer.unref?.()
                 subPromise.then?.(
                     () => { clearTimeout(subTimer); resolve() },
                     () => { clearTimeout(subTimer); resolve() }
@@ -123,10 +141,9 @@ export default class TestingService {
             })
         }
 
-        disconnectListener = () => {
-            finishRun('MATLAB disconnected during test execution')
+        if (completed) {
+            return
         }
-        this.matlabLifecycleManager.eventEmitter?.once('disconnected', disconnectListener)
 
         try {
             const mdaFiles = {

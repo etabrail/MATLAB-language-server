@@ -176,9 +176,12 @@ class CompletionSupportProvider {
     private async retrieveCompletionDataForDocument (doc: TextDocument, position: Position): Promise<MCompletionData> {
         const docUri = doc.uri
 
-        const code = doc.getText()
+        const rawCode = doc.getText()
+        const hasBom = rawCode.startsWith('\uFEFF')
+        const code = hasBom ? rawCode.slice(1) : rawCode
         const fileName = FileNameUtils.getFilePathFromUri(docUri, true)
-        const cursorPosition = doc.offsetAt(position)
+        const rawOffset = doc.offsetAt(position)
+        const cursorPosition = hasBom && rawOffset > 0 ? rawOffset - 1 : rawOffset
 
         return await this.retrieveCompletionData(code, fileName, cursorPosition);
     }

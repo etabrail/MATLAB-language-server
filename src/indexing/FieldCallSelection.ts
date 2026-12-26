@@ -267,7 +267,19 @@ export class FieldCallSelection {
             }
             case 'composite': {
                 const subExprs = this.selectExprs(scope, expr.subExprs, boundLambdaParams)
-                return subExprs === expr.subExprs ? expr : { ...expr, subExprs }
+                const isNonShadowedBuiltin = (name: string): boolean =>
+                    !boundLambdaParams.has(name) &&
+                    this.binding.get(scope, name) === 'external' &&
+                    !this.binding.isBuiltinShadowedInWorkspace(scope, name)
+                let isProvenNonCellScalar = expr.isProvenNonCellScalar
+                if (expr.transpose === true && subExprs.length === 1) {
+                    isProvenNonCellScalar = isProvenNonCellValueExpr(subExprs[0], isNonShadowedBuiltin)
+                } else if (expr.rawText.trimStart().startsWith('[')) {
+                    isProvenNonCellScalar = subExprs.length === 0 || subExprs.every(e => isProvenNonCellValueExpr(e, isNonShadowedBuiltin))
+                }
+                return subExprs === expr.subExprs && isProvenNonCellScalar === expr.isProvenNonCellScalar
+                    ? expr
+                    : { ...expr, subExprs, isProvenNonCellScalar }
             }
             default:
                 return expr

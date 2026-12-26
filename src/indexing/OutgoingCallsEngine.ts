@@ -28,6 +28,7 @@ import {
 } from '../providers/navigation/ExternalTarget'
 import {
     analyzeFileDynamicDispatch,
+    isPositionInsideAnyConditional,
     parseArgumentsBlockTypes
 } from './DynamicDispatchAnalyzer'
 import {
@@ -45,15 +46,20 @@ import { keyReference, KeyedReference } from './ReferenceOccurrences'
 import {
     classifyMethodAttributes,
     getScopeUri,
+    isTransposeQuote,
     parseClassdefAttributes,
     parsePersistentDeclarations,
     recoverClassRefMember,
     recoverDottedChainAt,
+    skipDoubleQuotedString,
     skipHorizontalWhitespaceAndContinuations,
+    skipSingleQuotedCharVector,
     SourceIndex
 } from './MatlabSourceRecovery'
 import {
     findFunctionHeaderEndOffset,
+    hasNestedMutationOfVar,
+    hasScopeDynamicTaint,
     ResolvedClassHandle,
     SCOPE_TAINT_BUILTINS
 } from './StaticReceiverTypeResolver'
@@ -241,12 +247,64 @@ function isFollowedByDot (sourceIndex: SourceIndex, endPos: Position): boolean {
     return next < sourceIndex.text.length && sourceIndex.text[next] === '.' && !sourceIndex.text.startsWith('...', next)
 }
 
+function skipWhitespaceAndContinuationsBackward (text: string, offset: number): number {
+    let i = offset
+    while (i >= 0) {
+        if (text[i] === ' ' || text[i] === '\t') {
+            i--
+            continue
+        }
+        if (text[i] === '\n' || text[i] === '\r') {
+            let nl = i
+            if (text[nl] === '\n' && nl > 0 && text[nl - 1] === '\r') {
+                nl--
+            }
+            let lineStart = nl
+            while (lineStart > 0 && text[lineStart - 1] !== '\n') {
+                lineStart--
+            }
+            const lineContent = text.slice(lineStart, nl)
+            const trimmed = lineContent.trim()
+            if (trimmed.length === 0 || trimmed.startsWith('%')) {
+                i = lineStart - 1
+                continue
+            }
+            // Scan forward across the line to find a real `...` continuation outside strings/comments
+            let j = lineStart
+            let contIdx = -1
+            while (j < nl) {
+                const ch = text[j]
+                if (ch === '"') {
+                    j = skipDoubleQuotedString(text, j)
+                    continue
+                }
+                if (ch === '\'' && !isTransposeQuote(text, j)) {
+                    j = skipSingleQuotedCharVector(text, j)
+                    continue
+                }
+                if (ch === '%') {
+                    break
+                }
+                if (ch === '.' && j + 2 < nl && text[j + 1] === '.' && text[j + 2] === '.') {
+                    contIdx = j
+                    break
+                }
+                j++
+            }
+            if (contIdx >= 0) {
+                i = contIdx - 1
+                continue
+            }
+            break
+        }
+        break
+    }
+    return i
+}
+
 function isPrecededByAtSign (sourceIndex: SourceIndex, startPos: Position): boolean {
     const text = sourceIndex.text
-    let i = sourceIndex.positionToOffset(startPos) - 1
-    while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) {
-        i--
-    }
+    const i = skipWhitespaceAndContinuationsBackward(text, sourceIndex.positionToOffset(startPos) - 1)
     if (i < 0 || text[i] !== '@') {
         return false
     }
@@ -254,12 +312,15 @@ function isPrecededByAtSign (sourceIndex: SourceIndex, startPos: Position): bool
     return !(i > 0 && /[A-Za-z0-9_]/.test(text[i - 1]))
 }
 
+function isSuperclassDispatchClassRef (sourceIndex: SourceIndex, startPos: Position): boolean {
+    const text = sourceIndex.text
+    const i = skipWhitespaceAndContinuationsBackward(text, sourceIndex.positionToOffset(startPos) - 1)
+    return i > 0 && text[i] === '@' && /[A-Za-z0-9_]/.test(text[i - 1])
+}
+
 function isPrecededByQuestionOrDot (sourceIndex: SourceIndex, startPos: Position): boolean {
     const text = sourceIndex.text
-    let i = sourceIndex.positionToOffset(startPos) - 1
-    while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) {
-        i--
-    }
+    const i = skipWhitespaceAndContinuationsBackward(text, sourceIndex.positionToOffset(startPos) - 1)
     return i >= 0 && (text[i] === '?' || text[i] === '.')
 }
 
@@ -348,48 +409,23 @@ function findMatchingCloseDelimiter (text: string, openOffset: number, openChar:
         return -1
     }
     let depth = 0
-    let inDouble = false
-    let inSingle = false
-    for (let i = openOffset; i < limit; i++) {
+    let i = openOffset
+    while (i < limit) {
         const ch = text[i]
-        if (inDouble) {
-            if (ch === '"') {
-                if (i + 1 < limit && text[i + 1] === '"') {
-                    i++
-                } else {
-                    inDouble = false
-                }
-            }
-            continue
-        }
-        if (inSingle) {
-            if (ch === '\'') {
-                if (i + 1 < limit && text[i + 1] === '\'') {
-                    i++
-                } else {
-                    inSingle = false
-                }
-            }
-            continue
-        }
         if (ch === '%') {
             const nl = text.indexOf('\n', i)
             if (nl < 0 || nl >= limit) {
                 return -1
             }
-            i = nl
+            i = nl + 1
             continue
         }
         if (ch === '"') {
-            inDouble = true
+            i = Math.min(limit, skipDoubleQuotedString(text, i))
             continue
         }
-        if (ch === '\'') {
-            // Distinguish transpose from char literal: transpose follows ident, digit, ), ], }, ', .
-            const prev = i > openOffset ? text[i - 1] : ''
-            if (!/[A-Za-z0-9_)\]}'.]/.test(prev)) {
-                inSingle = true
-            }
+        if (ch === '\'' && !isTransposeQuote(text, i)) {
+            i = Math.min(limit, skipSingleQuotedCharVector(text, i))
             continue
         }
         if (ch === openChar) {
@@ -400,6 +436,7 @@ function findMatchingCloseDelimiter (text: string, openOffset: number, openChar:
                 return i
             }
         }
+        i++
     }
     return -1
 }
@@ -499,6 +536,7 @@ function hasExplicitSuperclassSuffix (sourceIndex: SourceIndex, endPos: Position
  */
 function analyzeCallerVariableProvenance (
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
+    codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex | null,
     isOwnedRange: (r: Range) => boolean,
     parentFunctionScopes: readonly MatlabFunctionScopeInfo[] = []
@@ -506,13 +544,15 @@ function analyzeCallerVariableProvenance (
         handleTaintedVars: Set<string>
         handleTaintedFields: Set<string>
         knownStructVars: Set<string>
+        guardedStructVarRanges: Map<string, Range[]>
     } {
     const handleTaintedVars = new Set<string>()
     const handleTaintedFields = new Set<string>()
     const knownStructVars = new Set<string>()
+    const guardedStructVarRanges = new Map<string, Range[]>()
 
     if (sourceIndex == null) {
-        return { handleTaintedVars, handleTaintedFields, knownStructVars }
+        return { handleTaintedVars, handleTaintedFields, knownStructVars, guardedStructVarRanges }
     }
 
     const text = sourceIndex.text
@@ -646,6 +686,7 @@ function analyzeCallerVariableProvenance (
             sawStructOrDottedDef &&
             !sawNonStructWholeDef &&
             !hasScopeEvalTaint &&
+            !(scope instanceof MatlabFunctionScopeInfo && (hasScopeDynamicTaint(scope) || hasNestedMutationOfVar(scope, varName))) &&
             !isExternallyBoundVar(varName) &&
             !explicitStructVars.has(varName)
         ) {
@@ -653,8 +694,11 @@ function analyzeCallerVariableProvenance (
         }
     }
 
-    // 3. Check struct-introspection calls (`isfield(v, ...)`, `rmfield(v, ...)`, etc.),
-    //    skipping negated `~isfield(v, ...)` checks which can be true for non-struct objects.
+    // 3. Check struct-introspection calls (`isfield(v, ...)`, `rmfield(v, ...)`, etc.):
+    //    `isfield(v, ...)` returns false on non-struct objects without throwing, so restrict its
+    //    struct provenance strictly to the positive `if`/`elseif` branch range (never the `else`
+    //    branch or `||`/`== false` expressions) via `guardedStructVarRanges`.
+    const hasAnyDynamicTaint = hasScopeEvalTaint || (scope instanceof MatlabFunctionScopeInfo && hasScopeDynamicTaint(scope))
     for (const fnName of STRUCT_PROVENANCE_FUNCTIONS) {
         const refInfo = scope.functionOrUnboundReferences.get(fnName)
         if (refInfo == null) {
@@ -664,22 +708,89 @@ function analyzeCallerVariableProvenance (
             if (!isOwnedRange(ref.range) || ref.components.length !== 1) {
                 continue
             }
+            const argVar = ref.firstArgIdName
+            if (argVar == null || argVar.length === 0) {
+                continue
+            }
+            if (hasAnyDynamicTaint || (scope instanceof MatlabFunctionScopeInfo && hasNestedMutationOfVar(scope, argVar))) {
+                continue
+            }
             if (fnName === 'isfield' && sourceIndex != null) {
-                // `isfield(v, ...)` returns false on non-struct objects without throwing, so only treat
-                // it as positive struct provenance when used directly in an unnegated `if`/`elseif` guard.
                 const lineText = sourceIndex.lineText(ref.range.start.line)
                 const beforeCall = lineText.slice(0, ref.range.start.character)
-                if (!/^\s*(?:if|elseif)\b/.test(beforeCall) || /~\s*$/.test(beforeCall)) {
+                const afterCall = lineText.slice(ref.range.end.character)
+                // Only accept unnegated positive `if`/`elseif` guards without `||`/`|` or `== false`/`== 0`
+                if (
+                    !/^\s*(?:if|elseif)\b/.test(beforeCall) ||
+                    /~\s*$/.test(beforeCall) ||
+                    /(?:\|\||\||==\s*(?:false|0)\b)/.test(beforeCall) ||
+                    /(?:\|\||\||==\s*(?:false|0)\b)/.test(afterCall)
+                ) {
                     continue
                 }
+                const branchRanges: Range[] = []
+                for (const block of codeInfo.conditionalBlocks) {
+                    if (block.startKeywordRange.start.line === ref.range.start.line) {
+                        const branchEnd = block.middleKeywordRanges[0]?.start ?? block.endKeywordRange.start
+                        branchRanges.push(Range.create(block.startKeywordRange.start, branchEnd))
+                        continue
+                    }
+                    for (let m = 0; m < block.middleKeywordRanges.length; m++) {
+                        if (block.middleKeywordRanges[m].start.line === ref.range.start.line) {
+                            const branchEnd = block.middleKeywordRanges[m + 1]?.start ?? block.endKeywordRange.start
+                            branchRanges.push(Range.create(block.middleKeywordRanges[m].start, branchEnd))
+                        }
+                    }
+                }
+                if (branchRanges.length === 0 && codeInfo.conditionalBlocks.length === 0) {
+                    const scopeEndLine = scope instanceof MatlabFunctionScopeInfo
+                        ? Math.min(sourceIndex.lineCount - 1, scope.range.end.line)
+                        : sourceIndex.lineCount - 1
+                    const startLine = ref.range.start.line
+                    const headerStartCol = Math.max(0, lineText.search(/\S/))
+                    let depth = 0
+                    for (let l = startLine + 1; l <= scopeEndLine; l++) {
+                        const stripped = sourceIndex.lineText(l).replace(/%.*$/, '').trim()
+                        if (stripped.length === 0) continue
+                        if (depth === 0 && /^(?:else|elseif|end)\b/.test(stripped)) {
+                            branchRanges.push(Range.create(Position.create(startLine, headerStartCol), Position.create(l, 0)))
+                            break
+                        }
+                        if (/^(?:if|for|parfor|while|switch|try|spmd|function|arguments)\b/.test(stripped) && !/\bend\s*;?$/.test(stripped)) {
+                            depth++
+                        } else if (/^end\b/.test(stripped) && depth > 0) {
+                            depth--
+                        }
+                    }
+                }
+                if (branchRanges.length === 0) {
+                    continue
+                }
+                const varDefInBranch = (branchRange: Range): boolean => {
+                    const vInfo = scope.variables.get(argVar)
+                    return vInfo?.definitions.some(d => d.components.length === 1 && rangeContains(branchRange, d.range)) === true
+                }
+                for (const branchRange of branchRanges) {
+                    if (!varDefInBranch(branchRange)) {
+                        const list = guardedStructVarRanges.get(argVar) ?? []
+                        list.push(branchRange)
+                        guardedStructVarRanges.set(argVar, list)
+                    }
+                }
+                continue
             }
-            if (ref.firstArgIdName != null && ref.firstArgIdName.length > 0) {
-                knownStructVars.add(ref.firstArgIdName)
+            const argVarInfo = scope.variables.get(argVar)
+            const hasWholeReassign = argVarInfo?.definitions.some(d => d.components.length === 1 && isOwnedRange(d.range)) === true
+            if (
+                !hasWholeReassign &&
+                !isPositionInsideAnyConditional(ref.range.start, codeInfo.conditionalBlocks)
+            ) {
+                knownStructVars.add(argVar)
             }
         }
     }
 
-    return { handleTaintedVars, handleTaintedFields, knownStructVars }
+    return { handleTaintedVars, handleTaintedFields, knownStructVars, guardedStructVarRanges }
 }
 
 interface ArgumentsExtractedCall {
@@ -705,32 +816,8 @@ function extractArgumentsBlockCalls (
 
     const scanExprForCalls = (exprStart: number, exprEnd: number): void => {
         let i = exprStart
-        let inSingle = false
-        let inDouble = false
         while (i < exprEnd) {
             const ch = text[i]
-            if (inDouble) {
-                if (ch === '"') {
-                    if (i + 1 < exprEnd && text[i + 1] === '"') {
-                        i += 2
-                        continue
-                    }
-                    inDouble = false
-                }
-                i++
-                continue
-            }
-            if (inSingle) {
-                if (ch === '\'') {
-                    if (i + 1 < exprEnd && text[i + 1] === '\'') {
-                        i += 2
-                        continue
-                    }
-                    inSingle = false
-                }
-                i++
-                continue
-            }
             if (ch === '%') {
                 const nl = text.indexOf('\n', i)
                 if (nl < 0 || nl >= exprEnd) {
@@ -740,16 +827,11 @@ function extractArgumentsBlockCalls (
                 continue
             }
             if (ch === '"') {
-                inDouble = true
-                i++
+                i = Math.min(exprEnd, skipDoubleQuotedString(text, i))
                 continue
             }
-            if (ch === '\'') {
-                const prev = i > exprStart ? text[i - 1] : ''
-                if (!/[A-Za-z0-9_)\]}'.]/.test(prev)) {
-                    inSingle = true
-                }
-                i++
+            if (ch === '\'' && !isTransposeQuote(text, i)) {
+                i = Math.min(exprEnd, skipSingleQuotedCharVector(text, i))
                 continue
             }
             // Named function handle `@foo` / `@pkg.foo`
@@ -904,43 +986,14 @@ function extractArgumentsBlockCalls (
             let braceDepth = 0
             let parenDepth = 0
             let bracketDepth = 0
-            let inSingle = false
-            let inDouble = false
             while (stmtEnd < effectiveBlockEnd) {
                 const ch = text[stmtEnd]
-                if (inDouble) {
-                    if (ch === '"') {
-                        if (stmtEnd + 1 < effectiveBlockEnd && text[stmtEnd + 1] === '"') {
-                            stmtEnd += 2
-                            continue
-                        }
-                        inDouble = false
-                    }
-                    stmtEnd++
-                    continue
-                }
-                if (inSingle) {
-                    if (ch === '\'') {
-                        if (stmtEnd + 1 < effectiveBlockEnd && text[stmtEnd + 1] === '\'') {
-                            stmtEnd += 2
-                            continue
-                        }
-                        inSingle = false
-                    }
-                    stmtEnd++
-                    continue
-                }
                 if (ch === '"') {
-                    inDouble = true
-                    stmtEnd++
+                    stmtEnd = Math.min(effectiveBlockEnd, skipDoubleQuotedString(text, stmtEnd))
                     continue
                 }
-                if (ch === '\'') {
-                    const prev = stmtEnd > stmtStart ? text[stmtEnd - 1] : ''
-                    if (!/[A-Za-z0-9_)\]}'.]/.test(prev)) {
-                        inSingle = true
-                    }
-                    stmtEnd++
+                if (ch === '\'' && !isTransposeQuote(text, stmtEnd)) {
+                    stmtEnd = Math.min(effectiveBlockEnd, skipSingleQuotedCharVector(text, stmtEnd))
                     continue
                 }
                 if (text.startsWith('...', stmtEnd)) {
@@ -975,47 +1028,18 @@ function extractArgumentsBlockCalls (
             let p = stmtStart
             let dParen = 0
             let dBracket = 0
-            let inS = false
-            let inD = false
             let eqOffset = -1
             let braceOpen = -1
             let braceClose = -1
 
             while (p < stmtEnd) {
                 const ch = text[p]
-                if (inD) {
-                    if (ch === '"') {
-                        if (p + 1 < stmtEnd && text[p + 1] === '"') {
-                            p += 2
-                            continue
-                        }
-                        inD = false
-                    }
-                    p++
-                    continue
-                }
-                if (inS) {
-                    if (ch === '\'') {
-                        if (p + 1 < stmtEnd && text[p + 1] === '\'') {
-                            p += 2
-                            continue
-                        }
-                        inS = false
-                    }
-                    p++
-                    continue
-                }
                 if (ch === '"') {
-                    inD = true
-                    p++
+                    p = Math.min(stmtEnd, skipDoubleQuotedString(text, p))
                     continue
                 }
-                if (ch === '\'') {
-                    const prev = p > stmtStart ? text[p - 1] : ''
-                    if (!/[A-Za-z0-9_)\]}'.]/.test(prev)) {
-                        inS = true
-                    }
-                    p++
+                if (ch === '\'' && !isTransposeQuote(text, p)) {
+                    p = Math.min(stmtEnd, skipSingleQuotedCharVector(text, p))
                     continue
                 }
                 if (ch === '(') dParen++
@@ -1960,12 +1984,17 @@ export async function analyzeOutgoingCalls (
 
     // Compute variable provenance BEFORE Pass B so captured outer/local variables appearing
     // in `functionOrUnboundReferences` (e.g. inside nested/anonymous functions) share Pass C rules.
-    const { handleTaintedVars, handleTaintedFields, knownStructVars } = analyzeCallerVariableProvenance(
+    const { handleTaintedVars, handleTaintedFields, knownStructVars, guardedStructVarRanges } = analyzeCallerVariableProvenance(
         callerScope,
+        codeInfo,
         sourceIndex,
         isOwnedBodyRange,
         caller.parentFunctionScopes
     )
+    const isGuardedStructAt = (varName: string, pos: Position): boolean => {
+        const ranges = guardedStructVarRanges.get(varName)
+        return ranges?.some(r => isPositionWithinRange(pos, r)) === true
+    }
     const callerPersistentVars = callerScope instanceof MatlabFunctionScopeInfo && sourceIndex != null
         ? parsePersistentDeclarations(sourceIndex, callerScope)
         : new Set<string>()
@@ -2129,7 +2158,7 @@ export async function analyzeOutgoingCalls (
                     }
                     continue
                 }
-                if (isExplicitStructClass || knownStructVars.has(firstName)) {
+                if (isExplicitStructClass || knownStructVars.has(firstName) || isGuardedStructAt(firstName, callRange.start)) {
                     continue
                 }
                 if (hasParens) {
@@ -2215,6 +2244,9 @@ export async function analyzeOutgoingCalls (
             if (sourceIndex != null && isPrecededByQuestionOrDot(sourceIndex, classRef.range.start)) {
                 continue
             }
+            if (sourceIndex != null && isSuperclassDispatchClassRef(sourceIndex, classRef.range.start)) {
+                continue
+            }
             const isHandle = sourceIndex != null && isPrecededByAtSign(sourceIndex, classRef.range.start)
             const isCall = sourceIndex != null && isFollowedByOpenParen(sourceIndex, classRef.range.end)
             const isDottedStatic = sourceIndex != null && isFollowedByDot(sourceIndex, classRef.range.end)
@@ -2244,19 +2276,20 @@ export async function analyzeOutgoingCalls (
                 }
                 const lastMember = recoveredStatic.trailingComponents[recoveredStatic.trailingComponents.length - 1]
                 const fullRange = Range.create(classRef.range.start, lastMember.range.end)
-                const staticExpr = [classRef.name, ...recoveredStatic.trailingComponents.map(c => c.name)].join('.')
+                const staticExpr = (isHandle ? '@' : '') + [classRef.name, ...recoveredStatic.trailingComponents.map(c => c.name)].join('.')
+                const staticEdgeKind: OutgoingCallEdgeKind = isHandle ? 'function_handle' : 'direct_call'
                 const staticHasParens = isFollowedByOpenParen(sourceIndex, lastMember.range.end)
-                if (!isAssignmentLhs(sourceIndex, lastMember.range.end)) {
+                if (isHandle || !isAssignmentLhs(sourceIndex, lastMember.range.end)) {
                     markHandledPos(classRef.range.start)
                     const res = await session.resolveAtPosition(lastMember.range.start)
                     if (res.status === 'resolved') {
-                        recordLocalCalls(res.locations, fullRange, staticExpr, 'direct_call', false)
+                        recordLocalCalls(res.locations, fullRange, staticExpr, staticEdgeKind, false)
                     } else if (res.status === 'external' && res.externalTarget != null) {
                         if (!isNonCallableExternalKind(res.externalTarget.kind)) {
-                            recordResolutionOutcome(res, fullRange, staticExpr, 'direct_call', false)
+                            recordResolutionOutcome(res, fullRange, staticExpr, staticEdgeKind, false)
                         }
-                    } else if (staticHasParens) {
-                        recordResolutionOutcome(res, fullRange, staticExpr, 'direct_call', false)
+                    } else if (isHandle || staticHasParens) {
+                        recordResolutionOutcome(res, fullRange, staticExpr, staticEdgeKind, false)
                     }
                 }
                 const trailing = inspectTrailingChainedOrDynamicCall(sourceIndex, lastMember.range.end)
@@ -2470,7 +2503,7 @@ export async function analyzeOutgoingCalls (
                 continue
             }
 
-            if (isExplicitStructClass || knownStructVars.has(varName)) {
+            if (isExplicitStructClass || knownStructVars.has(varName) || isGuardedStructAt(varName, chainRange.start)) {
                 continue
             }
 

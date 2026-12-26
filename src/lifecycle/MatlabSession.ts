@@ -1,6 +1,6 @@
 // Copyright 2024-2026 The MathWorks, Inc.
 
-import { ChildProcess, execFile, ExecFileException } from 'child_process'
+import { ChildProcess, execFile, execFileSync, ExecFileException } from 'child_process'
 import Logger from '../logging/Logger'
 import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import NotificationService, { Notification } from '../notifications/NotificationService'
@@ -58,91 +58,103 @@ export async function launchNewMatlab (
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
     let environmentVariables: NodeJS.ProcessEnv = {}
-
-    // Trigger licensing workflows if required
-    const configuration = await ConfigurationManager.getConfiguration()
-    if (isCancelled?.() === true) {
-        throw new Error('MATLAB startup cancelled')
+    let sessionCreated = false
+    const trackSessionCreated = (session: MatlabSession): void => {
+        sessionCreated = true
+        onSessionCreated?.(session)
     }
-    if (configuration.signIn) {
-        const licensing = new Licensing()
-        await licensing.ready()
+
+    try {
+        // Trigger licensing workflows if required
+        const configuration = await ConfigurationManager.getConfiguration()
         if (isCancelled?.() === true) {
             throw new Error('MATLAB startup cancelled')
         }
-
-        if (!licensing.isLicensed()) {
-            const url = await startLicensingServer(staticFolderPath, matlabLifecycleManager)
+        if (configuration.signIn) {
+            const licensing = new Licensing()
+            await licensing.ready()
             if (isCancelled?.() === true) {
                 throw new Error('MATLAB startup cancelled')
             }
 
-            // If there's no cached licensing, start licensing server and send the url to the client
-            NotificationService.sendNotification(Notification.LicensingServerUrl, url)
-            NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
+            if (!licensing.isLicensed()) {
+                const url = await startLicensingServer(staticFolderPath, matlabLifecycleManager)
+                if (isCancelled?.() === true) {
+                    throw new Error('MATLAB startup cancelled')
+                }
 
-            return await new Promise<MatlabSession>((resolve, reject) => {
-                let settled = false
-                const cleanup = (): void => {
-                    matlabLifecycleManager.eventEmitter.removeListener('StartLicensedMatlab', onStartLicensed)
-                    matlabLifecycleManager.eventEmitter.removeListener('launchCancelled', onCancelled)
-                }
-                const onCancelled = (): void => {
-                    if (settled) return
-                    settled = true
-                    cleanup()
-                    reject(new Error('MATLAB startup cancelled'))
-                }
-                const onStartLicensed = (): void => {
-                    if (settled) return
-                    matlabLifecycleManager.eventEmitter.removeListener('StartLicensedMatlab', onStartLicensed)
-                    void (async () => {
-                        try {
-                            // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
-                            environmentVariables = await licensing.setupEnvironmentVariables()
-                            if (settled || isCancelled?.() === true) {
-                                onCancelled()
-                                return
-                            }
-                            const session = await startMatlabSession(environmentVariables, onSessionCreated)
-                            if (settled || isCancelled?.() === true) {
-                                void session.shutdownAndWait()
-                                onCancelled()
-                                return
-                            }
-                            settled = true
-                            cleanup()
-                            resolve(session)
-                        } catch (err: unknown) {
-                            if (!settled) {
+                // If there's no cached licensing, start licensing server and send the url to the client
+                NotificationService.sendNotification(Notification.LicensingServerUrl, url)
+                NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
+
+                return await new Promise<MatlabSession>((resolve, reject) => {
+                    let settled = false
+                    const cleanup = (): void => {
+                        matlabLifecycleManager.eventEmitter.removeListener('StartLicensedMatlab', onStartLicensed)
+                        matlabLifecycleManager.eventEmitter.removeListener('launchCancelled', onCancelled)
+                    }
+                    const onCancelled = (): void => {
+                        if (settled) return
+                        settled = true
+                        cleanup()
+                        reject(new Error('MATLAB startup cancelled'))
+                    }
+                    const onStartLicensed = (): void => {
+                        if (settled) return
+                        matlabLifecycleManager.eventEmitter.removeListener('StartLicensedMatlab', onStartLicensed)
+                        void (async () => {
+                            try {
+                                // Gather the environment variables specific to licensing and pass it on for MATLAB launch.
+                                environmentVariables = await licensing.setupEnvironmentVariables()
+                                if (settled || isCancelled?.() === true) {
+                                    onCancelled()
+                                    return
+                                }
+                                const session = await startMatlabSession(environmentVariables, trackSessionCreated)
+                                if (settled || isCancelled?.() === true) {
+                                    void session.shutdownAndWait(undefined, undefined, true)
+                                    onCancelled()
+                                    return
+                                }
                                 settled = true
                                 cleanup()
-                                reject(err)
+                                resolve(session)
+                            } catch (err: unknown) {
+                                if (!settled) {
+                                    settled = true
+                                    cleanup()
+                                    reject(err)
+                                }
                             }
-                        }
-                    })()
-                }
+                        })()
+                    }
+                    if (isCancelled?.() === true) {
+                        onCancelled()
+                        return
+                    }
+                    // Setup a onetime event listener for starting matlab session with licensing environment variables.
+                    // The 'StartLicensedMatlab' event will be fired by the licensing server after licensing is successful.
+                    matlabLifecycleManager.eventEmitter.once('StartLicensedMatlab', onStartLicensed)
+                    matlabLifecycleManager.eventEmitter.once('launchCancelled', onCancelled)
+                })
+            } else {
+                // Found cached licensing, so just marshal environment variables and pass it on for MATLAB launch.
+                NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
+                environmentVariables = await licensing.setupEnvironmentVariables()
                 if (isCancelled?.() === true) {
-                    onCancelled()
-                    return
+                    throw new Error('MATLAB startup cancelled')
                 }
-                // Setup a onetime event listener for starting matlab session with licensing environment variables.
-                // The 'StartLicensedMatlab' event will be fired by the licensing server after licensing is successful.
-                matlabLifecycleManager.eventEmitter.once('StartLicensedMatlab', onStartLicensed)
-                matlabLifecycleManager.eventEmitter.once('launchCancelled', onCancelled)
-            })
-        } else {
-            // Found cached licensing, so just marshal environment variables and pass it on for MATLAB launch.
-            NotificationService.sendNotification(Notification.LicensingData, licensing.getMinimalLicensingInfo())
-            environmentVariables = await licensing.setupEnvironmentVariables()
-            if (isCancelled?.() === true) {
-                throw new Error('MATLAB startup cancelled')
+                return await startMatlabSession(environmentVariables, trackSessionCreated)
             }
-            return await startMatlabSession(environmentVariables, onSessionCreated)
+        } else {
+            // Licensing workflows are not enabled, so start MATLAB as before.
+            return await startMatlabSession(environmentVariables, trackSessionCreated)
         }
-    } else {
-        // Licensing workflows are not enabled, so start MATLAB as before.
-        return await startMatlabSession(environmentVariables, onSessionCreated)
+    } catch (err) {
+        if (!sessionCreated && isCancelled?.() !== true) {
+            LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+        }
+        throw err
     }
 }
 
@@ -337,19 +349,37 @@ async function startMatlabSession (
  *
  * @returns The MATLAB session
  */
-export async function connectToMatlab (url: string): Promise<MatlabSession> {
+export async function connectToMatlab (
+    url: string,
+    onSessionCreated?: (session: MatlabSession) => void,
+    isCancelled?: () => boolean
+): Promise<MatlabSession> {
     LifecycleNotificationHelper.notifyConnectionStatusChange(ConnectionState.CONNECTING)
 
     const matlabSession = new RemoteMatlabSession()
+    onSessionCreated?.(matlabSession)
 
     try {
+        if (isCancelled?.() === true) {
+            matlabSession.shutdown(undefined, true)
+            throw new Error('MATLAB startup cancelled')
+        }
         const matlabConnection = await MatlabCommunicationManager.connectToExistingMatlab(url)
+        if (isCancelled?.() === true) {
+            matlabConnection.close()
+            matlabSession.shutdown(undefined, true)
+            throw new Error('MATLAB startup cancelled')
+        }
         matlabSession.initialize(matlabConnection)
 
         await matlabSession.startConnection()
+        if (isCancelled?.() === true) {
+            matlabSession.shutdown(undefined, true)
+            throw new Error('MATLAB startup cancelled')
+        }
         return matlabSession
     } catch (err) {
-        matlabSession.shutdown()
+        matlabSession.shutdown(undefined, isCancelled?.() === true)
         throw err
     }
 }
@@ -396,12 +426,12 @@ export default interface MatlabSession {
     /**
      * Terminates the session
      */
-    shutdown: () => void
+    shutdown: (shutdownMessage?: string, suppressStatusNotification?: boolean) => void
 
     /**
      * Terminates the session and waits (bounded by `timeoutMs`) for child processes to exit.
      */
-    shutdownAndWait: (timeoutMs?: number) => Promise<void>
+    shutdownAndWait: (timeoutMs?: number, shutdownMessage?: string, suppressStatusNotification?: boolean) => Promise<void>
 }
 
 let sessionIdCt = 1
@@ -429,10 +459,10 @@ abstract class AbstractMatlabSession implements MatlabSession {
 
     abstract startConnection (...args: unknown[]): Promise<void>
 
-    abstract shutdown (): void
+    abstract shutdown (shutdownMessage?: string, suppressStatusNotification?: boolean): void
 
-    async shutdownAndWait (_timeoutMs?: number): Promise<void> {
-        this.shutdown()
+    async shutdownAndWait (_timeoutMs?: number, shutdownMessage?: string, suppressStatusNotification?: boolean): Promise<void> {
+        this.shutdown(shutdownMessage, suppressStatusNotification)
     }
 
     protected notifyConnectionStatusChange (status: ConnectionState): void {
@@ -535,12 +565,12 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         return await this.matlabConnection.initialize(port, certFile)
     }
 
-    shutdown (shutdownMessage?: string): void {
-        this.markDisconnectedAndCloseConnection(shutdownMessage)
+    shutdown (shutdownMessage?: string, suppressStatusNotification: boolean = false): void {
+        this.markDisconnectedAndCloseConnection(shutdownMessage, suppressStatusNotification)
         this.terminateTrackedProcessesSync()
     }
 
-    private markDisconnectedAndCloseConnection (shutdownMessage?: string): void {
+    private markDisconnectedAndCloseConnection (shutdownMessage?: string, suppressStatusNotification: boolean = false): void {
         if (!this.isValid) {
             return
         }
@@ -548,10 +578,12 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         Logger.log(`Shutting down MATLAB session ${this.sessionId}`)
 
         // Report shutdown (best-effort; notification failures must never prevent terminating MATLAB)
-        try {
-            this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
-        } catch {
-            // Client connection may already be closed or uninitialized
+        if (!suppressStatusNotification) {
+            try {
+                this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+            } catch {
+                // Client connection may already be closed or uninitialized
+            }
         }
         try {
             reportTelemetryAction(Actions.ShutdownMatlab, shutdownMessage)
@@ -564,26 +596,46 @@ export class LocalMatlabSession extends AbstractMatlabSession {
     }
 
     private terminateTrackedProcessesSync (): void {
-        if (os.platform() === 'win32' && this.matlabPid != null) {
-            // Need to kill MATLAB's child process which is launched on Windows
-            try {
-                process.kill(this.matlabPid, 'SIGTERM')
-            } catch {
-                Logger.warn('Unable to kill MATLAB child process - child process already killed')
+        if (os.platform() === 'win32') {
+            // Kill full Windows process tree first so matlab.exe launcher does not orphan MATLAB.exe
+            // before initmatlabls.m writes matlabPid (or orphan CEF/helper child processes post-connect).
+            for (const pid of this.getTrackedAlivePids()) {
+                try {
+                    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+                        windowsHide: true,
+                        timeout: 2000,
+                        stdio: 'ignore'
+                    })
+                } catch {
+                    // Best-effort process tree termination; fall through to direct SIGTERM fallback
+                }
+            }
+            if (this.matlabPid != null && isProcessAlive(this.matlabPid)) {
+                try {
+                    process.kill(this.matlabPid, 'SIGTERM')
+                } catch {
+                    Logger.warn('Unable to kill MATLAB child process - child process already killed')
+                }
             }
         }
         try {
-            this.matlabProcess?.kill('SIGTERM')
+            if (!this.processExited) {
+                this.matlabProcess?.kill('SIGTERM')
+            }
         } catch {
             Logger.warn('Unable to kill MATLAB process - process already killed')
         }
     }
 
-    async shutdownAndWait (timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS, shutdownMessage?: string): Promise<void> {
+    async shutdownAndWait (
+        timeoutMs: number = DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        shutdownMessage?: string,
+        suppressStatusNotification: boolean = false
+    ): Promise<void> {
         if (this.shutdownPromise != null) {
             return await this.shutdownPromise
         }
-        const promise = this.performShutdownAndWait(timeoutMs, shutdownMessage)
+        const promise = this.performShutdownAndWait(timeoutMs, shutdownMessage, suppressStatusNotification)
         this.shutdownPromise = promise
         try {
             await promise
@@ -650,11 +702,15 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         })
     }
 
-    private async performShutdownAndWait (timeoutMs: number, shutdownMessage?: string): Promise<void> {
+    private async performShutdownAndWait (
+        timeoutMs: number,
+        shutdownMessage?: string,
+        suppressStatusNotification: boolean = false
+    ): Promise<void> {
         const totalBudgetMs = Math.max(0, timeoutMs)
         const overallDeadline = Date.now() + totalBudgetMs
 
-        this.markDisconnectedAndCloseConnection(shutdownMessage)
+        this.markDisconnectedAndCloseConnection(shutdownMessage, suppressStatusNotification)
 
         if (os.platform() === 'win32') {
             // On Windows, TerminateProcess (process.kill SIGTERM) kills only a single PID and detaches child
@@ -732,17 +788,19 @@ class RemoteMatlabSession extends AbstractMatlabSession {
         return await this.matlabConnection?.initialize()
     }
 
-    shutdown (shutdownMessage?: string): void {
+    shutdown (shutdownMessage?: string, suppressStatusNotification: boolean = false): void {
         if (!this.isValid) {
             // Don't attempt to shut down more than once
             return
         }
 
         // Report shutdown (best-effort; notification failures must never prevent terminating MATLAB)
-        try {
-            this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
-        } catch {
-            // Client connection may already be closed or uninitialized
+        if (!suppressStatusNotification) {
+            try {
+                this.notifyConnectionStatusChange(ConnectionState.DISCONNECTED)
+            } catch {
+                // Client connection may already be closed or uninitialized
+            }
         }
         try {
             reportTelemetryAction(Actions.ShutdownMatlab, shutdownMessage)

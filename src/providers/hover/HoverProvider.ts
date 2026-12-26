@@ -16,6 +16,8 @@ import {
     formatResolvedHover
 } from './MatlabHoverFormatter'
 import { ExternalHelpProvider } from './MvmExternalHelpProvider'
+import { findOpenDocumentByUri } from '../../indexing/MatlabSourceRecovery'
+import { hasUtf8Bom, lspPositionToAnalysisPosition } from '../../utils/PositionUtils'
 
 export interface HoverProviderDependencies {
     readonly matlabLifecycleManager: MatlabLifecycleManager
@@ -51,8 +53,17 @@ export default class HoverProvider {
                 return null
             }
 
+            const openDoc = findOpenDocumentByUri(documentManager, params.textDocument.uri)
+            const analysisPos = lspPositionToAnalysisPosition(params.position, hasUtf8Bom(openDoc))
+            if (analysisPos == null) {
+                return null
+            }
+            const normalizedParams: HoverParams = analysisPos === params.position
+                ? params
+                : { ...params, position: analysisPos }
+
             const defResult = await this.deps.navigationSupportProvider.resolveDefinitionForHover(
-                params,
+                normalizedParams,
                 documentManager
             )
             if (defResult == null) {
@@ -66,7 +77,7 @@ export default class HoverProvider {
             if (defResult.status === 'not_found') {
                 const fallbackMd = formatNotFoundFallbackHover(
                     params.textDocument.uri,
-                    params.position,
+                    analysisPos,
                     this.deps.fileInfoIndex
                 )
                 if (fallbackMd == null) {

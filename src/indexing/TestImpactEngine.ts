@@ -317,6 +317,14 @@ async function runSingleTestImpactAttempt (
     const preparedSeeds = await guard.prepareAllSources()
     const preparedBySourceId = new Map(preparedSeeds.map(p => [p.sourceId, p]))
 
+    // Flush open documents BEFORE ensureWorkspaceIndexed so workspace reconciliation sees
+    // current open versions without triggering spurious partial/ConsistencyInvalidatedError churn.
+    if (typeof deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
+        await deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+    } else if (typeof deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
+        await deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
+    }
+
     const timeoutMs = resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
     let wsState: WorkspaceIndexState
     try {
@@ -376,10 +384,9 @@ async function runSingleTestImpactAttempt (
         }
     }
 
+    // Re-check any open documents edited while ensureWorkspaceIndexed was in flight
     if (typeof deps.documentIndexer.ensureAllOpenDocumentsParsed === 'function') {
         await deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
-    } else if (typeof deps.documentIndexer.ensureAllOpenDocumentsIndexed === 'function') {
-        await deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
     }
 
     let pathEpoch: number

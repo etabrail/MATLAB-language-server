@@ -77,6 +77,7 @@ const DYNAMIC_CONTROL_OR_PATH_BUILTINS = new Set([
     'runtests',
     'import',
     'clear',
+    'clearvars',
     'load',
     'cd',
     'builtin'
@@ -730,7 +731,7 @@ function matlabFullfile (parts: readonly string[]): string {
     return path.join(...nonEmpty)
 }
 
-function isPositionInsideAnyConditional (pos: Position, conditionalBlocks: readonly ConditionalBlockInfo[]): boolean {
+export function isPositionInsideAnyConditional (pos: Position, conditionalBlocks: readonly ConditionalBlockInfo[]): boolean {
     for (const block of conditionalBlocks) {
         if (isPositionWithinRange(pos, block.range)) {
             return true
@@ -1341,7 +1342,46 @@ export function isTestPathRestore (source: SourceIndex, context: PurePathEvalCon
     if (restore == null || scope.inputArgs.size !== 1 || !scope.inputArgs.has(restore[1])) return false
     const saved = restore[2]
     const defs = scope.variables.get(saved)?.definitions
-    if (defs?.length !== 1 || scope.inputArgs.has(saved) || scope.globals.has(saved)) return false
+    if (
+        defs?.length !== 1 ||
+        scope.inputArgs.has(saved) ||
+        scope.outputArgs.has(saved) ||
+        scope.globals.has(saved) ||
+        parsePersistentDeclarations(source, scope).has(saved)
+    ) {
+        return false
+    }
+    // Check nested functions for mutations of `saved` or dynamic workspace taint (`eval`/`load`/`assignin`/etc.)
+    const hasNestedMutationOrTaint = (fnScope: MatlabFunctionScopeInfo, isRoot: boolean): boolean => {
+        for (const taintName of ['eval', 'evalin', 'evalc', 'assignin', 'load', 'clear', 'clearvars', 'run']) {
+            if (fnScope.functionOrUnboundReferences.has(taintName)) {
+                return true
+            }
+        }
+        if (!isRoot) {
+            if (
+                fnScope.inputArgs.has(saved) ||
+                fnScope.outputArgs.has(saved) ||
+                fnScope.globals.has(saved) ||
+                parsePersistentDeclarations(source, fnScope).has(saved)
+            ) {
+                return false
+            }
+            if ((fnScope.variables.get(saved)?.definitions.length ?? 0) > 0) {
+                return true
+            }
+        }
+        for (const nestedInfo of fnScope.functionScopes.values()) {
+            const nestedScope = nestedInfo.functionScopeInfo
+            if (nestedScope != null && hasNestedMutationOrTaint(nestedScope, false)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (hasNestedMutationOrTaint(scope, true)) {
+        return false
+    }
     const pos = defs[0].range.start
     return pos.line < n && new RegExp('^' + saved + '\\s*=\\s*path\\s*;$').test(lines[pos.line].trim()) &&
         !isPositionInsideAnyConditional(pos, context.codeInfo.conditionalBlocks) &&
@@ -1375,10 +1415,14 @@ function capturedArgument (value: string): boolean {
     })
 }
 
-export function capturedDirectCall (expression: string, target: string): string | null {
+export function capturedDirectCall (expression: string, target: string | ReadonlySet<string>): string | null {
     const single = /^evalc\(\s*'((?:[^'\r\n]|'')*)'\s*\)$/.exec(expression.replace(/\.\.\.[ \t]*\r?\n/g, ' '))
     const body = single == null ? capturedCode(expression) : single[1].replace(/''/g, "'")
-    if (body == null || body.match(/[A-Za-z]\w*/g)?.some(word => word.toLowerCase() === target.toLowerCase()) === true) return null
+    if (body == null) return null
+    const guardNamesLower = typeof target === 'string'
+        ? new Set([target.toLowerCase()])
+        : new Set(Array.from(target, name => name.toLowerCase()))
+    if (body.match(/[A-Za-z]\w*/g)?.some(word => guardNamesLower.has(word.toLowerCase())) === true) return null
 
     const direct = /^\s*([A-Za-z]\w*(?:\.[A-Za-z]\w*)+)\s*(?=\()/.exec(body)
     if (direct != null) {
@@ -1773,7 +1817,7 @@ export function analyzeFileDynamicDispatch (
             return true
         }
         if (DYNAMIC_CONTROL_OR_PATH_BUILTINS.has(targetName)) {
-            if (ctx.scope instanceof MatlabGlobalScopeInfo && (targetName === 'clear' || targetName === 'load' || targetName === 'run')) {
+            if (ctx.scope instanceof MatlabGlobalScopeInfo && (targetName === 'clear' || targetName === 'clearvars' || targetName === 'load' || targetName === 'run')) {
                 hasGlobalScriptClearOrLoad = true
             }
             if (targetName === 'cd') {
@@ -1878,8 +1922,8 @@ export function analyzeFileDynamicDispatch (
                     continue
                 }
 
-                if (fnName === 'clear' || fnName === 'load' || fnName === 'save') {
-                    if (ctx.scope instanceof MatlabGlobalScopeInfo && (fnName === 'clear' || fnName === 'load')) {
+                if (fnName === 'clear' || fnName === 'clearvars' || fnName === 'load' || fnName === 'save') {
+                    if (ctx.scope instanceof MatlabGlobalScopeInfo && (fnName === 'clear' || fnName === 'clearvars' || fnName === 'load')) {
                         hasGlobalScriptClearOrLoad = true
                     }
                     if (fnName === 'load' && !isCallAssignedToLhs(text, refStartOffset)) {

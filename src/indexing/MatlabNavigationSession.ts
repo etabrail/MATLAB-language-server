@@ -1768,6 +1768,10 @@ export default class MatlabNavigationSession {
 
         const { canonicalUri } = await guard.prepare()
 
+        // Flush open documents before the workspace barrier so open versions and @Class siblings
+        // settle before workspace reconciliation captures mutationEpoch.
+        await this.deps.documentIndexer.ensureAllOpenDocumentsIndexed(documentManager.all())
+
         // Await single-flight workspace indexing barrier
         const timeoutMs = resolveWorkspaceIndexTimeoutMs(this.deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
         let wsState: WorkspaceIndexState

@@ -346,7 +346,8 @@ export class FieldCallAnalysis {
                 ? new Map()
                 : classifyBoundPersistentVars(scope, {
                     isAlwaysThrowExpr: expr => this.isThrowExpr(scope, expr, true),
-                    isEmptyGuard: expr => expr.kind === 'call' && expr.calleeName === 'isempty' && !this.isBuiltinShadowedInWorkspace(scope, 'isempty')
+                    isEmptyGuard: expr => expr.kind === 'call' && expr.calleeName === 'isempty' && !this.isBuiltinShadowedInWorkspace(scope, 'isempty'),
+                    hasSelfWorkspaceMutation: this.selfWorkspaceMutationScopes.has(scope.scopeKey)
                 })
             bound.set(scope.scopeKey, {
                 ...scope,
@@ -807,10 +808,11 @@ export class FieldCallAnalysis {
             let allPathsThrow = false
             try {
                 const initialAssigned = new Set<string>()
-                for (const param of sc.inputParams) {
-                    if (param != null) {
-                        initialAssigned.add(param)
-                    }
+                if (sc.hasVarargin) {
+                    initialAssigned.add('varargin')
+                }
+                for (const nv of sc.nameValueParams) {
+                    initialAssigned.add(nv.paramName)
                 }
                 if (sc.isConstructor && sc.outputParams.length > 0 && sc.outputParams[0] != null) {
                     initialAssigned.add(sc.outputParams[0])
@@ -851,7 +853,15 @@ export class FieldCallAnalysis {
         }
         if (expr.kind === 'composite') {
             if (expr.transpose === true) {
-                return expr.subExprs.length !== 1 || this.mayThrowExprSelf(sc, expr.subExprs[0])
+                if (expr.subExprs.length !== 1) return true
+                const sub = expr.subExprs[0]
+                if (sub.kind === 'literal') {
+                    return sub.handleName != null || (sub.scalarType !== 'numeric_or_logical' && sub.scalarType !== 'string')
+                }
+                if (sub.kind === 'composite' && sub.matrixShape != null) {
+                    return this.mayThrowExprSelf(sc, sub)
+                }
+                return true
             }
             if (expr.integerRange != null) {
                 return false

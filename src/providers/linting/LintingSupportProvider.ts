@@ -86,6 +86,7 @@ class LintingSupportProvider {
     private readonly _lintTasks = new Map<string, Promise<void>>()
     private readonly _changeGenerations = new Map<string, number>()
     private readonly _pushGenerations = new Map<string, number>()
+    private _disconnectEpoch = 0
 
     constructor (private readonly matlabLifecycleManager: MatlabLifecycleManager, private readonly mvm: MVM) {}
 
@@ -117,6 +118,7 @@ class LintingSupportProvider {
         for (const timer of this._pendingFilesToLint.values()) {
             clearTimeout(timer)
         }
+        this._disconnectEpoch += 1
         this._pendingFilesToLint.clear()
         this._lintTasks.clear()
         for (const uri of trackedUris) {
@@ -231,9 +233,17 @@ class LintingSupportProvider {
         const expectedVersion = textDocument.version
         const code = textDocument.getText()
         const startChangeGeneration = this.getChangeGeneration(uri)
+        const startDisconnectEpoch = this._disconnectEpoch
         this.clearTimerForDocumentUri(uri)
 
         const assertDocumentFresh = (): void => {
+            if (this._disconnectEpoch !== startDisconnectEpoch) {
+                throw new ResponseError(
+                    LSPErrorCodes.ServerCancelled,
+                    `MATLAB disconnected while computing diagnostics: ${uri}`,
+                    { retriggerRequest: true }
+                )
+            }
             const currentDocument = documentManager.get(uri)
             if (
                 currentDocument == null ||

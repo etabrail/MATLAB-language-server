@@ -24,9 +24,15 @@ class FoldingSupportProvider {
             return null
         }
 
-        const code = docToFold.getText()
+        const initialVersion = docToFold.version
+        const rawCode = docToFold.getText()
+        const code = rawCode.startsWith('\uFEFF') ? rawCode.slice(1) : rawCode
 
         const frArray = await this.getFoldingRangesFromMatlab(code)
+
+        if (documentManager.get(params.textDocument.uri) !== docToFold || docToFold.version !== initialVersion) {
+            return []
+        }
 
         const foldingRanges = this.processFoldingRanges(frArray)
 
@@ -56,7 +62,8 @@ class FoldingSupportProvider {
                 return []
             }
 
-            return parse(response.result[0]) as number[]
+            const parsed = parse(response.result[0])
+            return Array.isArray(parsed) ? parsed : []
         } catch (err) {
             Logger.error('Error caught while retrieving folding ranges:')
             Logger.error(err as string)
@@ -72,9 +79,17 @@ class FoldingSupportProvider {
      */
     private processFoldingRanges (frArray: number[]): FoldingRange[] {
         const fRangeArray: FoldingRange[] = []
+        if (!Array.isArray(frArray)) {
+            return fRangeArray
+        }
 
-        for (let i = 0; i < frArray.length; i = i + 2) {
-            const fRange = FoldingRange.create(frArray[i] - 1, frArray[i + 1] - 1)
+        for (let i = 0; i + 1 < frArray.length; i = i + 2) {
+            const start = frArray[i]
+            const end = frArray[i + 1]
+            if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) {
+                continue
+            }
+            const fRange = FoldingRange.create(start - 1, end - 1)
             fRangeArray.push(fRange)
         }
 

@@ -1235,7 +1235,7 @@ function findVarSourcedRefsOrDefsHelper (
                 break
             }
 
-            if ((currentScope.variables.get(firstComponentName)?.definitions.length ?? 0) > 0) {
+            if (currentScope.variables.has(firstComponentName)) {
                 sweepSourceScope = currentScope
             }
         }

@@ -14,15 +14,24 @@ function result = discoverTests(paths, mode)
 
     % Copyright 2026 The MathWorks, Inc.
 
+    [prevWarnMsg, prevWarnId] = lastwarn;
+    restoreWarn = onCleanup(@() lastwarn(prevWarnMsg, prevWarnId)); %#ok<NASGU>
+
     try
         lastwarn('');
         suites = cell(1, numel(paths));
+        discoveryErrors = {};
         for i = 1:numel(paths)
-            if strcmp(mode, 'folder')
-                suites{i} = matlab.unittest.TestSuite.fromFolder(paths{i}, ...
-                    'IncludingSubfolders', true);
-            else
-                suites{i} = matlab.unittest.TestSuite.fromFile(paths{i});
+            try
+                if strcmp(mode, 'folder')
+                    suites{i} = matlab.unittest.TestSuite.fromFolder(paths{i}, ...
+                        'IncludingSubfolders', true);
+                else
+                    suites{i} = matlab.unittest.TestSuite.fromFile(paths{i});
+                end
+            catch ME
+                suites{i} = matlab.unittest.TestSuite.empty;
+                discoveryErrors{end + 1} = char(ME.message); %#ok<AGROW>
             end
         end
         suite = [suites{:}];
@@ -72,7 +81,11 @@ function result = discoverTests(paths, mode)
         result.procedureNames = procedureNames;
         result.testParentNames = testParentNames;
         result.parameterizations = parameterizations;
-        result.error = '';
+        if isempty(discoveryErrors)
+            result.error = '';
+        else
+            result.error = strjoin(discoveryErrors, newline);
+        end
         result.warning = warnMsg;
     catch ME
         result.names = {};

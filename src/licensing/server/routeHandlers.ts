@@ -69,6 +69,7 @@ export async function getEnvConfig (req: Request, res: Response): Promise<void> 
 export async function getStatus (req: Request, res: Response): Promise<void> {
     try {
         const licensing = new Licensing();
+        await licensing.ready();
         const includeSensitiveDetails = !config.MWI_ENABLE_TOKEN_AUTH || tokenAuth.isRequestAuthentic(req);
         res.send(await createStatusResponse(licensing, includeSensitiveDetails));
     } catch (err) {
@@ -100,6 +101,7 @@ export async function setLicensingInfo (req: Request, res: Response): Promise<vo
             return;
         }
         const licensing = new Licensing();
+        await licensing.ready();
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const jsonData = req.body as any;
 
@@ -139,6 +141,7 @@ export async function setLicensingInfo (req: Request, res: Response): Promise<vo
 export async function deleteLicensingInfo (_req: Request, res: Response): Promise<void> {
     try {
         const licensing = new Licensing();
+        await licensing.ready();
         await licensing.unsetLicensing();
 
         res.send(await createStatusResponse(licensing, true));
@@ -161,6 +164,7 @@ export async function updateEntitlement (req: Request, res: Response): Promise<v
             return;
         }
         const licensing = new Licensing();
+        await licensing.ready();
         const entitlementId = req.body.entitlement_id;
 
         await licensing.updateUserSelectedEntitlementInfo(entitlementId);

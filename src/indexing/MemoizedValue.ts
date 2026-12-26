@@ -60,6 +60,14 @@ export class MemoizedValue {
     }
 
     registerClients (scope: Scope, writer: Scope, access: MemoAccess): void {
+        if (
+            this.facts.isScopeOpenToIndirectCalls(scope.scopeKey) ||
+            this.facts.isScopeOpenToIndirectCalls(writer.scopeKey) ||
+            scope.hasSelfWorkspaceMutation ||
+            writer.hasSelfWorkspaceMutation
+        ) {
+            return
+        }
         const actions = (caller: Scope, call: FieldCallExpr): readonly string[] | undefined => {
             const target = this.calls.getBound(caller, call.calleeName)
             if (access.selector == null) return target === writer ? [access.write] : target === scope ? [access.read] : []
@@ -71,8 +79,19 @@ export class MemoizedValue {
         const readers = new Set<Scope>()
         let open = false
         for (const caller of this.calls.boundScopes.values()) {
+            if (caller.hasSelfWorkspaceMutation) {
+                open = true
+                break
+            }
             const inspect = (expr: FieldExpr): boolean => {
                 if (expr.kind === 'call') {
+                    const lowerCallee = expr.calleeName.toLowerCase()
+                    if (
+                        (lowerCallee === 'feval' || lowerCallee === 'cellfun' || lowerCallee === 'arrayfun' || lowerCallee === 'structfun') &&
+                        !this.calls.isBuiltinShadowedInWorkspace(caller, lowerCallee)
+                    ) {
+                        open = true
+                    }
                     const action = actions(caller, expr)
                     if (action == null) open = true
                     else if (action.includes(access.write)) {

@@ -9,7 +9,7 @@ import * as os from 'os'
 import path from 'path'
 import MVM, { IMVM, MatlabMVMConnectionState } from '../mvm/impl/MVM'
 import parse from '../mvm/MdaParser'
-import { normalizeFileSystemPath } from '../utils/CanonicalUriUtils'
+import { isPathWithinFolder, normalizeFileSystemPath } from '../utils/CanonicalUriUtils'
 
 class StaleConnectionError extends Error {
     constructor () {
@@ -610,7 +610,7 @@ export default class PathSynchronizer {
                 return ''
             }
             const parsed = parse(response.result?.[0])
-            return typeof parsed === 'string' ? parsed : ''
+            return typeof parsed === 'string' && parsed.trim().length > 0 ? normalizeFileSystemPath(parsed.trim()) : ''
         } catch (err) {
             Logger.error('Error caught while getting MATLAB\'s working directory:')
             Logger.error(String(err))
@@ -657,10 +657,9 @@ export default class PathSynchronizer {
     }
 
     private isCwdInPaths (folderPaths: string[], cwd: string): boolean {
-        if (os.platform() === 'win32') {
-            return folderPaths.some(folderPath => folderPath.toLowerCase() === cwd.toLowerCase())
-        } else {
-            return folderPaths.includes(cwd)
+        if (cwd.length === 0) {
+            return false
         }
+        return folderPaths.some(folderPath => isPathWithinFolder(cwd, folderPath))
     }
 }

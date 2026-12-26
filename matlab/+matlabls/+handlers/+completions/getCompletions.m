@@ -8,19 +8,23 @@ function completionsData = getCompletions(code, fileName, cursorPosition)
         error('MATLAB:vscode:invalidFileExtension', 'The provided file must have a .m extension to process completions.');
     end
 
-    completionResultsStr = matlabls.internal.getCompletionsData(code, fileName, cursorPosition);
-    completionsData = filterCompletionResults(completionResultsStr);
+    completionResults = matlabls.internal.getCompletions(code, fileName, cursorPosition);
+    completionsData = filterCompletionResults(completionResults);
 end
 
-function compResultsStruct = filterCompletionResults (completionResultsStr)
-    completionResults = jsondecode(completionResultsStr);
+function compResultsStruct = filterCompletionResults (completionResults)
+    if ischar(completionResults) || isstring(completionResults)
+        completionResults = jsondecode(char(completionResults));
+    end
 
     compResultsStruct = struct;
     propsToKeep = ["widgetData", "widgetType", "signatures"];
 
-    for prop = propsToKeep
-        if isfield(completionResults, prop)
-            compResultsStruct.(prop) = completionResults.(prop);
+    if isstruct(completionResults)
+        for prop = propsToKeep
+            if isfield(completionResults, prop)
+                compResultsStruct.(prop) = completionResults.(prop);
+            end
         end
     end
 end

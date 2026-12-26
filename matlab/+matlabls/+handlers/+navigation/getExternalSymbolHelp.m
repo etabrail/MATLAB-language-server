@@ -177,7 +177,7 @@ function fsPath = extractFilesystemPathFromWhich (whichOut)
     end
     lowerOut = lower(whichOut);
     if startsWith(lowerOut, 'built-in') || endsWith(lowerOut, ' not found.') || contains(lowerOut, ' is a variable')
-        parenOpen = find(whichOut == '(', 1, 'last');
+        parenOpen = find(whichOut == '(', 1, 'first');
         parenClose = find(whichOut == ')', 1, 'last');
         if ~isempty(parenOpen) && ~isempty(parenClose) && parenClose > parenOpen + 1
             candidate = strtrim(whichOut(parenOpen + 1:parenClose - 1));

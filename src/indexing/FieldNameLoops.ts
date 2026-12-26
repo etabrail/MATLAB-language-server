@@ -122,7 +122,7 @@ export class FieldNameLoops {
                     if (list != null && source != null) {
                         const changes = new Set<string>()
                         collectWrittenVarsInStmts(stmt.body, changes)
-                        if (!changes.has(stmt.loopVar)) {
+                        if (isTrackableLocalVar(scope, stmt.loopVar) && !changes.has(stmt.loopVar)) {
                             this.bind(scope, source.expr, source.owner, list, stmt.loopVar, stmt.body)
                             const peer = lists.get(peers.get(list) ?? '')
                             if (peer != null) this.bind(scope, peer.expr, peer.owner, list, stmt.loopVar, stmt.body)
@@ -164,7 +164,7 @@ export class FieldNameLoops {
             const written = new Set<string>()
             collectWrittenVarsInStmts([stmt], written)
             for (const key of written) aliases.delete(key)
-            if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && indexedKey(stmt.rhs)) aliases.add(stmt.lhs.name)
+            if (stmt.kind === 'assign' && stmt.lhs.kind === 'var' && isTrackableLocalVar(scope, stmt.lhs.name) && indexedKey(stmt.rhs)) aliases.add(stmt.lhs.name)
         }
     }
 

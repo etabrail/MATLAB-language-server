@@ -54,6 +54,12 @@ import {
 } from '../../indexing/CrossFileReferenceEngine'
 import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
+    hasUtf8Bom,
+    lspPositionToAnalysisPosition,
+    shiftLineZeroRangeForBom,
+    shiftWorkspaceEditForOpenBom
+} from '../../utils/PositionUtils'
+import {
     extractAccessorPropertySuffixRange,
     findOpenDocumentByUri,
     getScopeUri,
@@ -152,10 +158,16 @@ class RenameSymbolProvider {
             return null
         }
 
+        const hasBom = hasUtf8Bom(textDocument)
+        const analysisPosition = lspPositionToAnalysisPosition(params.position, hasBom)
+        if (analysisPosition == null) {
+            return null
+        }
+
         await this.documentIndexer.ensureDocumentIndexIsUpdated(textDocument)
 
         const selectedIdentifierComponent: NamedRange | null = findSelectedIdentifierComponent(
-            textDocument.uri, params.position, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
+            textDocument.uri, analysisPosition, this.fileInfoIndex, documentManager, RequestType.RenameSymbol
         )
         if (selectedIdentifierComponent == null) {
             return null
@@ -185,7 +197,7 @@ class RenameSymbolProvider {
             inheritNestedImports: renameEnvInfo.isR2019bOrLater
         }
 
-        const target = await resolveTargetDescriptor(canonicalUri, params.position, refDeps)
+        const target = await resolveTargetDescriptor(canonicalUri, analysisPosition, refDeps)
         if (target.kind === 'none' || target.kind === 'unsupported') {
             return null
         }
@@ -251,7 +263,10 @@ class RenameSymbolProvider {
             }
         }
 
-        return { range: selectedIdentifierComponent.range, placeholder: selectedIdentifierComponent.name }
+        return {
+            range: shiftLineZeroRangeForBom(selectedIdentifierComponent.range, hasBom),
+            placeholder: selectedIdentifierComponent.name
+        }
     }
 
     /** Standard editor rename returns an edit without registering a mutation plan. */
@@ -296,6 +311,12 @@ class RenameSymbolProvider {
 
         verifyTarget()
 
+        const hasBom = hasUtf8Bom(textDocument)
+        const analysisPosition = lspPositionToAnalysisPosition(params.position, hasBom)
+        if (analysisPosition == null) {
+            throw new ResponseError(ErrorCodes.InvalidRequest, 'Cannot rename at the leading UTF-8 BOM position.')
+        }
+
         if (params.newName.trim().length === 0) {
             throw new ResponseError(ErrorCodes.InvalidRequest, 'New symbol name must be a non-empty string.')
         }
@@ -310,7 +331,7 @@ class RenameSymbolProvider {
                     fileInfoIndex: this.fileInfoIndex,
                     documentIndexer: this.documentIndexer,
                     matlabLifecycleManager: this.matlabLifecycleManager
-                }, documentManager, toCanonicalFileUri(textDocument.uri), params.position, 'rename')
+                }, documentManager, toCanonicalFileUri(textDocument.uri), analysisPosition, 'rename')
                 if (analysis.outcome === 'refused') {
                     throw new ResponseError(ErrorCodes.InvalidRequest, analysis.reason)
                 }
@@ -338,7 +359,7 @@ class RenameSymbolProvider {
                 'Renaming this MATLAB symbol requires file or folder rename support in workspace.workspaceEdit.resourceOperations.'
             )
         }
-        return planned.workspaceEdit
+        return shiftWorkspaceEditForOpenBom(planned.workspaceEdit, documentManager)
     }
 
     async planRename (analysis: MutationAnalysis, newName: string): Promise<RenameDraft | RenameRefusal> {

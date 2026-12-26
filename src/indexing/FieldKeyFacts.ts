@@ -482,7 +482,7 @@ export class FieldKeyFacts {
                         expr.indexExprs.length === 1 && expr.indexExprs[0].kind === 'literal') {
                         const keys = slots.get(expr.indexExprs[0].numericValue ?? 0)
                         if (keys != null) names = [...keys]
-                    } else if (counter != null && expr.indexKind === 'brace' &&
+                    } else if (counter != null && isTrackableLocalVar(sc, counter) && expr.indexKind === 'brace' &&
                         expr.base.kind === 'var' && expr.trailingSegments.length === 0 && expr.indexExprs.length === 1 &&
                         expr.indexExprs[0].kind === 'var' && expr.indexExprs[0].name === counter) {
                         const choices = literalNames(locals.get(expr.base.name))
@@ -519,7 +519,8 @@ export class FieldKeyFacts {
                         const bodyWrites = new Set<string>()
                         collectWrittenVarsInStmts(nested, bodyWrites)
                         const loopVar = stmt.loopKind === 'for' ? stmt.loopVar : undefined
-                        const names = loopVar != null && !bodyWrites.has(loopVar) && input?.kind === 'cell_literal' && input.dimensions?.rows === 1
+                        const trackableLoopVar = loopVar != null && isTrackableLocalVar(sc, loopVar)
+                        const names = trackableLoopVar && !bodyWrites.has(loopVar) && input?.kind === 'cell_literal' && input.dimensions?.rows === 1
                             ? literalNames(input)
                             : undefined
                         const inner = new Map(locals)
@@ -527,11 +528,11 @@ export class FieldKeyFacts {
                         if (loopVar != null) {
                             innerLoopIters.delete(loopVar)
                         }
-                        if (loopVar != null && input?.kind === 'dotted_access' && !bodyWrites.has(loopVar)) {
+                        if (trackableLoopVar && input?.kind === 'dotted_access' && !bodyWrites.has(loopVar)) {
                             inner.set(loopVar, input)
                             innerLoopIters.add(loopVar)
                         }
-                        visitBlock(nested, inner, snapshot(), innerLoopIters, nestedMutation, loopVar, names)
+                        visitBlock(nested, inner, snapshot(), innerLoopIters, nestedMutation, trackableLoopVar ? loopVar : undefined, names)
                         return false
                     },
                     includeStructMergeFallback: false

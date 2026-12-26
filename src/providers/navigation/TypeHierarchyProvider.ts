@@ -46,7 +46,12 @@ import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
-import { isPositionWithinRange } from '../../utils/PositionUtils'
+import {
+    hasUtf8Bom,
+    isPositionWithinRange,
+    lspPositionToAnalysisPosition,
+    shiftTypeHierarchyItemsForOpenBom
+} from '../../utils/PositionUtils'
 import PathResolver from './PathResolver'
 
 const MAX_SNAPSHOT_ATTEMPTS = 2
@@ -382,6 +387,11 @@ class TypeHierarchyProvider {
             return null
         }
 
+        const analysisPosition = lspPositionToAnalysisPosition(params.position, hasUtf8Bom(textDocument))
+        if (analysisPosition == null) {
+            return null
+        }
+
         const config: Settings = await ConfigurationManager.getConfiguration()
         if (!config.indexWorkspace) {
             return null
@@ -413,20 +423,20 @@ class TypeHierarchyProvider {
 
             // 1. Cursor directly on the classdef declaration identifier, `classdef` keyword, or constructor declaration
             if (classdefInfo != null) {
-                const onDeclName = isPositionWithinRange(params.position, classdefInfo.declarationNameId.range)
+                const onDeclName = isPositionWithinRange(analysisPosition, classdefInfo.declarationNameId.range)
                 const onClassdefKeyword =
-                    params.position.line === classdefInfo.range.start.line &&
-                    params.position.character >= classdefInfo.range.start.character &&
-                    params.position.character <= classdefInfo.range.start.character + 'classdef'.length
+                    analysisPosition.line === classdefInfo.range.start.line &&
+                    analysisPosition.character >= classdefInfo.range.start.character &&
+                    analysisPosition.character <= classdefInfo.range.start.character + 'classdef'.length
                 if (onDeclName || onClassdefKeyword) {
                     const clsNode = hierarchy.getWorkspaceClass(targetKey)
-                    return clsNode != null ? [makeTypeHierarchyItem(clsNode)] : null
+                    return clsNode != null ? shiftTypeHierarchyItemsForOpenBom([makeTypeHierarchyItem(clsNode)], documentManager) : null
                 }
 
                 // 2. Cursor on a superclass reference in `classdef Foo < Base1 & pkg.Base2`
                 for (const base of classdefInfo.baseClasses) {
-                    if (isPositionWithinRange(params.position, base.range)) {
-                        const imports = resolveEnclosingScopeImports(codeInfo, sourceIndex, params.position, inheritNestedImports)
+                    if (isPositionWithinRange(analysisPosition, base.range)) {
+                        const imports = resolveEnclosingScopeImports(codeInfo, sourceIndex, analysisPosition, inheritNestedImports)
                         const resolved = await resolveClassByName(base.name, canonicalUri, imports, {
                             fileInfoIndex: this.deps.fileInfoIndex,
                             pathResolver: this.deps.pathResolver,
@@ -438,7 +448,7 @@ class TypeHierarchyProvider {
                         })
                         if (resolved.kind === 'workspace_class') {
                             const clsNode = hierarchy.getWorkspaceClass(resolved.canonicalKey)
-                            return clsNode != null ? [makeTypeHierarchyItem(clsNode)] : null
+                            return clsNode != null ? shiftTypeHierarchyItemsForOpenBom([makeTypeHierarchyItem(clsNode)], documentManager) : null
                         }
                         return null
                     }
@@ -460,11 +470,11 @@ class TypeHierarchyProvider {
                         fnScope != null &&
                         declRange != null &&
                         canonicalFileKey(getScopeUri(fnScope)) === targetKey &&
-                        isPositionWithinRange(params.position, declRange)
+                        isPositionWithinRange(analysisPosition, declRange)
                     ) {
                         const assocKey = canonicalFileKey(assocClassdef.parentScope.codeInfo.uri)
                         const clsNode = hierarchy.getWorkspaceClass(assocKey)
-                        return clsNode != null ? [makeTypeHierarchyItem(clsNode)] : null
+                        return clsNode != null ? shiftTypeHierarchyItemsForOpenBom([makeTypeHierarchyItem(clsNode)], documentManager) : null
                     }
                 }
             }
@@ -473,13 +483,13 @@ class TypeHierarchyProvider {
             if (sourceIndex == null) {
                 return null
             }
-            const extracted = extractDottedNameCoveringPosition(sourceIndex, params.position)
+            const extracted = extractDottedNameCoveringPosition(sourceIndex, analysisPosition)
             if (extracted == null) {
                 return null
             }
-            const enclosingCtx = resolveEnclosingScopeContext(codeInfo, sourceIndex, params.position, inheritNestedImports)
+            const enclosingCtx = resolveEnclosingScopeContext(codeInfo, sourceIndex, analysisPosition, inheritNestedImports)
             const leadName = extracted.name.split('.')[0]
-            if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, params.position, extracted.startOffset, inheritNestedImports)) {
+            if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, analysisPosition, extracted.startOffset, inheritNestedImports)) {
                 return null
             }
             // MATLAB metaclass operator `?pkg.Cls` ignores local `import` directives.
@@ -500,7 +510,7 @@ class TypeHierarchyProvider {
             })
             if (resolved.kind === 'workspace_class') {
                 const clsNode = hierarchy.getWorkspaceClass(resolved.canonicalKey)
-                return clsNode != null ? [makeTypeHierarchyItem(clsNode)] : null
+                return clsNode != null ? shiftTypeHierarchyItemsForOpenBom([makeTypeHierarchyItem(clsNode)], documentManager) : null
             }
             return null
         }, targetKey)
@@ -527,7 +537,10 @@ class TypeHierarchyProvider {
         }
 
         return await this.runWithConsistentHierarchy(documentManager, config, ({ hierarchy }) => {
-            return hierarchy.getLegalDirectSuperclasses(classKey).map(makeTypeHierarchyItem)
+            return shiftTypeHierarchyItemsForOpenBom(
+                hierarchy.getLegalDirectSuperclasses(classKey).map(makeTypeHierarchyItem),
+                documentManager
+            )
         })
     }
 
@@ -552,7 +565,10 @@ class TypeHierarchyProvider {
         }
 
         return await this.runWithConsistentHierarchy(documentManager, config, ({ hierarchy }) => {
-            return hierarchy.getLegalDirectSubclasses(classKey).map(makeTypeHierarchyItem)
+            return shiftTypeHierarchyItemsForOpenBom(
+                hierarchy.getLegalDirectSubclasses(classKey).map(makeTypeHierarchyItem),
+                documentManager
+            )
         })
     }
 

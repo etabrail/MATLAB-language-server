@@ -9,6 +9,7 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
+    ConditionalBlockInfo,
     FileIndexEntry,
     Identifier,
     MatlabClassdefInfo,
@@ -38,7 +39,7 @@ import {
     skipHorizontalWhitespaceAndContinuations,
     SourceIndex
 } from './MatlabSourceRecovery'
-import { BUILTIN_PRIMITIVE_TYPES, DYNAMIC_EXECUTION_BUILTINS, getPrimaryArgumentsOutputType, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
+import { BUILTIN_PRIMITIVE_TYPES, DYNAMIC_EXECUTION_BUILTINS, getPrimaryArgumentsOutputType, isPositionInsideAnyConditional, parseArgumentsBlockTypes } from './DynamicDispatchAnalyzer'
 import PathResolver from '../providers/navigation/PathResolver'
 import { ExpressionFileResolution, isRegularFilePath, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
@@ -249,13 +250,18 @@ export function getOwnOrInheritedVariableScope (
             break
         }
         const parentScope = ctx.parentFunctionScopes[i]
+        const parentHasPersistent = sourceIndex != null && parsePersistentDeclarations(sourceIndex, parentScope).has(varName)
         if (
             parentScope.variables.has(varName) ||
             parentScope.inputArgs.has(varName) ||
             parentScope.outputArgs.has(varName) ||
-            parentScope.globals.has(varName)
+            parentScope.globals.has(varName) ||
+            parentHasPersistent
         ) {
             owner = parentScope
+            if (parentHasPersistent) {
+                break
+            }
         }
     }
     return owner
@@ -347,7 +353,8 @@ export function extractSingleAssignmentConstructorExpr (
     varName: string,
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     sourceIndex: SourceIndex | null,
-    parentFunctionScopes: readonly MatlabFunctionScopeInfo[] = []
+    parentFunctionScopes: readonly MatlabFunctionScopeInfo[] = [],
+    conditionalBlocks: readonly ConditionalBlockInfo[] = []
 ): { expr: string, sitePosition: Position, isNonObjectCallArgs: boolean } | null {
     if (sourceIndex == null) {
         return null
@@ -388,6 +395,13 @@ export function extractSingleAssignmentConstructorExpr (
     }
 
     const singleDef = rootDefs[0]
+    if (
+        conditionalBlocks.length > 0 &&
+        varInfo.definitions.some(def => def.components.length > 1) &&
+        isPositionInsideAnyConditional(singleDef.range.start, conditionalBlocks)
+    ) {
+        return null
+    }
     const text = sourceIndex.text
     const defStart = sourceIndex.positionToOffset(singleDef.range.start)
     const defEnd = sourceIndex.positionToOffset(singleDef.range.end)
@@ -1183,7 +1197,13 @@ export async function resolveStaticReceiverClass (
         }
     }
 
-    const ctorAssign = extractSingleAssignmentConstructorExpr(varName, ownerScope, sourceIndex, ownerCtx.parentFunctionScopes)
+    const ctorAssign = extractSingleAssignmentConstructorExpr(
+        varName,
+        ownerScope,
+        sourceIndex,
+        ownerCtx.parentFunctionScopes,
+        codeInfo.conditionalBlocks
+    )
     if (ctorAssign != null) {
         return await resolveMonomorphicCallReturnClass(
             ctorAssign.expr,
