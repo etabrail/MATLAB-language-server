@@ -1,6 +1,7 @@
 # This workflow will do a clean installation of node dependencies, cache/restore them, build the source code and run tests across different versions of node
 # For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-nodejs
 
+# The tests on macOS are in macos.yml
 name: Build and Test
 
 on:
@@ -25,7 +26,7 @@ jobs:
       matrix:
         node-version: [26.x]
         # See supported Node.js release schedule at https://nodejs.org/en/about/releases/
-        os: [windows-latest, ubuntu-latest, macos-15-intel]
+        os: [windows-latest, ubuntu-latest]
     steps:
     - name: Checkout
       uses: actions/checkout@v4
@@ -73,13 +74,6 @@ jobs:
       matrix:
         matlab-version: [R2021b, R2022a, R2022b, R2023a, R2023b, R2024a, latest]
         os: [windows-latest, ubuntu-latest]
-        # macOS runners are scarce, so only the oldest and the newest release are tested there.
-        # MATLAB supports Intel Macs up to R2025b, and Apple silicon runners are the scarcest.
-        include:
-        - matlab-version: R2021b
-          os: macos-15-intel
-        - matlab-version: latest
-          os: macos-15
     steps:
     - name: Checkout
       uses: actions/checkout@v4
