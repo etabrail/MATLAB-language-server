@@ -1163,7 +1163,12 @@ export async function resolveStaticReceiverClass (
             }
         }
 
-        if (sourceIndex != null && !hasScopeDynamicTaint(ownerScope)) {
+        if (
+            sourceIndex != null &&
+            !hasScopeDynamicTaint(ownerScope) &&
+            !hasNestedMutationOfVar(ownerScope, varName) &&
+            !hasRootBodyAssignment(varName, ownerScope, sourceIndex)
+        ) {
             const argTypes = parseArgumentsBlockTypes(sourceIndex, ownerScope)
             const declaredType = argTypes.get(varName)
             if (declaredType != null) {

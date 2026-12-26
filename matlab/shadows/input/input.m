@@ -3,6 +3,10 @@ function out = input(varargin)
 
     % Copyright 2026 The MathWorks, Inc.
 
-    matlabls.internal.CommunicationManager.publish('/matlabls/events/input', struct('promptString', varargin{1}));
+    promptString = '';
+    if nargin >= 1
+        promptString = varargin{1};
+    end
+    matlabls.internal.CommunicationManager.publish('/matlabls/events/input', struct('promptString', promptString));
     out = builtin('input', varargin{:});
 end

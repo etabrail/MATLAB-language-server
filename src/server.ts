@@ -422,14 +422,13 @@ export async function startServer (): Promise<void> {
 
         const configuration = await ConfigurationManager.getConfiguration()
 
-        // If "signIn" setting is checked, setup notification listeners for it.
+        // If "signIn" setting is checked, configure installPath before initializing licensing so
+        // MATLAB version detection during cached-license verification uses the configured path.
         if (configuration.signIn) {
-            await setupLicensingNotificationListenersAndUpdateClient(matlabLifecycleManager)
-
-            // If installPath setting is not empty, update installPath in licensing config required for its workflows.
             if (configuration.installPath !== '') {
                 setInstallPath(configuration.installPath)
             }
+            await setupLicensingNotificationListenersAndUpdateClient(matlabLifecycleManager)
         }
 
         if (ClientCapabilitiesManager.hasDidChangeWatchedFilesDynamicRegistration()) {

@@ -522,7 +522,7 @@ class FileInfoIndex {
                         continue
                     }
                     const memberEntry = this.entriesByKey.get(memberKey)
-                    if (this.isRetainableClassMember(memberEntry)) {
+                    if (this.isRetainableClassMember(memberEntry, contribution)) {
                         candidateContributions.set(memberKey, contribution)
                     }
                 }
@@ -595,7 +595,7 @@ class FileInfoIndex {
             for (const [memberKey, parsed] of nextCodeInfos.entries()) {
                 const memberEntry = this.entriesByKey.get(memberKey)
                 const contribution = candidateContributions.get(memberKey)
-                if (memberEntry != null && contribution != null && (this.isRetainableClassMember(memberEntry) || memberKey === canonicalKey)) {
+                if (memberEntry != null && contribution != null && (this.isRetainableClassMember(memberEntry, contribution) || memberKey === canonicalKey)) {
                     if (memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
                         memberEntry.rawByteSha256 = contribution.rawByteSha256
                     }
@@ -807,7 +807,7 @@ class FileInfoIndex {
                     continue
                 }
                 const memberEntry = this.entriesByKey.get(memberKey)
-                if (memberEntry != null && memberEntry.status === 'ok') {
+                if (this.isRetainableClassMember(memberEntry, contribution)) {
                     candidateContributions.set(memberKey, contribution)
                 }
             }
@@ -1031,10 +1031,17 @@ class FileInfoIndex {
         return false
     }
 
-    private isRetainableClassMember (memberEntry: FileIndexEntry | undefined): boolean {
+    private isRetainableClassMember (
+        memberEntry: FileIndexEntry | undefined,
+        contribution: ClassFileContribution
+    ): boolean {
         return memberEntry != null && (
             memberEntry.status === 'ok' ||
-            (memberEntry.status === 'error' && memberEntry.errorInfo === INVALID_CLASSDEF_REASON)
+            (
+                memberEntry.status === 'error' &&
+                memberEntry.errorInfo === INVALID_CLASSDEF_REASON &&
+                memberEntry.generation === contribution.generation
+            )
         )
     }
 
@@ -1055,7 +1062,7 @@ class FileInfoIndex {
                 continue
             }
             const memberEntry = this.entriesByKey.get(existingKey)
-            if (this.isRetainableClassMember(memberEntry)) {
+            if (this.isRetainableClassMember(memberEntry, contribution)) {
                 candidateContributions.set(existingKey, contribution)
             }
         }
@@ -1110,7 +1117,7 @@ class FileInfoIndex {
         const filteredContributions = new Map<string, ClassFileContribution>()
         for (const [memberKey, contribution] of candidateContributions.entries()) {
             const memberEntry = this.entriesByKey.get(memberKey)
-            if (this.isRetainableClassMember(memberEntry)) {
+            if (this.isRetainableClassMember(memberEntry, contribution)) {
                 filteredContributions.set(memberKey, contribution)
             }
         }
@@ -1151,7 +1158,7 @@ class FileInfoIndex {
         for (const [memberKey, parsed] of nextCodeInfos.entries()) {
             const memberEntry = this.entriesByKey.get(memberKey)
             const contribution = filteredContributions.get(memberKey)
-            if (memberEntry != null && contribution != null && this.isRetainableClassMember(memberEntry)) {
+            if (memberEntry != null && contribution != null && this.isRetainableClassMember(memberEntry, contribution)) {
                 if (memberEntry.generation === contribution.generation && memberEntry.rawByteSha256 == null) {
                     memberEntry.rawByteSha256 = contribution.rawByteSha256
                 }

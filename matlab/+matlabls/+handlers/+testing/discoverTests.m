@@ -90,11 +90,20 @@ function suite = discoverNamespacedTests(paths)
     % the given paths, adding each file directly since fromFolder skips them
     % on releases before R2022a.
     suite = matlab.unittest.Test.empty(1, 0);
+    seen = containers.Map('KeyType', 'char', 'ValueType', 'logical');
     for i = 1:numel(paths)
-        nsFiles = dir(fullfile(paths{i}, '**', '+*', '*.m'));
+        nsFiles = dir(fullfile(paths{i}, '**', '+*', '**', '*.m'));
         for j = 1:numel(nsFiles)
             file = fullfile(nsFiles(j).folder, nsFiles(j).name);
-            suite = [suite, matlab.unittest.TestSuite.fromFile(file)]; %#ok<AGROW>
+            if isKey(seen, file)
+                continue;
+            end
+            seen(file) = true;
+            try
+                suite = [suite, matlab.unittest.TestSuite.fromFile(file)]; %#ok<AGROW>
+            catch
+                % Skip unparseable or non-test files inside namespace folders
+            end
         end
     end
 end

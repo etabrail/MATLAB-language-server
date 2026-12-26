@@ -59,6 +59,8 @@ export interface ExternalClassMetadata {
     readonly abstractProperties: readonly string[]
     readonly methods: readonly ExternalMethodMetadata[]
     readonly properties: readonly ExternalPropertyMetadata[]
+    readonly events?: readonly string[]
+    readonly enumerations?: readonly string[]
 }
 
 export type ExternalClassMetadataResult =
@@ -332,6 +334,16 @@ function parseRawExternalMetadata (rawObj: unknown, requestedName: string): Exte
         })
     }
 
+    const events = rec.events == null ? [] : parseStrictStringArray(rec.events)
+    const enumerations = rec.enumerations == null ? [] : parseStrictStringArray(rec.enumerations)
+    if (events == null || enumerations == null) {
+        return {
+            status: 'error',
+            className: requestedName,
+            message: `Malformed external class events/enumerations payload for "${requestedName}".`
+        }
+    }
+
     return {
         status: 'ok',
         metadata: {
@@ -344,7 +356,9 @@ function parseRawExternalMetadata (rawObj: unknown, requestedName: string): Exte
             abstractMethods,
             abstractProperties,
             methods,
-            properties
+            properties,
+            events,
+            enumerations
         }
     }
 }

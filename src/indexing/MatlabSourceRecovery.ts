@@ -226,13 +226,20 @@ export class SourceIndex {
         while (idx >= 0 && isHorizontalSpace(this.text[idx])) {
             idx -= 1
         }
+        let atIdx: number | null = null
         if (idx >= 0 && this.text[idx] === '@') {
-            return idx
+            atIdx = idx
+        } else if (idx >= 0 && (this.text[idx] === '\n' || this.text[idx] === '\r')) {
+            atIdx = findContinuationPrecedingAtSignOffset(this.text, targetOffset, idx + 1)
         }
-        if (idx < 0 || (this.text[idx] !== '\n' && this.text[idx] !== '\r')) {
+        if (atIdx == null) {
             return null
         }
-        return findContinuationPrecedingAtSignOffset(this.text, targetOffset, idx + 1)
+        // Superclass method dispatch (`method@SuperClass`) has an identifier directly preceding `@`.
+        if (atIdx > 0 && isIdentifierCont(this.text[atIdx - 1])) {
+            return null
+        }
+        return atIdx
     }
 
     /**
@@ -262,6 +269,19 @@ function isIdentifierCont (ch: string | undefined): boolean {
     return ch != null && IDENT_CONT_RE.test(ch)
 }
 
+const NON_TRANSPOSE_PRECEDING_KEYWORDS = new Set([
+    'case',
+    'else',
+    'elseif',
+    'for',
+    'if',
+    'otherwise',
+    'parfor',
+    'return',
+    'switch',
+    'while'
+])
+
 /**
  * Checks whether a single quote at `offset` is a MATLAB transpose operator rather
  * than the start of a single-quoted character vector.
@@ -271,7 +291,18 @@ export function isTransposeQuote (text: string, offset: number): boolean {
         return false
     }
     const prev = text[offset - 1]
-    return isIdentifierCont(prev) || prev === ')' || prev === ']' || prev === '}' || prev === '.' || prev === '\'' || prev === '"'
+    if (isIdentifierCont(prev)) {
+        let start = offset - 1
+        while (start > 0 && isIdentifierCont(text[start - 1])) {
+            start -= 1
+        }
+        const token = text.slice(start, offset)
+        if (NON_TRANSPOSE_PRECEDING_KEYWORDS.has(token) && (start === 0 || text[start - 1] !== '.')) {
+            return false
+        }
+        return true
+    }
+    return prev === ')' || prev === ']' || prev === '}' || prev === '.' || prev === '\'' || prev === '"'
 }
 
 /**

@@ -270,6 +270,17 @@ export default class MatlabDebugAdaptor {
             });
         });
 
+        this._debugServices.on(DebugServices.Events.BreakpointsCleared, () => {
+            const cleared = this._matlabBreakpoints;
+            this._matlabBreakpoints = [];
+
+            for (const breakpoint of cleared) {
+                this._breakpointChangeListeners.forEach((listener) => {
+                    listener(BreakpointChangeType.REMOVE, breakpoint);
+                });
+            }
+        });
+
         this._debugServices.on(DebugServices.Events.DBEnter, async () => {
             const oldValue = this._isCurrentlyDebugging;
             this._isCurrentlyDebugging = true;
@@ -1002,6 +1013,7 @@ export default class MatlabDebugAdaptor {
 
         if (cachePromise === undefined) {
             cachePromise = createResolvablePromise<string>();
+            cachePromise.catch(() => {});
             this._canonicalizedPathCache.set(path, cachePromise);
 
             let canonicalizeResult: MatlabData | MVMError;
@@ -1009,7 +1021,9 @@ export default class MatlabDebugAdaptor {
                 canonicalizeResult = await this._mvm.feval('builtin', 1, ['_canonicalizepath', path]);
             } catch (e) {
                 cachePromise.reject();
-                this._canonicalizedPathCache.delete(path);
+                if (this._canonicalizedPathCache.get(path) === cachePromise) {
+                    this._canonicalizedPathCache.delete(path);
+                }
                 return await cachePromise;
             }
 

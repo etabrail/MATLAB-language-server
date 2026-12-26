@@ -59,6 +59,14 @@ export function callbackTable (scope: BoundScopeFieldIR, index: number): number 
 export function onlyCallbackRows (scope: BoundScopeFieldIR, table: number, callback: number, primitive: boolean[]): boolean {
     const name = scope.inputParams[table]
     const handle = scope.inputParams[callback]
+    if (
+        name == null ||
+        handle == null ||
+        scope.hasSelfWorkspaceMutation ||
+        scope.hasCallerWorkspaceMutation ||
+        scope.nestedSharedVars.has(name) ||
+        scope.nestedSharedVars.has(handle)
+    ) return false
     let row: string | undefined
     let slice: FieldExpr | undefined
     const find = (block: readonly FieldStmt[]): boolean => block.some(stmt => {
@@ -70,7 +78,7 @@ export function onlyCallbackRows (scope: BoundScopeFieldIR, table: number, callb
         }
         return someFieldStmtChild(stmt, { onExpr: () => false, onBlock: find, includeStructMergeFallback: false })
     })
-    if (find(scope.statements) || row == null || scope.outputParams.includes(row) || scope.outputParams.includes(name)) return false
+    if (find(scope.statements) || row == null || scope.outputParams.includes(row) || scope.outputParams.includes(name) || scope.nestedSharedVars.has(row)) return false
     const inspect = (expr: FieldExpr): boolean => {
         if (expr === slice) return false
         if (expr.kind === 'var') return expr.name === name || expr.name === row

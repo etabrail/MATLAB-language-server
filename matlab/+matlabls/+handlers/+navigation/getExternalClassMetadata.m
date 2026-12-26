@@ -80,6 +80,24 @@ function result = getExternalClassMetadata (className)
             );
         end
 
+        eventsOut = {};
+        if isprop(mc, 'EventList')
+            eventList = mc.EventList;
+            eventsOut = cell(1, numel(eventList));
+            for k = 1:numel(eventList)
+                eventsOut{k} = char(eventList(k).Name);
+            end
+        end
+
+        enumsOut = {};
+        if isprop(mc, 'EnumerationMemberList')
+            enumList = mc.EnumerationMemberList;
+            enumsOut = cell(1, numel(enumList));
+            for k = 1:numel(enumList)
+                enumsOut{k} = char(enumList(k).Name);
+            end
+        end
+
         restrictsSub = false;
         if isprop(mc, 'RestrictsSubclassing')
             restrictsSub = logical(mc.RestrictsSubclassing);
@@ -96,7 +114,9 @@ function result = getExternalClassMetadata (className)
             'abstractMethods', {unique(abstractMethods, 'stable')}, ...
             'abstractProperties', {unique(abstractProps, 'stable')}, ...
             'methods', {methodsOut}, ...
-            'properties', {propsOut} ...
+            'properties', {propsOut}, ...
+            'events', {unique(eventsOut, 'stable')}, ...
+            'enumerations', {unique(enumsOut, 'stable')} ...
         );
     catch ME
         result = struct( ...

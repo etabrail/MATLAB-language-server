@@ -431,6 +431,13 @@ function evaluateClassGuards (
                     `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with external superclass property "${extAnc.qualifiedName}.${newName}".`
                 )
             }
+            if (meta.events?.includes(newName) === true || meta.enumerations?.includes(newName) === true) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Renaming class "${classNode.qualifiedName}" to "${newName}" causes its constructor to collide with external superclass member "${extAnc.qualifiedName}.${newName}".`
+                )
+            }
         }
     }
 
@@ -630,6 +637,13 @@ function evaluateMethodGuards (
                     `Method "${checkName}" collides with external base-class property "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
+            if (meta.events?.includes(checkName) === true || meta.enumerations?.includes(checkName) === true) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Method "${checkName}" collides with external base-class member "${extAnc.qualifiedName}.${checkName}".`
+                )
+            }
         }
 
         for (const wsAnc of ancestors.workspaceAncestors) {
@@ -803,7 +817,9 @@ function evaluateMethodGuards (
                         sibMeta.methods.some(m => m.name === newName && !isExternalMethodStrictlyPrivate(m)) ||
                         sibMeta.properties.some(p => p.name === newName && !isExternalPropertyStrictlyPrivate(p)) ||
                         sibMeta.abstractMethods.includes(newName) ||
-                        sibMeta.abstractProperties.includes(newName)
+                        sibMeta.abstractProperties.includes(newName) ||
+                        sibMeta.events?.includes(newName) === true ||
+                        sibMeta.enumerations?.includes(newName) === true
                     ) {
                         return block(
                             'unsupported',
@@ -933,6 +949,13 @@ function evaluatePropertyGuards (
                     'unsupported',
                     'external_base_method',
                     `Property "${checkName}" collides with external base-class method "${extAnc.qualifiedName}.${checkName}".`
+                )
+            }
+            if (meta.events?.includes(checkName) === true || meta.enumerations?.includes(checkName) === true) {
+                return block(
+                    'unsupported',
+                    'superclass_member_collision',
+                    `Property "${checkName}" collides with external base-class member "${extAnc.qualifiedName}.${checkName}".`
                 )
             }
         }
@@ -1080,7 +1103,9 @@ function evaluatePropertyGuards (
                     sibMeta.methods.some(m => m.name === newName && !isExternalMethodStrictlyPrivate(m)) ||
                     sibMeta.properties.some(p => p.name === newName && !isExternalPropertyStrictlyPrivate(p)) ||
                     sibMeta.abstractMethods.includes(newName) ||
-                    sibMeta.abstractProperties.includes(newName)
+                    sibMeta.abstractProperties.includes(newName) ||
+                    sibMeta.events?.includes(newName) === true ||
+                    sibMeta.enumerations?.includes(newName) === true
                 ) {
                     return block(
                         'unsupported',

@@ -136,6 +136,8 @@ export class FieldCallSelection {
         if ('originalCall' in expr && expr.originalCall != null) {
             const calleeName = expr.originalCall.calleeName
             if (
+                scope.localVarNames.has(calleeName) ||
+                boundLambdaParams.has(calleeName) ||
                 this.binding.get(scope, calleeName) !== 'external' ||
                 this.binding.isBuiltinShadowedInWorkspace(scope, calleeName)
             ) {

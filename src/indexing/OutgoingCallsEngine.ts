@@ -247,7 +247,11 @@ function isPrecededByAtSign (sourceIndex: SourceIndex, startPos: Position): bool
     while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) {
         i--
     }
-    return i >= 0 && text[i] === '@'
+    if (i < 0 || text[i] !== '@') {
+        return false
+    }
+    // Superclass method dispatch (`method@SuperClass`) has an identifier directly preceding `@`.
+    return !(i > 0 && /[A-Za-z0-9_]/.test(text[i - 1]))
 }
 
 function isPrecededByQuestionOrDot (sourceIndex: SourceIndex, startPos: Position): boolean {

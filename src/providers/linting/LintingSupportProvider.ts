@@ -407,10 +407,13 @@ class LintingSupportProvider {
         }
 
         try {
+            const rawText = textDocument.getText()
+            const hasBom = rawText.startsWith('\uFEFF')
+            const codeForMatlab = hasBom ? rawText.slice(1) : rawText
             const response = await this.mvm.feval(
                 'matlabls.handlers.linting.getSuppressionEdits',
                 1,
-                [textDocument.getText(), id, range.start.line + 1, shouldSuppressThroughoutFile]
+                [codeForMatlab, id, range.start.line + 1, shouldSuppressThroughoutFile]
             )
 
             if (!this.isSuppressionTargetFresh(uri, textDocument.version, targetVersion, targetChangeGeneration, range, id)) {
@@ -424,7 +427,22 @@ class LintingSupportProvider {
                 return
             }
 
-            const edits = parse(response.result[0]) as TextEdit[]
+            const rawEdits = parse(response.result[0]) as TextEdit[]
+            const edits = hasBom
+                ? rawEdits.map(edit => ({
+                    ...edit,
+                    range: Range.create(
+                        Position.create(
+                            edit.range.start.line,
+                            edit.range.start.line === 0 ? edit.range.start.character + 1 : edit.range.start.character
+                        ),
+                        Position.create(
+                            edit.range.end.line,
+                            edit.range.end.line === 0 ? edit.range.end.character + 1 : edit.range.end.character
+                        )
+                    )
+                }))
+                : rawEdits
 
             const wsEdit: WorkspaceEdit = {
                 changes: {

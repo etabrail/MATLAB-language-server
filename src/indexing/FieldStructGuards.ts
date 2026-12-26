@@ -68,15 +68,23 @@ export class FieldStructGuards {
 
     private inspect (caller: Scope, call: Call, active: Set<Scope>): Fact[] {
         const fn = this.calls.getBound(caller, call.calleeName)
+        const mayExpandArg = (arg: FieldExpr): boolean => {
+            if (arg.kind !== 'indexed_access') return false
+            if (arg.indexKind === 'brace') return true
+            if (arg.indexKind === 'paren' && arg.trailingSegments.length > 0) return true
+            return arg.trailingSegments.some(seg => seg.kind === 'index' && seg.indexKind === 'brace')
+        }
         if (typeof fn !== 'object' || fn.hasSelfWorkspaceMutation || fn.hasCallerWorkspaceMutation || fn.outputParams.length > 0 ||
-            active.has(fn) || active.size >= 8 || call.args.some(arg => arg.kind === 'indexed_access' && arg.indexKind === 'brace')) return []
+            active.has(fn) || active.size >= 8 || call.args.some(mayExpandArg)) return []
         const seen = new Set(active).add(fn)
-        const written = new Set<string>()
+        const written = new Set<string>(fn.nestedMutatedVars)
         collectWrittenVarsInStmts(fn.statements, written)
         const facts: Fact[] = []
         const aliases = new Map<string, Fact>()
-        const arg = (name: string): FieldExpr | undefined =>
-            !written.has(name) && isTrackableLocalVar(fn, name) ? call.args[fn.inputParams.indexOf(name)] : undefined
+        const arg = (name: string): FieldExpr | undefined => {
+            const idx = fn.inputParams.indexOf(name)
+            return idx >= 0 && !written.has(name) && isTrackableLocalVar(fn, name) ? call.args[idx] : undefined
+        }
         const builtin = (name: string): boolean =>
             this.calls.getBound(fn, name) === 'external' && !this.calls.isBuiltinShadowedInWorkspace(fn, name)
         const requireStruct = (e: FieldExpr): void => {

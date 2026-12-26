@@ -1230,15 +1230,25 @@ export default class WorkspaceIndexer {
         }
 
         // If a full workspace index run is mid-flight, invalidate its epoch so it converges on post-mutation state.
-        // Evict any pre-invalidated closed entries outside the workspace folders immediately since the
-        // workspace scan only discovers files inside cachedWorkspaceFolderUris.
+        // Evict any pre-invalidated closed entries outside the workspace folders or matching ignore rules
+        // immediately since the workspace scan only discovers eligible files inside cachedWorkspaceFolderUris.
         if (this.currentState === 'indexing') {
+            let activeIgnoreMatcher: WorkspaceIgnoreMatcher | null = null
+            if (preInvalidatedUris.size > 0) {
+                const activeConfig = await ConfigurationManager.getConfiguration()
+                activeIgnoreMatcher = new WorkspaceIgnoreMatcher({
+                    ignoredPaths: activeConfig.ignoredPaths,
+                    ignoredPathsBaseUri: activeConfig.ignoredPathsBaseUri,
+                    workspaceFolderUris: this.cachedWorkspaceFolderUris
+                })
+            }
             for (const [key, uri] of preInvalidatedUris.entries()) {
                 const preToken = preInvalidatedTokens.get(key)
                 const isInWorkspace = this.cachedWorkspaceFolderUris.some(folderUri =>
                     isPathWithinFolder(uri, folderUri)
                 )
-                if (preToken != null && !isInWorkspace) {
+                const isIgnored = activeIgnoreMatcher?.isFileIgnored(uri) === true
+                if (preToken != null && (!isInWorkspace || isIgnored)) {
                     this.fileInfoIndex.deleteFileIfTokenMatches(uri, preToken)
                 }
             }
@@ -1255,7 +1265,10 @@ export default class WorkspaceIndexer {
             for (const [key, uri] of preInvalidatedUris.entries()) {
                 const diskToken = preInvalidatedTokens.get(key) ?? null
                 if (diskToken != null) {
-                    await this.indexer.indexFileFromDisk(uri, diskToken)
+                    const res = await this.indexer.indexFileFromDisk(uri, diskToken)
+                    if (res.status === 'unavailable') {
+                        this.fileInfoIndex.deleteFileIfTokenMatches(uri, diskToken)
+                    }
                 }
             }
             return

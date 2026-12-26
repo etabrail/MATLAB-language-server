@@ -132,14 +132,8 @@ export function isTestNamedScript (uriOrPath: string): boolean {
     if (stem.length === 0) {
         return false
     }
-    return (
-        stem.startsWith('Test') ||
-        stem.startsWith('test_') ||
-        stem.endsWith('Test') ||
-        stem.endsWith('Tests') ||
-        stem.endsWith('_test') ||
-        stem.toLowerCase().endsWith('tests')
-    )
+    const lower = stem.toLowerCase()
+    return lower.startsWith('test') || lower.endsWith('test') || lower.endsWith('tests')
 }
 
 /**

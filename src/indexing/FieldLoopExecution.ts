@@ -60,11 +60,20 @@ export function analyzeForLoopIteration (
         count = { kind: 'exact', value: expr.quoteStyle === 'single' ? expr.stringValue.length : 1 }
     } else if (expr.kind === 'composite' && expr.integerRange != null) {
         const { start, step, end } = expr.integerRange
-        const value = step > 0
-            ? end < start ? 0 : Math.floor((end - start) / step) + 1
-            : end > start ? 0 : Math.floor((start - end) / -step) + 1
+        const value = step === 0
+            ? 0
+            : step > 0
+                ? end < start ? 0 : Math.floor((end - start) / step) + 1
+                : end > start ? 0 : Math.floor((start - end) / -step) + 1
         count = { kind: 'exact', value }
-    } else if (expr.kind === 'cell_literal' && expr.dimensions != null) {
+    } else if (
+        expr.kind === 'cell_literal' &&
+        expr.dimensions != null &&
+        !expr.elements.some(el =>
+            el.kind === 'dotted_access' || el.kind === 'dynamic_field' ||
+            (el.kind === 'indexed_access' && el.trailingSegments.length > 0)
+        )
+    ) {
         count = { kind: 'exact', value: expr.dimensions.columns }
     } else if (expr.kind === 'composite' && expr.matrixShape != null) {
         count = { kind: 'exact', value: expr.matrixShape.columns }

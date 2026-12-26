@@ -227,13 +227,21 @@ export function readCellSlots (layout: CellLayout, indices: readonly FieldExpr[]
         } else return null
     }
     const elements = new Set<VersionId>()
+    let hasEmptySlot = false
     for (const [idx, slot] of layout.slots.entries()) {
         const r = Math.floor(idx / layout.columns)
         const c = idx % layout.columns
         const coords = selectors.length === 1 ? [r + c * layout.rows] : [r, c]
         if (selectors.every((v, i) => v == null || v === coords[i])) {
-            for (const id of slot) elements.add(id)
+            if (slot.size === 0) {
+                hasEmptySlot = true
+            } else {
+                for (const id of slot) elements.add(id)
+            }
         }
+    }
+    if (hasEmptySlot && elements.size > 0) {
+        return null
     }
     return elements
 }

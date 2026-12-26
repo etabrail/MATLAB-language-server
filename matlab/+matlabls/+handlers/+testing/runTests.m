@@ -18,7 +18,7 @@ function runTests(testFiles, testNames, responseChannel)
         suite = [suites{:}];
 
         % Filter to specific test names if provided
-        if ~isempty(testNames)
+        if ~isempty(suite) && ~isempty(testNames)
             mask = ismember({suite.Name}, testNames);
             suite = suite(mask);
         end

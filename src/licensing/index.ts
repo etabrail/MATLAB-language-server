@@ -429,9 +429,12 @@ export default class Licensing {
             );
             mhlmData.entitlements = entitlements;
 
-            // Auto-select the entitlement if only one entitlement is returned from MHLM
+            // Auto-select the entitlement if only one entitlement is returned from MHLM,
+            // or clear a stale selected entitlement ID that is no longer present for this release.
             if (entitlements.length === 1) {
                 mhlmData.entitlement_id = entitlements[0].id;
+            } else if (mhlmData.entitlement_id != null && !entitlements.some(e => e.id === mhlmData.entitlement_id)) {
+                mhlmData.entitlement_id = null;
             }
 
             // Update the data variable
