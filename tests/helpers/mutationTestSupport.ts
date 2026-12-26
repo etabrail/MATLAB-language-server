@@ -77,7 +77,6 @@ export function assertRefused (
             namespace_or_path_shadowing: true,
             namespace_precedence_shadowing: true,
             path_shadowing: true,
-            pre_r2026a_class_precedence: true,
             shadows_bare_reference: true,
             simulink_model_shadowing: true,
             step1_variable_capture: true,
@@ -99,7 +98,6 @@ export function assertRefused (
             filesystem_shadowing: true
         }
         const siteCauses: Record<string, true> = {
-            pre_r2026a_class_precedence: true,
             shadows_bare_reference: true,
             step1_variable_capture: true,
             step2_exact_import_capture: true,
@@ -120,7 +118,6 @@ export function assertRefused (
             namespace_or_path_shadowing: true,
             namespace_precedence_shadowing: true,
             path_shadowing: true,
-            pre_r2026a_class_precedence: true,
             simulink_model_shadowing: true
         }
         for (const collision of result.collisions) {

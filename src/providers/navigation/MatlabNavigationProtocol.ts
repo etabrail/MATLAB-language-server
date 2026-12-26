@@ -103,7 +103,6 @@ export type OutgoingCallUnresolvedKind =
     | 'dynamic_dispatch'
     | 'eval_taint'
     | 'ambiguous'
-    | 'release_ambiguous'
     | 'unsupported'
     | 'not_found'
     | 'unverified_target'

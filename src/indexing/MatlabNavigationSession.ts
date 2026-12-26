@@ -62,10 +62,10 @@ import DefinitionProvider, { DefinitionDependencies } from '../providers/navigat
 import {
     EMPTY_IMPLEMENTATION_DIAGNOSTICS,
     evaluateImplementations,
-    ImplementationDependencies,
-    implementationImportPolicy
+    ImplementationDependencies
 } from './ImplementationEngine'
 import PathResolver from '../providers/navigation/PathResolver'
+import { RenameEnvironmentProvider } from '../refactoring/MatlabRenameEnvironmentService'
 import {
     BoundPositionTarget,
     BoundScriptTarget,
@@ -246,6 +246,7 @@ type ReferenceOwner =
     | { readonly kind: 'unresolved', readonly issue: ReferenceOwnerIssue }
 
 export interface NavigationSessionDependencies extends DefinitionDependencies {
+    readonly renameEnvProvider?: RenameEnvironmentProvider
     readonly readDiskBytes?: (fsPath: string) => Promise<Buffer>
     readonly workspaceIndexTimeoutMs?: number
 }
@@ -1532,16 +1533,8 @@ export default class MatlabNavigationSession {
 
         // Resolve release environment BEFORE preparing and pinning target state so there is no
         // async TOCTOU window between named target selection and tracker pinning.
-        let inheritNestedImports = true
-        let missingReleaseEnv = false
-        if (this.deps.renameEnvProvider != null) {
-            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
-            if (envInfo != null) {
-                inheritNestedImports = envInfo.isR2019bOrLater
-            } else {
-                missingReleaseEnv = true
-            }
-        }
+        const missingReleaseEnv = this.deps.renameEnvProvider != null &&
+            await this.deps.renameEnvProvider.getEnvironmentInfo() == null
 
         const { canonicalUri } = await guard.prepare()
         const { tracker, entry } = await guard.track()
@@ -1559,7 +1552,6 @@ export default class MatlabNavigationSession {
             indexer: this.deps.indexer,
             requestType: RequestType.References,
             externalMetadataProvider: this.deps.externalMetadataProvider,
-            inheritNestedImports,
             trackedView: tracker
         }
 
@@ -1764,7 +1756,8 @@ export default class MatlabNavigationSession {
 
         options?.onAttempt?.()
 
-        const inheritNestedImports = await implementationImportPolicy(this.deps.renameEnvProvider)
+        const releaseUnavailable = this.deps.renameEnvProvider != null &&
+            await this.deps.renameEnvProvider.getEnvironmentInfo() == null
 
         const { canonicalUri } = await guard.prepare()
 
@@ -1813,7 +1806,7 @@ export default class MatlabNavigationSession {
             indexer: this.deps.indexer,
             externalMetadataProvider: this.deps.externalMetadataProvider,
             workspaceIndexTimeoutMs: timeoutMs,
-            inheritNestedImports
+            releaseUnavailable
         }
 
         const snapshot = captureWorkspaceAnalysisSnapshot(implDeps, {
@@ -2155,9 +2148,9 @@ export default class MatlabNavigationSession {
             }
         )
 
-        let callerCtx = session.primaryOwnedScopes[0]
+        let callerCtx = session.ownedScopes[0]
         if (targetFunctionDeclRange != null) {
-            const matchedCtx = session.primaryOwnedScopes.find(
+            const matchedCtx = session.ownedScopes.find(
                 ctx => ctx.scope instanceof MatlabFunctionScopeInfo &&
                     areRangesEqual(ctx.scope.declarationNameId.range, targetFunctionDeclRange)
             )
@@ -2166,7 +2159,7 @@ export default class MatlabNavigationSession {
             }
             callerCtx = matchedCtx
         } else {
-            const globalCtx = session.primaryOwnedScopes.find(ctx => ctx.scope instanceof MatlabGlobalScopeInfo)
+            const globalCtx = session.ownedScopes.find(ctx => ctx.scope instanceof MatlabGlobalScopeInfo)
             if (globalCtx == null) {
                 throw new UnverifiedResultError(`Script "${physicalUri}" lacks an executable global scope.`)
             }

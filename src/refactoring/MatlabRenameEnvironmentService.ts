@@ -5,13 +5,12 @@ import parse from '../mvm/MdaParser'
 import Logger from '../logging/Logger'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import { normalizeFileSystemPath } from '../utils/CanonicalUriUtils'
+import { CURRENT_MIN_RELEASE } from '../utils/DeprecationUtils'
 
 export interface RenameEnvironmentInfo {
     readonly namelengthmax: number
     readonly keywords: ReadonlySet<string>
     readonly matlabRelease: string
-    readonly isR2019bOrLater: boolean
-    readonly isR2026aOrLater: boolean
 }
 
 export interface SymbolCollisionProbeRequest {
@@ -30,6 +29,7 @@ export interface SymbolCollisionProbeResult {
 }
 
 export interface RenameEnvironmentProvider {
+    /** Null means that the active MATLAB release is unknown or not supported. */
     getEnvironmentInfo: () => Promise<RenameEnvironmentInfo | null>
     probeSymbolCollisions: (
         requests: readonly SymbolCollisionProbeRequest[]
@@ -99,15 +99,17 @@ function parseStrictStringArray (raw: unknown, allowEmptyStrings: boolean): stri
 /**
  * Serialized MATLAB MVM rename-environment and collision-probe service.
  *
- * - Queries `namelengthmax`, `iskeyword`, and MATLAB release (`isR2026aOrLater`) once
- *   per MVM session (invalidated on disconnect).
+ * - Queries `namelengthmax`, `iskeyword`, and the MATLAB release once per MVM session
+ *   (invalidated on disconnect). The analysis follows the name resolution of the supported
+ *   releases, so an older release provides no environment information.
  * - Runs fresh, per-call-deduplicated batched `which(candidate, '-all')`,
  *   `exist(candidate, 'builtin')`, and loaded-Simulink checks through
  *   `PathSynchronizer.runSerializedPathOp(...)` with NO persistent probe cache
  *   so external-folder creations and Simulink load/unload state are never stale.
  */
 export default class MatlabRenameEnvironmentService implements RenameEnvironmentProvider {
-    private sessionEnvCache: RenameEnvironmentInfo | null = null
+    /** Undefined until MATLAB answered, null for a release which is not supported. */
+    private sessionEnvCache: RenameEnvironmentInfo | null | undefined
 
     constructor (
         private readonly mvm: MVM,
@@ -115,7 +117,7 @@ export default class MatlabRenameEnvironmentService implements RenameEnvironment
     ) {}
 
     invalidateSessionCache (): void {
-        this.sessionEnvCache = null
+        this.sessionEnvCache = undefined
     }
 
     invalidatePathCache (): void {
@@ -123,7 +125,7 @@ export default class MatlabRenameEnvironmentService implements RenameEnvironment
     }
 
     async getEnvironmentInfo (): Promise<RenameEnvironmentInfo | null> {
-        if (this.sessionEnvCache != null) {
+        if (this.sessionEnvCache !== undefined) {
             return this.sessionEnvCache
         }
         if (!this.mvm.isReady()) {
@@ -148,17 +150,18 @@ export default class MatlabRenameEnvironmentService implements RenameEnvironment
                 ? Math.floor(parsed.namelengthmax)
                 : 0
             const kwList = parseStrictStringArray(parsed.keywords, false)
-            const isR2019bOrLater = parseStrictBoolean(parsed.isR2019bOrLater)
-            const isR2026aOrLater = parseStrictBoolean(parsed.isR2026aOrLater)
-            if (maxLen <= 0 || kwList == null || kwList.length === 0 || isR2019bOrLater == null || isR2026aOrLater == null) {
+            const matlabRelease = typeof parsed.matlabRelease === 'string' ? parsed.matlabRelease : ''
+            if (maxLen <= 0 || kwList == null || kwList.length === 0 || matlabRelease === '') {
+                return null
+            }
+            if (matlabRelease < CURRENT_MIN_RELEASE) {
+                this.sessionEnvCache = null
                 return null
             }
             const info: RenameEnvironmentInfo = {
                 namelengthmax: maxLen,
                 keywords: new Set(kwList),
-                matlabRelease: typeof parsed.matlabRelease === 'string' ? parsed.matlabRelease : '',
-                isR2019bOrLater,
-                isR2026aOrLater
+                matlabRelease
             }
             this.sessionEnvCache = info
             return info

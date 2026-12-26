@@ -137,8 +137,7 @@ function makeFieldEngineWorkspace (files: ReadonlyArray<{ uri: string, source: s
         fileInfoIndex,
         pathResolver,
         pathEpoch: 1,
-        isUriInWorkspace: (u: string) => eligibleKeys.has(canonicalFileKey(u)),
-        inheritNestedImports: true
+        isUriInWorkspace: (u: string) => eligibleKeys.has(canonicalFileKey(u))
     }
 
     const query = async (uri: string, pos: Position, eagerLimit?: number): Promise<FieldPathUsageAnalysis> => {
@@ -642,8 +641,7 @@ describe('Round 4 soundness, runtime lifecycle, BOM alignment, and contract guar
             pathResolver,
             documentManager,
             pathEpoch: 1,
-            isUriInWorkspace: () => true,
-            inheritNestedImports: true
+            isUriInWorkspace: () => true
         }
         // Soundness pruning mode (requireSingleParamForSelfReceiver: true) must NOT assume `Other(t)` returns `Other`
         const soundRes = await resolveStaticReceiverClass('x', fnCtx, codeInfo, fnUri, sourceIndex, ownedScopes, {

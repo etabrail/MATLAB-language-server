@@ -774,9 +774,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     const defaultEnvInfo: RenameEnvironmentInfo = {
         namelengthmax: 63,
         keywords: new Set(['if', 'end', 'function']),
-        matlabRelease: 'R2026b',
-        isR2019bOrLater: true,
-        isR2026aOrLater: true
+        matlabRelease: 'R2026b'
     }
     const renameProbes = fixture.renameProbes ?? {}
     const renameEnvProvider: RenameEnvironmentProvider = {

@@ -3707,9 +3707,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                     getEnvironmentInfo: async () => ({
                         namelengthmax: 63,
                         keywords: new Set<string>(),
-                        matlabRelease: 'R2026b',
-                        isR2019bOrLater: true,
-                        isR2026aOrLater: true
+                        matlabRelease: 'R2026b'
                     }),
                     probeSymbolCollisions: async () => []
                 }

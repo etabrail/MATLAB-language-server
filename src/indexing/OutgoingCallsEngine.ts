@@ -1774,11 +1774,7 @@ export async function analyzeOutgoingCalls (
         }
         if (res.status === 'unsupported') {
             const issue: OutgoingCallUnresolvedKind =
-                res.unsupportedCause === 'unverified_target'
-                    ? 'unverified_target'
-                    : (res.unsupportedCause === 'release_ambiguous'
-                            ? 'release_ambiguous'
-                            : 'unsupported')
+                res.unsupportedCause === 'unverified_target' ? 'unverified_target' : 'unsupported'
             recordUnresolvedSite(
                 fromRange,
                 expression,
@@ -1860,7 +1856,7 @@ export async function analyzeOutgoingCalls (
         codeInfo,
         sourceIndex,
         fileFsPath,
-        session.primaryOwnedScopes
+        session.ownedScopes
     )
 
     for (const evalCall of dynamicAnalysis.evalCalls) {

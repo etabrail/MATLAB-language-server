@@ -303,16 +303,8 @@ async function runSingleTestImpactAttempt (
 
     options?.onAttempt?.()
 
-    let inheritNestedImports = true
-    let missingReleaseEnv = false
-    if (deps.renameEnvProvider != null) {
-        const envInfo = await deps.renameEnvProvider.getEnvironmentInfo()
-        if (envInfo != null) {
-            inheritNestedImports = envInfo.isR2019bOrLater
-        } else {
-            missingReleaseEnv = true
-        }
-    }
+    const missingReleaseEnv = deps.renameEnvProvider != null &&
+        await deps.renameEnvProvider.getEnvironmentInfo() == null
 
     const preparedSeeds = await guard.prepareAllSources()
     const preparedBySourceId = new Map(preparedSeeds.map(p => [p.sourceId, p]))
@@ -755,7 +747,7 @@ async function runSingleTestImpactAttempt (
             externalMetadataProvider: deps.externalMetadataProvider,
             classHierarchyIndex: hierarchy,
             workspaceIndexTimeoutMs: timeoutMs,
-            inheritNestedImports: missingReleaseEnv ? null : inheritNestedImports
+            releaseUnavailable: missingReleaseEnv
         }
         const evalOutcome = await evaluateImplementations(
             targetNode.uri,
@@ -966,7 +958,6 @@ async function runSingleTestImpactAttempt (
             externalMetadataProvider: deps.externalMetadataProvider,
             classHierarchyIndex: hierarchy,
             workspaceIndexTimeoutMs: timeoutMs,
-            inheritNestedImports,
             trackedView: tracker
         }
 

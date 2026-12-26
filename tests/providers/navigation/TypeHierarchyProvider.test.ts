@@ -404,7 +404,7 @@ describe('TypeHierarchyProvider', () => {
         assert.ok(sealedUri.length > 0)
     })
 
-    it('enforces same-file constructor check (H15), restricts arguments-block exemption to type positions (M12), and lets R2019b+ exact imports outrank local helpers (L8)', async () => {
+    it('enforces same-file constructor check (H15), restricts arguments-block exemption to type positions (M12), and lets exact imports outrank local helpers (L8)', async () => {
         const h = createHarness()
         const targetUri = h.addClass('file:///repo/+pkg/Target.m', 'Target', 'classdef Target\nend\n', { packageName: 'pkg' })
         const bareUri = h.addClass('file:///repo/Base.m', 'Base', 'classdef Base\nend\n')
@@ -483,7 +483,7 @@ describe('TypeHierarchyProvider', () => {
         )
         assert.strictEqual(onType?.[0].uri, bareUri)
 
-        // L8: R2019b+ exact import `import pkg.Target` outranks file-local `function Target()`
+        // L8: exact import `import pkg.Target` outranks file-local `function Target()`
         const impSrc = [
             'function caller()',
             '    import pkg.Target',

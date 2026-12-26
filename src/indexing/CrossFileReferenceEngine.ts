@@ -175,8 +175,6 @@ export interface CrossFileReferencesDependencies {
     readonly activePathDirs?: readonly string[]
     readonly matlabCwd?: string | null
     readonly workspaceIndexTimeoutMs?: number
-    /** True on MATLAB R2019b+ (nested functions inherit enclosing imports); false on pre-R2019b. Defaults to true. */
-    readonly inheritNestedImports?: boolean
     /** Optional tracked read view used by authoritative v6 navigation sessions (enforces committed-only source reads). */
     readonly trackedView?: TrackedFileInfoView
 }
@@ -372,7 +370,6 @@ export interface PreparedFile {
     readonly sourceIndex: SourceIndex | null
     readonly ownedScopes: ScopedVisitContext[]
     readonly dynamic: FileDynamicDispatchAnalysis
-    readonly inheritNestedImports: boolean
 }
 
 function belongsToClass (file: PreparedFile, classKey: string): boolean {
@@ -1010,8 +1007,7 @@ function scopeHasDirectVariableBinding (
 function hasEnclosingVariableBinding (
     varName: string,
     ctx: ScopedVisitContext,
-    sourceIndex: SourceIndex | null,
-    inheritNestedImports: boolean
+    sourceIndex: SourceIndex | null
 ): boolean {
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
         return scopeHasDirectVariableBinding(ctx.scope, varName, sourceIndex)
@@ -1022,23 +1018,20 @@ function hasEnclosingVariableBinding (
         if (scopeHasDirectVariableBinding(scopeChain[i], varName, sourceIndex)) {
             return true
         }
-        // On R2019b+, an own exact import suppresses unshared outer variables.
-        // On pre-R2019b (`!inheritNestedImports`), enclosing variables/params/globals/persistents
-        // ALWAYS outrank nested exact and wildcard imports.
-        if (inheritNestedImports && importChain[i].getOwnExactByAlias().has(varName)) {
+        // An own exact import suppresses unshared outer variables.
+        if (importChain[i].getOwnExactByAlias().has(varName)) {
             return false
         }
     }
     return false
 }
 
-function collectReleaseAwareVariableLocations (
+function collectImportAwareVariableLocations (
     varName: string,
     enclosingScope: MatlabFunctionScopeInfo,
     ownedScopes: readonly ScopedVisitContext[],
     codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null,
-    inheritNestedImports: boolean
+    sourceIndex: SourceIndex | null
 ): { locations: Location[], declarations: Location[], hasDescendantUnboundRef: boolean } {
     let ownerScope: MatlabFunctionScopeInfo = enclosingScope
     for (
@@ -1130,7 +1123,6 @@ function collectReleaseAwareVariableLocations (
         const scopeCtx = ctxByScope.get(scope)
         const suppressedHere =
             !isRoot &&
-            inheritNestedImports &&
             (suppressedByExactImport || scopeCtx?.importTable.getOwnExactByAlias().has(varName) === true) &&
             !scope.variables.has(varName)
 
@@ -1387,10 +1379,9 @@ function findLocalFunctionOrMethodBinding (
     name: string,
     firstArgIdName: string | undefined,
     ctx: ScopedVisitContext,
-    codeInfo: MatlabCodeInfo,
-    inheritNestedImports: boolean = true
+    codeInfo: MatlabCodeInfo
 ): LocalFunctionOrMethodBinding {
-    // Top-level script: explicit import (or own ambiguous import, or pre-R2019b wildcard) prevents definite local binding
+    // Top-level script: explicit import (or own ambiguous import) prevents definite local binding
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
         if (ctx.importTable.getOwnExactByAlias().has(name)) {
             return null
@@ -1403,12 +1394,6 @@ function findLocalFunctionOrMethodBinding (
                 reason: ctx.importTable.getScopeImports().ambiguityReasons.join(' ')
             }
         }
-        if (!inheritNestedImports && ctx.importTable.getScopeImports().wildcardPrefixes.length > 0 && callableGlobalFn != null) {
-            return {
-                kind: 'ambiguous_import',
-                reason: `Pre-R2019b wildcard import (${ctx.importTable.getScopeImports().wildcardPrefixes.map(p => `${p}.*`).join(', ')}) outranks local function "${name}".`
-            }
-        }
         if (callableGlobalFn != null) {
             return { kind: 'function', fnInfo: callableGlobalFn }
         }
@@ -1416,7 +1401,7 @@ function findLocalFunctionOrMethodBinding (
     }
 
     // 1. Walk innermost -> outermost function scopes: at each lexical level, check own
-    //    explicit import AND own ambiguity (and pre-R2019b own wildcard imports) BEFORE accepting
+    //    explicit import AND own ambiguity BEFORE accepting
     //    a direct or outer nested/local binding.
     let firstArgDeclared = false
     let presumedClassInstance = false
@@ -1428,8 +1413,7 @@ function findLocalFunctionOrMethodBinding (
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
         const fnImports = importChain[i]
-        const importsApplyHere = inheritNestedImports || i === scopeChain.length - 1
-        if (importsApplyHere && fnImports.getOwnExactByAlias().has(name)) {
+        if (fnImports.getOwnExactByAlias().has(name)) {
             if (ambiguousImportReason != null) {
                 return { kind: 'ambiguous_import', reason: ambiguousImportReason }
             }
@@ -1439,10 +1423,7 @@ function findLocalFunctionOrMethodBinding (
             }
             return null
         }
-        if (!inheritNestedImports && i === scopeChain.length - 1 && fnImports.getScopeImports().wildcardPrefixes.length > 0 && ambiguousImportReason == null) {
-            ambiguousImportReason = `Pre-R2019b wildcard import (${fnImports.getScopeImports().wildcardPrefixes.map(p => `${p}.*`).join(', ')}) outranks nested/local function "${name}".`
-        }
-        if (importsApplyHere && fnImports.hasOwnAmbiguity && ambiguousImportReason == null) {
+        if (fnImports.hasOwnAmbiguity && ambiguousImportReason == null) {
             ambiguousImportReason = fnImports.getScopeImports().ambiguityReasons.join(' ')
         }
         const nested = fnScope.functionScopes.get(name)
@@ -1494,8 +1475,7 @@ function collectAmbiguousLocalFunctionCandidates (
     fnName: string,
     containerScope: FunctionParentScope,
     ownedScopes: readonly ScopedVisitContext[],
-    codeInfo: MatlabCodeInfo,
-    inheritNestedImports: boolean = true
+    codeInfo: MatlabCodeInfo
 ): UnresolvedCandidateInfo[] {
     const unresolved: UnresolvedCandidateInfo[] = []
 
@@ -1520,7 +1500,7 @@ function collectAmbiguousLocalFunctionCandidates (
             if (ref.components.length !== 1 || ref.components[0].name !== fnName) {
                 continue
             }
-            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
+            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo)
             if (binding?.kind === 'ambiguous_import') {
                 unresolved.push({
                     causeCode: 'ambiguous_reference',
@@ -1536,12 +1516,11 @@ function collectAmbiguousLocalFunctionCandidates (
     return unresolved
 }
 
-function collectReleaseAwareLocalFunctionLocations (
+function collectImportAwareLocalFunctionLocations (
     fnScope: MatlabFunctionScopeInfo,
     fnName: string,
     ownedScopes: readonly ScopedVisitContext[],
-    codeInfo: MatlabCodeInfo,
-    inheritNestedImports: boolean = true
+    codeInfo: MatlabCodeInfo
 ): Location[] {
     const locations: Location[] = [Location.create(codeInfo.uri, fnScope.declarationNameId.range)]
     const seen = new Set<string>([
@@ -1566,7 +1545,7 @@ function collectReleaseAwareLocalFunctionLocations (
             if (ref.components.length !== 1 || ref.components[0].name !== fnName) {
                 continue
             }
-            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
+            const binding = findLocalFunctionOrMethodBinding(fnName, ref.firstArgIdName, ctx, codeInfo)
             if (binding?.kind === 'function' && binding.fnInfo.functionScopeInfo === fnScope) {
                 const r = ref.components[0].range
                 const rk = `${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}`
@@ -1593,7 +1572,6 @@ export function inspectTargetLocally (
     fileInfoIndex: FileInfoIndex,
     documentManager: TextDocuments<TextDocument>,
     requestType: RequestType,
-    inheritNestedImports: boolean = true,
     trackedView?: TrackedFileInfoView
 ): LocalTargetInspection {
     const entry = trackedView != null ? trackedView.getEntry(uri) : fileInfoIndex.getEntry(uri)
@@ -1651,7 +1629,7 @@ export function inspectTargetLocally (
         }
     }
 
-    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
     const enclosingCtx = findEnclosingScopeContext(ownedScopes, position)
 
     // 2. Check function / method declaration name in the enclosing function scope
@@ -1701,15 +1679,13 @@ export function inspectTargetLocally (
             fnName,
             fnScope.parentScope,
             ownedScopes,
-            codeInfo,
-            inheritNestedImports
+            codeInfo
         )
-        const releaseAwareLocalLocations = collectReleaseAwareLocalFunctionLocations(
+        const importAwareLocalLocations = collectImportAwareLocalFunctionLocations(
             fnScope,
             fnName,
             ownedScopes,
-            codeInfo,
-            inheritNestedImports
+            codeInfo
         )
         const declLoc = Location.create(codeInfo.uri, fnScope.declarationNameId.range)
         return {
@@ -1718,7 +1694,7 @@ export function inspectTargetLocally (
             localSubtype: isNestedFn ? 'nested_function' : 'local_function',
             selectedDeclarationKind: isNestedFn ? 'nested_function' : 'local_function',
             symbolName: fnName,
-            localLocations: releaseAwareLocalLocations,
+            localLocations: importAwareLocalLocations,
             localDeclarations: [declLoc],
             unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
         }
@@ -1741,17 +1717,16 @@ export function inspectTargetLocally (
                     let effectiveDeclarations = localDeclarations
                     let hasDescendantUnboundRef = false
                     if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
-                        const releaseAware = collectReleaseAwareVariableLocations(
+                        const importAware = collectImportAwareVariableLocations(
                             varName,
                             enclosingCtx.scope,
                             ownedScopes,
                             codeInfo,
-                            sourceIndex,
-                            inheritNestedImports
+                            sourceIndex
                         )
-                        effectiveLocations = mergeUniqueLocations(localLocations, releaseAware.locations)
-                        effectiveDeclarations = mergeUniqueLocations(localDeclarations, releaseAware.declarations)
-                        hasDescendantUnboundRef = releaseAware.hasDescendantUnboundRef
+                        effectiveLocations = mergeUniqueLocations(localLocations, importAware.locations)
+                        effectiveDeclarations = mergeUniqueLocations(localDeclarations, importAware.declarations)
+                        hasDescendantUnboundRef = importAware.hasDescendantUnboundRef
                     }
                     return classifyVariableTarget(
                         varName,
@@ -1797,21 +1772,20 @@ export function inspectTargetLocally (
         const persistentDecls = parsePersistentDeclarations(sourceIndex, enclosingCtx.scope)
         for (const [pName, pRanges] of persistentDecls.entries()) {
             if (pRanges.some(r => isPositionWithinRange(position, r))) {
-                const releaseAware = collectReleaseAwareVariableLocations(
+                const importAware = collectImportAwareVariableLocations(
                     pName,
                     enclosingCtx.scope,
                     ownedScopes,
                     codeInfo,
-                    sourceIndex,
-                    inheritNestedImports
+                    sourceIndex
                 )
                 return classifyVariableTarget(
                     pName,
                     enclosingCtx.scope,
                     sourceIndex,
-                    mergeUniqueLocations(localLocations, releaseAware.locations),
-                    mergeUniqueLocations(localDeclarations, releaseAware.declarations),
-                    releaseAware.hasDescendantUnboundRef
+                    mergeUniqueLocations(localLocations, importAware.locations),
+                    mergeUniqueLocations(localDeclarations, importAware.declarations),
+                    importAware.hasDescendantUnboundRef
                 )
             }
         }
@@ -1939,25 +1913,24 @@ export function inspectTargetLocally (
                 leadingComp != null &&
                 !recovered.isFunctionHandle &&
                 !isRangeInImportStatement(enclosingCtx, leadingComp.range, sourceIndex) &&
-                hasEnclosingVariableBinding(leadingComp.name, enclosingCtx, sourceIndex, inheritNestedImports)
+                hasEnclosingVariableBinding(leadingComp.name, enclosingCtx, sourceIndex)
             ) {
                 if (selectedIdx === 0) {
                     if (enclosingCtx.scope instanceof MatlabFunctionScopeInfo) {
-                        const releaseAware = collectReleaseAwareVariableLocations(
+                        const importAware = collectImportAwareVariableLocations(
                             leadingComp.name,
                             enclosingCtx.scope,
                             ownedScopes,
                             codeInfo,
-                            sourceIndex,
-                            inheritNestedImports
+                            sourceIndex
                         )
                         return classifyVariableTarget(
                             leadingComp.name,
                             enclosingCtx.scope,
                             sourceIndex,
-                            releaseAware.locations,
-                            releaseAware.declarations,
-                            releaseAware.hasDescendantUnboundRef
+                            importAware.locations,
+                            importAware.declarations,
+                            importAware.hasDescendantUnboundRef
                         )
                     }
                     return classifyVariableTarget(
@@ -2008,7 +1981,7 @@ export function inspectTargetLocally (
             let ambiguousImportReason: string | undefined
             if (recovered.components.length === 1 && selectedIdx === 0) {
                 const bareName = recovered.components[0].name
-                const localBinding = findLocalFunctionOrMethodBinding(bareName, ref.firstArgIdName, enclosingCtx, codeInfo, inheritNestedImports)
+                const localBinding = findLocalFunctionOrMethodBinding(bareName, ref.firstArgIdName, enclosingCtx, codeInfo)
                 if (localBinding != null) {
                     if (localBinding.kind === 'ambiguous_import') {
                         ambiguousImportReason = localBinding.reason
@@ -2019,12 +1992,12 @@ export function inspectTargetLocally (
                         }
                         const isNestedFn = fnScope != null && fnScope.parentScope instanceof MatlabFunctionScopeInfo
                         const unresolvedLocalCandidates = fnScope != null
-                            ? collectAmbiguousLocalFunctionCandidates(bareName, fnScope.parentScope, ownedScopes, codeInfo, inheritNestedImports)
+                            ? collectAmbiguousLocalFunctionCandidates(bareName, fnScope.parentScope, ownedScopes, codeInfo)
                             : []
-                        const releaseAwareLocalLocations = fnScope != null
-                            ? collectReleaseAwareLocalFunctionLocations(fnScope, bareName, ownedScopes, codeInfo, inheritNestedImports)
+                        const importAwareLocalLocations = fnScope != null
+                            ? collectImportAwareLocalFunctionLocations(fnScope, bareName, ownedScopes, codeInfo)
                             : localLocations
-                        const releaseAwareLocalDecls = fnScope != null
+                        const importAwareLocalDecls = fnScope != null
                             ? [Location.create(codeInfo.uri, fnScope.declarationNameId.range)]
                             : localDeclarations
                         return {
@@ -2033,8 +2006,8 @@ export function inspectTargetLocally (
                             localSubtype: isNestedFn ? 'nested_function' : 'local_function',
                             selectedDeclarationKind: 'usage',
                             symbolName: bareName,
-                            localLocations: releaseAwareLocalLocations,
-                            localDeclarations: releaseAwareLocalDecls,
+                            localLocations: importAwareLocalLocations,
+                            localDeclarations: importAwareLocalDecls,
                             unresolvedLocalCandidates: unresolvedLocalCandidates.length > 0 ? unresolvedLocalCandidates : undefined
                         }
                     } else {
@@ -2436,7 +2409,6 @@ function isLocallyShadowedBareName (
     ctx: ScopedVisitContext,
     codeInfo: MatlabCodeInfo,
     targetDefKey: string,
-    inheritNestedImports: boolean = true,
     sourceIndex: SourceIndex | null = null,
     isFunctionHandle: boolean = false
 ): boolean {
@@ -2450,15 +2422,14 @@ function isLocallyShadowedBareName (
         )
     )
 
-    // Top-level script: explicit imports (and own ambiguous imports, or pre-R2019b wildcards) beat script-local functions
+    // Top-level script: explicit imports (and own ambiguous imports) beat script-local functions
     if (ctx.scope instanceof MatlabGlobalScopeInfo) {
         if (!isFunctionHandle && (ctx.scope.variables.has(name) || ctx.scope.globals.has(name))) {
             return true
         }
         if (
             ctx.importTable.getOwnExactByAlias().has(name) ||
-            ctx.importTable.hasOwnAmbiguity ||
-            (!inheritNestedImports && ctx.importTable.getScopeImports().wildcardPrefixes.length > 0)
+            ctx.importTable.hasOwnAmbiguity
         ) {
             return false
         }
@@ -2472,20 +2443,11 @@ function isLocallyShadowedBareName (
         return false
     }
 
-    // 1. Walk innermost -> outermost function scopes:
-    //    - Pre-R2019b (`!inheritNestedImports`): enclosing variables/parameters/globals/persistents
-    //      ALWAYS shadow nested exact & wildcard imports (checked across all enclosing scopes first).
-    //    - R2019b+: own-scope variable beats own exact import, while own exact import suppresses
-    //      unshared outer variables, outer nested functions, and file-local functions.
+    // 1. Walk innermost -> outermost function scopes: an own-scope variable beats an own exact import,
+    //    while an own exact import suppresses unshared outer variables, outer nested functions, and
+    //    file-local functions.
     const scopeChain: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
     const importChain: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
-    if (!inheritNestedImports) {
-        for (const fnScope of scopeChain) {
-            if (scopeHasVariableBinding(fnScope)) {
-                return true
-            }
-        }
-    }
     let firstArgDeclared = false
     let presumedClassInstance = false
     let hasInnerAmbiguousImport = false
@@ -2493,20 +2455,16 @@ function isLocallyShadowedBareName (
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         const fnScope = scopeChain[i]
         const fnImports = importChain[i]
-        const importsApplyHere = inheritNestedImports || i === scopeChain.length - 1
         if (scopeHasVariableBinding(fnScope)) {
             return true
         }
-        if (importsApplyHere && fnImports.getOwnExactByAlias().has(name)) {
-            return false
-        }
-        if (!inheritNestedImports && i === scopeChain.length - 1 && fnImports.getScopeImports().wildcardPrefixes.length > 0) {
+        if (fnImports.getOwnExactByAlias().has(name)) {
             return false
         }
         // Record same-scope ambiguity BEFORE checking direct nested functions so
         // `import(pkg)` or `import pkgA.foo` in the same scope as `function foo()` never
         // falsely claims definite local shadowing.
-        if (importsApplyHere && fnImports.hasOwnAmbiguity) {
+        if (fnImports.hasOwnAmbiguity) {
             hasInnerAmbiguousImport = true
         }
         if (fnScope.functionScopes.has(name)) {
@@ -3848,7 +3806,6 @@ async function collectCandidatesForFile (
     const sourceIndex = file.sourceIndex
     const ownedScopes = file.ownedScopes
     const fileKey = file.key
-    const inheritNestedImports = file.inheritNestedImports
 
     const targetExpectedKey = isStaticMethodTarget(target)
         ? target.canonicalClassDefKey
@@ -4172,7 +4129,7 @@ async function collectCandidatesForFile (
                     }
 
                     if (comps.length === 1) {
-                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey, inheritNestedImports, sourceIndex, recovered.isFunctionHandle)) {
+                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey, sourceIndex, recovered.isFunctionHandle)) {
                             continue
                         }
                         const isSameFileSelf = fileKey === target.canonicalDefKey
@@ -4205,7 +4162,7 @@ async function collectCandidatesForFile (
                         if (comps[k].name !== target.name) {
                             continue
                         }
-                        if (k === 0 && comps.length === 1 && isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey, inheritNestedImports, sourceIndex, recovered.isFunctionHandle)) {
+                        if (k === 0 && comps.length === 1 && isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalDefKey, sourceIndex, recovered.isFunctionHandle)) {
                             continue
                         }
                         const prefix = comps.slice(0, k + 1)
@@ -4320,7 +4277,7 @@ async function collectCandidatesForFile (
 
                     // Case C: Bare imported static method call (`import pkg.Class.member` / `import pkg.Sub.member` / wildcard)
                     if (!matchedQualified && comps.length === 1 && comps[0].name === target.memberName) {
-                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalClassDefKey, inheritNestedImports, sourceIndex, recovered.isFunctionHandle)) {
+                        if (isLocallyShadowedBareName(comps[0].name, ref.firstArgIdName, ctx, codeInfo, target.canonicalClassDefKey, sourceIndex, recovered.isFunctionHandle)) {
                             continue
                         }
                         const activeImports = ctx.importTable.getActiveImportsAt(ref.range.start)
@@ -5307,7 +5264,6 @@ async function verifyAndScanEntries (
     }
 
     // Phase 1: Parse scopes + Pass 5 dynamic dispatch metadata for every scanned file
-    const inheritNestedImports = deps.inheritNestedImports !== false
     const preparedByKey = new Map<string, PreparedFile>()
     const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
         'tempname', 'mkdir', 'rmfield', 'struct', 'restoredefaultpath', 'addpath', 'runtests'] as const
@@ -5436,7 +5392,7 @@ async function verifyAndScanEntries (
         const associatedClassKey = entry.associatedClassKey
         const codeInfo = entry.codeInfo
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
         const fileFsPath = tryGetNormalizedFsPath(uri) ?? ''
         const shadowedPathBuiltins = sourceIndex != null
             ? await detectOnPathShadowedPathBuiltins(uri, fileFsPath, sourceIndex.text)
@@ -5497,8 +5453,7 @@ async function verifyAndScanEntries (
             codeInfo,
             sourceIndex,
             ownedScopes,
-            dynamic,
-            inheritNestedImports
+            dynamic
         })
     }
 
@@ -6441,7 +6396,6 @@ async function verifyAndScanEntries (
         externalMetadataProvider: deps.externalMetadataProvider,
         pathEpoch: deps.pathSynchronizer.getPathEpoch(),
         isUriInWorkspace: (targetUri: string): boolean => preparedByKey.has(canonicalFileKey(targetUri)),
-        inheritNestedImports,
         requireSingleParamForSelfReceiver: true
     }
     for (const prep of preparedByKey.values()) {
@@ -6615,8 +6569,7 @@ function collectLocalFileDynamicDispatch (
     }
 
     const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-    const inheritNestedImports = deps.inheritNestedImports !== false
-    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+    const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
     const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
     const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
     const enclosingCtx = findEnclosingScopeContext(ownedScopes, position)
@@ -6787,7 +6740,7 @@ function collectLocalFileDynamicDispatch (
             let otherDynamic = dynamic
             if (key !== selfKey) {
                 const otherSource = SourceIndex.forEntry(otherEntry, deps.documentManager, deps.trackedView)
-                const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource, inheritNestedImports)
+                const otherScopes = collectOwnedScopes(otherEntry.codeInfo, otherSource)
                 const otherFsPath = tryGetNormalizedFsPath(otherEntry.uri) ?? ''
                 otherDynamic = analyzeFileDynamicDispatch(otherEntry.codeInfo, otherSource, otherFsPath, otherScopes)
             }
@@ -6822,7 +6775,6 @@ function collectLocalClassDynamicDispatch (
 ): { extraUnresolved: UnresolvedCandidateInfo[] } {
     const extraUnresolved: UnresolvedCandidateInfo[] = []
 
-    const inheritNestedImports = deps.inheritNestedImports !== false
     for (const key of classFileKeys) {
         const entry = deps.trackedView != null
             ? deps.trackedView.getEntryByCanonicalKey(key)
@@ -6832,7 +6784,7 @@ function collectLocalClassDynamicDispatch (
             continue
         }
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
         const fileFsPath = tryGetNormalizedFsPath(entry.uri) ?? ''
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes)
 
@@ -6901,7 +6853,6 @@ function collectLocalClassUnresolvedReceiverCandidates (
 ): UnresolvedCandidateInfo[] {
     const unresolved: UnresolvedCandidateInfo[] = []
     const seen = new Set<string>()
-    const inheritNestedImports = deps.inheritNestedImports !== false
 
     const pushCandidate = (
         causeCode: UnresolvedCandidateInfo['causeCode'],
@@ -6930,7 +6881,7 @@ function collectLocalClassUnresolvedReceiverCandidates (
             continue
         }
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
 
         for (const ctx of ownedScopes) {
             // 1. Variable dotted accesses (`other.secret`, `b.helper()` in Static methods, `obj(1).secret`, `obj.(k)`)
@@ -7054,7 +7005,7 @@ function collectLocalClassUnresolvedReceiverCandidates (
                         if (recordedKeys.has(referenceLocationKey(Location.create(entry.uri, comps[0].range)))) {
                             continue
                         }
-                        const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo, inheritNestedImports)
+                        const localBinding = findLocalFunctionOrMethodBinding(memberName, ref.firstArgIdName, ctx, codeInfo)
                         if (localBinding != null && localBinding.kind !== 'ambiguous_import') {
                             continue
                         }
@@ -7486,7 +7437,6 @@ export async function resolveTargetDescriptor (
         deps.fileInfoIndex,
         deps.documentManager,
         deps.requestType,
-        deps.inheritNestedImports !== false,
         deps.trackedView
     )
     if (localInspection.kind !== 'external_usage') {
@@ -7580,7 +7530,6 @@ export async function runSingleCrossFileReferencesAttempt (
         deps.fileInfoIndex,
         deps.documentManager,
         deps.requestType,
-        deps.inheritNestedImports !== false,
         deps.trackedView
     )
 
@@ -7677,7 +7626,6 @@ export async function runSingleCrossFileReferencesAttempt (
             deps.fileInfoIndex,
             deps.documentManager,
             deps.requestType,
-            deps.inheritNestedImports !== false,
             deps.trackedView
         )
         if (
@@ -7724,7 +7672,6 @@ export async function runSingleCrossFileReferencesAttempt (
             deps.fileInfoIndex,
             deps.documentManager,
             deps.requestType,
-            deps.inheritNestedImports !== false,
             deps.trackedView
         )
         if (refreshed.kind !== 'private_static_method') {

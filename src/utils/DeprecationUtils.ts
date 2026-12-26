@@ -4,8 +4,8 @@ import Logger from '../logging/Logger'
 import NotificationService, { Notification } from '../notifications/NotificationService'
 
 const ORIGINAL_MIN_RELEASE = 'R2021a'
-const CURRENT_MIN_RELEASE = 'R2021b'
-const FUTURE_MIN_RELEASE = 'R2021b'
+export const CURRENT_MIN_RELEASE = 'R2026a'
+const FUTURE_MIN_RELEASE = 'R2026a'
 
 enum DeprecationType {
     NEVER_SUPPORTED = 1,

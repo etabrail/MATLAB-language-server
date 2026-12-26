@@ -3,7 +3,7 @@
 
 MATLAB&reg; language server implements the Microsoft&reg; [Language Server Protocol](https://github.com/Microsoft/language-server-protocol) (LSP 3.17) for the MATLAB language. This maintained fork extends the upstream MathWorks server with **MATLAB Analysis Protocol v56** (`experimental.matlabAnalysisProtocol`) for source-revision-verified semantic navigation, cross-file struct dataflow analysis, transactional refactoring, and static test-impact selection in paired clients such as [Serena](https://github.com/etabrail/serena).
 
-MATLAB language server requires MATLAB version R2021b or later and Node.js version 26.0.0 or later (`node >= 26.0.0`). Older Node.js releases are not supported and the server exits at startup when run on them. Run the language server only in trusted workspaces.
+MATLAB language server requires MATLAB version R2026a or later and Node.js version 26.0.0 or later (`node >= 26.0.0`). It is tested on Windows and Linux; macOS may work but is not tested. With an older MATLAB release, the server refuses to rename and delete symbols and marks search results as incomplete. Older Node.js releases are not supported and the server exits at startup when run on them. Run the language server only in trusted workspaces.
 
 ## Standard LSP Features Implemented
 Standard LSP clients can connect without negotiating the custom analysis protocol and use the server's LSP 3.17 features:

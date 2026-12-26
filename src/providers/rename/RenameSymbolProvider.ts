@@ -181,8 +181,7 @@ class RenameSymbolProvider {
         if (!config.indexWorkspace) {
             return null
         }
-        const renameEnvInfo = await deps.renameEnvProvider.getEnvironmentInfo()
-        if (renameEnvInfo == null) {
+        if (await deps.renameEnvProvider.getEnvironmentInfo() == null) {
             return null
         }
         const refDeps: CrossFileReferencesDependencies = {
@@ -195,8 +194,7 @@ class RenameSymbolProvider {
             indexer: deps.indexer,
             requestType: RequestType.RenameSymbol,
             externalMetadataProvider: deps.externalMetadataProvider,
-            workspaceIndexTimeoutMs: resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs),
-            inheritNestedImports: renameEnvInfo.isR2019bOrLater
+            workspaceIndexTimeoutMs: resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
         }
 
         const target = await resolveTargetDescriptor(canonicalUri, analysisPosition, refDeps)

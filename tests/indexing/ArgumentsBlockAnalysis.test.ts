@@ -349,8 +349,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
                 fileInfoIndex,
                 pathResolver,
                 pathEpoch: 1,
-                isUriInWorkspace: () => true,
-                inheritNestedImports: true
+                isUriInWorkspace: () => true
             }
 
             const queryUsages = async (uri: string, pos: Position) => {
@@ -629,7 +628,7 @@ describe('ArgumentsBlockAnalysis (Phase 2 Component 2)', () => {
             assert.ok(chainedSUsages.coverageCauses.length > 0, 'Expected partial taint on trailing-segment NV escape')
         })
 
-        it('enforces polymorphism, R2019b+ wildcard/private precedence, and out-of-workspace shadowing in StaticReceiverTypeResolver (C7/C8/C9)', async () => {
+        it('enforces polymorphism, wildcard/private precedence, and out-of-workspace shadowing in StaticReceiverTypeResolver (C7/C8/C9)', async () => {
             const fileInfoIndex = new FileInfoIndex()
             const resolveMap = new Map<string, string>()
             const privateMap = new Map<string, string>()

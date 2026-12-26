@@ -319,9 +319,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         value: {
             namelengthmax: 63,
             keywords: new Set(['if', 'else', 'end', 'function', 'classdef']),
-            matlabRelease: 'R2026b',
-            isR2019bOrLater: true,
-            isR2026aOrLater: true
+            matlabRelease: 'R2026b'
         }
     }
     const renameEnvProvider: RenameEnvironmentProvider = {
@@ -2859,7 +2857,7 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         }
     })
 
-    it('uses release-aware import semantics on R2019a and fails closed when release info is unavailable', async () => {
+    it('lets a file-local function beat a wildcard import and fails closed on an unknown or unsupported MATLAB release', async () => {
         const h = await createDiskHarness()
         try {
             const pkgFSrc = 'function y = f()\n    y = 1;\nend\n'
@@ -2910,22 +2908,10 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
             }))
             await h.openDoc(pkgFUri)
 
-            // 1. On R2019a, `import pkg.*` outranks file-local `f`, so `caller.m:2` references `pkg.f` -> MUST refuse deletion!
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: new Set(['if', 'else', 'end', 'function', 'classdef']),
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
-            }
-            const r19aRes = await h.planSafeDelete(pkgFUri, [0, 13])
-            assertRefused(r19aRes, 'rejected')
-            assert.ok(
-                r19aRes.blockingSites.some(site => canonicalFileKey(site.uri) === canonicalFileKey(callerUri) && site.range.start.line === 2 && site.role === 'identifier'),
-                `Expected blocking reference at caller.m:2 on R2019a, got ${JSON.stringify(r19aRes)}`
-            )
+            // 1. The file-local `f` outranks `import pkg.*`, so `caller.m:2` does not reference `pkg.f`
+            assertPlanned(await h.planSafeDelete(pkgFUri, [0, 13]))
 
-            // 2. When MATLAB release metadata is unavailable, safe delete MUST fail closed with `partial`!
+            // 2. Without a supported MATLAB release, safe delete MUST fail closed with `partial`!
             h.envInfo.value = null
             const missingEnvRes = await h.planSafeDelete(pkgFUri, [0, 13])
             assertRefused(missingEnvRes, 'partial')

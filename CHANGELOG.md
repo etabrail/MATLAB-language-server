@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Raised the minimum MATLAB release to R2026a and limited the tests to Windows and Linux. Name resolution now follows only the rules of the supported releases. With an older or unknown release, `matlab/planMutation` refuses with `release_unavailable` and reference, implementation, field and test-impact results carry the `release_unavailable` limitation. Protocol v56 is unchanged, but the server no longer sends the causes `release_ambiguous` and `pre_r2026a_class_precedence`; a class folder on the MATLAB path is reported as `path_shadowing` or `step10_path_capture`.
 - Bumped `experimental.matlabAnalysisProtocol` to version 56. Retired server-generated prose `reason` fields from all four remaining closed-code diagnostic/evidence wire records so the server emits only structured codes and Serena owns display explanations after project admission:
   - `matlab/resolveTestImpact` `TestImpactGap` omits `reason` (exact keys `{ stage, code }` plus optional mutually exclusive anchor `seedIndex` | `entityId` | `uri`) and deduplicates structurally by `(stage, code, anchor)`.
   - `matlab/referencesWithStatus` unresolved-owner `ReferenceSite` entries replace free-text `ownerReason` with closed `ownerIssue` (`source_unavailable`, `parse_error`, `out_of_bounds`, `ambiguous_callable`, `ambiguous_section`, `ambiguous_class`, `boundary_straddle`).

@@ -277,7 +277,7 @@ function createHarness (opts: HarnessOptions): {
         pathSynchronizer,
         pathResolver,
         indexer: {} as unknown as Indexer,
-        inheritNestedImports: true,
+        releaseUnavailable: false,
         externalMetadataProvider: opts.externalMetadataProvider
     }
 

@@ -125,8 +125,7 @@ function makeFieldEngineWorkspace (files: ReadonlyArray<{ uri: string, source: s
         fileInfoIndex,
         pathResolver,
         pathEpoch: 1,
-        isUriInWorkspace: (u: string) => eligibleKeys.has(canonicalFileKey(u)),
-        inheritNestedImports: true
+        isUriInWorkspace: (u: string) => eligibleKeys.has(canonicalFileKey(u))
     }
 
     const query = async (uri: string, pos: Position): Promise<FieldPathUsageAnalysis> => {

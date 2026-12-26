@@ -549,24 +549,22 @@ const MATLAB_KEYWORDS = new Set([
 const MAX_EXPR_DEPTH = 40
 const MAX_STMT_DEPTH = 64
 
-const irCache = new WeakMap<MatlabCodeInfo, { readonly normalizedSourceText: string, readonly inheritNestedImports: boolean, readonly ir: FileFieldPathIR }>()
+const irCache = new WeakMap<MatlabCodeInfo, { readonly normalizedSourceText: string, readonly ir: FileFieldPathIR }>()
 
 export function getCachedOrExtractFileFieldPathIR (
     codeInfo: MatlabCodeInfo,
     normalizedSourceText: string,
-    fileFsPath: string,
-    inheritNestedImports = true
+    fileFsPath: string
 ): FileFieldPathIR {
     const cached = irCache.get(codeInfo)
     if (
         cached != null &&
-        cached.normalizedSourceText === normalizedSourceText &&
-        cached.inheritNestedImports === inheritNestedImports
+        cached.normalizedSourceText === normalizedSourceText
     ) {
         return cached.ir
     }
-    const ir = extractFileFieldPathIR(codeInfo, normalizedSourceText, fileFsPath, inheritNestedImports)
-    irCache.set(codeInfo, { normalizedSourceText, inheritNestedImports, ir })
+    const ir = extractFileFieldPathIR(codeInfo, normalizedSourceText, fileFsPath)
+    irCache.set(codeInfo, { normalizedSourceText, ir })
     return ir
 }
 
@@ -4832,8 +4830,7 @@ export function reanalyzeFieldScope (
 export function extractFileFieldPathIR (
     codeInfo: MatlabCodeInfo,
     normalizedSourceText: string,
-    fileFsPath: string,
-    inheritNestedImports = true
+    fileFsPath: string
 ): FileFieldPathIR {
     const uri = toCanonicalFileUri(codeInfo.uri)
     const canonicalKey = canonicalFileKey(uri)
@@ -4878,8 +4875,7 @@ export function extractFileFieldPathIR (
         codeInfo.globalScopeInfo,
         codeInfo.conditionalBlocks,
         EMPTY_SCOPE_IMPORT_TABLE,
-        uri,
-        inheritNestedImports
+        uri
     )
 
     const registerFunctionScope = (
@@ -4899,8 +4895,7 @@ export function extractFileFieldPathIR (
             fnScope,
             codeInfo.conditionalBlocks,
             parentImportTable,
-            uri,
-            inheritNestedImports
+            uri
         )
         const header = parseFunctionHeader(sourceIndex, fnScope)
         const rawScopeEnd = sourceIndex.positionToOffset(fnScope.range.end)

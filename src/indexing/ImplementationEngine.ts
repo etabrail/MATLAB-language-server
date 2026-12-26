@@ -57,7 +57,6 @@ import {
     ExternalTarget
 } from '../providers/navigation/ExternalTarget'
 import type PathResolver from '../providers/navigation/PathResolver'
-import type { RenameEnvironmentProvider } from '../refactoring/MatlabRenameEnvironmentService'
 import { RequestType } from './SymbolSearchService'
 import {
     canonicalFileKey,
@@ -136,13 +135,8 @@ export interface ImplementationDependencies {
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly classHierarchyIndex?: ClassHierarchyIndex
     readonly workspaceIndexTimeoutMs?: number
-    /** Null means release information was unavailable for this request. */
-    readonly inheritNestedImports: boolean | null
-}
-
-export async function implementationImportPolicy (provider?: RenameEnvironmentProvider): Promise<boolean | null> {
-    if (provider == null) return true
-    return (await provider.getEnvironmentInfo())?.isR2019bOrLater ?? null
+    /** The active MATLAB release is unknown or not supported. */
+    readonly releaseUnavailable: boolean
 }
 
 const CLASS_EXPECTED_KINDS: ReadonlySet<SymbolKind> = new Set([SymbolKind.Class])
@@ -619,8 +613,7 @@ async function resolveImplementationTarget (
         pathSynchronizer: deps.pathSynchronizer,
         pathResolver: deps.pathResolver,
         indexer: deps.indexer,
-        requestType: RequestType.Definition,
-        inheritNestedImports: deps.inheritNestedImports ?? true
+        requestType: RequestType.Definition
     })
 
     if (target.kind === 'class') {
@@ -1247,7 +1240,7 @@ function selectMember (
         isUriInConfiguredWorkspace(uri, deps.workspaceIndexer, config)
         ? { kind: 'local', declarationLocation: target.declarationLocation, expectedKinds: kinds }
         : { kind: 'external', externalTarget: createFileExternalTarget(name, kind, uri) }
-    return new ImplementationSelection(evaluated, kinds, deps.inheritNestedImports === null)
+    return new ImplementationSelection(evaluated, kinds, deps.releaseUnavailable)
 }
 
 /**
@@ -1280,7 +1273,7 @@ export async function evaluateImplementations (
                         : createMetadataExternalTarget(target.qualifiedName, 'method'))
                 : undefined
         )
-        return new ImplementationSelection(evaluatedTarget, METHOD_EXPECTED_KINDS, deps.inheritNestedImports === null).analyzed([], [])
+        return new ImplementationSelection(evaluatedTarget, METHOD_EXPECTED_KINDS, deps.releaseUnavailable).analyzed([], [])
     }
 
     if (target.kind === 'unsupported') {
@@ -1305,7 +1298,7 @@ export async function evaluateImplementations (
         const workspace = collectEligibleWorkspaceKeys(wsState, config, deps)
         if (target.kind === 'external_class_error') {
             const selection = new ImplementationSelection(
-                { kind: 'unresolved_external_class' }, CLASS_EXPECTED_KINDS, deps.inheritNestedImports === null
+                { kind: 'unresolved_external_class' }, CLASS_EXPECTED_KINDS, deps.releaseUnavailable
             )
             return selection.unresolved(workspace, {
                 subclassUri: target.subclassUri,
@@ -1319,7 +1312,7 @@ export async function evaluateImplementations (
             ? createFileExternalTarget(target.qualifiedName, 'class', target.uri)
             : createMetadataExternalTarget(target.qualifiedName, 'class')
         const selection = new ImplementationSelection(
-            { kind: 'external', externalTarget }, CLASS_EXPECTED_KINDS, deps.inheritNestedImports === null
+            { kind: 'external', externalTarget }, CLASS_EXPECTED_KINDS, deps.releaseUnavailable
         )
         const sealed = target.isSealed || hierarchy.getExternalClass(target.qualifiedName)?.metadata?.isSealed === true
         return evaluateClass(selection, externalClassNodeKey(target.qualifiedName), sealed, hierarchy, workspace)

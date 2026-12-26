@@ -22,21 +22,6 @@ function resultJson = resolveNamesToPaths(requestsJson)
     paths = repmat({''}, 1, n);
     errors = repmat({''}, 1, n);
 
-    if isMATLABReleaseOlderThan('R2023b')
-        for idx = 1:n
-            item = getItem(items, idx);
-            nm = char(string(item.name));
-            cf = char(string(item.contextFile));
-            try
-                paths{idx} = char(string(matlabls.handlers.navigation.resolveNameToPath(nm, cf)));
-            catch ME
-                errors{idx} = ME.message;
-            end
-        end
-        resultJson = jsonencode(struct('paths', {paths}, 'errors', {errors}));
-        return;
-    end
-
     % Step 1: Resolve each unique name once on the current MATLAB path.
     globalCache = containers.Map('KeyType', 'char', 'ValueType', 'char');
     globalErrs = containers.Map('KeyType', 'char', 'ValueType', 'char');

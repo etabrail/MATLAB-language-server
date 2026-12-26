@@ -552,7 +552,7 @@ describe('NavigationSupportProvider', () => {
             )
         })
 
-        it('threads release-aware inheritNestedImports from renameEnvProvider and reports unavailable release information', async () => {
+        it('lets a file-local function beat a wildcard import and reports an unknown or unsupported MATLAB release', async () => {
             const pkgFUri = 'file:///+pkg/f.m'
             const callerUri = 'file:///caller.m'
             const pkgFSrc = 'function y = f()\n    y = 1;\nend\n'
@@ -644,16 +644,14 @@ describe('NavigationSupportProvider', () => {
             let currentEnv: RenameEnvironmentInfo | null = {
                 namelengthmax: 63,
                 keywords: new Set(['if', 'end', 'function']),
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
+                matlabRelease: 'R2026b'
             }
             const renameEnvProvider: RenameEnvironmentProvider = {
                 getEnvironmentInfo: async () => currentEnv,
                 probeSymbolCollisions: async () => []
             }
 
-            const releaseAwareProvider = new NavigationSupportProvider(
+            const provider = new NavigationSupportProvider(
                 matlabLifecycleManager,
                 fileInfoIndex,
                 {} as Indexer,
@@ -665,18 +663,16 @@ describe('NavigationSupportProvider', () => {
                 renameEnvProvider
             )
 
-            // On R2019a, `import pkg.*` beats file-local `f`, so `caller.m:2` IS returned
-            const r19aRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
+            // The file-local `f` beats `import pkg.*`, so `caller.m:2` is not a reference to `pkg.f`
+            const localWinsRefs = await provider.handleReferencesWithStatusRequest(
                 createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), false, false),
                 documentManager
             )
-            assertCompleteNavigation(r19aRefs)
-            assert.deepStrictEqual(r19aRefs.files.filter(file => file.sites.length > 0).map(file => [
-                canonicalFileKey(file.revision.uri), file.sites.map(site => site.span.start.line)
-            ]), [[canonicalFileKey(callerUri), [2]]])
+            assertCompleteNavigation(localWinsRefs)
+            assert.deepStrictEqual(localWinsRefs.files.filter(file => file.sites.length > 0), [])
 
             currentEnv = null
-            const missingEnvRefs = await releaseAwareProvider.handleReferencesWithStatusRequest(
+            const missingEnvRefs = await provider.handleReferencesWithStatusRequest(
                 createBoundReferenceParams(pkgFUri, pkgFSrc, 1, Position.create(0, 13), true, true),
                 documentManager
             )

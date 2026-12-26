@@ -566,7 +566,7 @@ export class FieldCallAnalysis {
             return { isAmbiguous: true, wildcardExprs: [], candidateExprs: [] }
         }
 
-        // MATLAB R2019b+ precedence:
+        // MATLAB precedence:
         // 1. Exact import (`import pkg.fn`) outranks nested and file-local functions.
         const exact = imports.exactByAlias.get(leadName)
         if (exact != null) {

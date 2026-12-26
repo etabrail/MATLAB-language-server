@@ -14,7 +14,6 @@ import {
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, {
     FileIndexEntry,
-    FunctionOrUnboundIdentifier,
     MatlabClassdefInfo,
     MatlabCodeInfo,
     MatlabFunctionInfo,
@@ -53,7 +52,6 @@ import {
     readIdentifierAt,
     recoverClassRefMember,
     recoverDottedChainAt,
-    RecoveredDottedChain,
     ScopeImportTable,
     ScopedVisitContext,
     skipBlockCommentFromLineStart,
@@ -95,7 +93,6 @@ import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHe
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
 import { ExpressionFileResolution, isRegularFilePath, resolveExpressionFileOnly } from '../../indexing/ExpressionFileResolver'
-import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import {
@@ -117,7 +114,7 @@ import {
 
 export type DefinitionStatus = 'resolved' | 'external' | 'ambiguous' | 'unsupported' | 'not_found'
 
-export type DefinitionUnsupportedCause = 'unverified_target' | 'release_ambiguous'
+export type DefinitionUnsupportedCause = 'unverified_target'
 
 export type DefinitionCandidateInfo = StaticReceiverCandidateInfo
 
@@ -151,18 +148,15 @@ export interface DefinitionDependencies {
     readonly workspaceIndexer?: WorkspaceIndexer
     readonly pathSynchronizer?: PathSynchronizer
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
-    readonly renameEnvProvider?: RenameEnvironmentProvider
 }
 
 export interface PreparedDefinitionSession {
     readonly canonicalUri: string
     readonly codeInfo: MatlabCodeInfo
     readonly sourceIndex: SourceIndex | null
-    readonly releaseMode: 'r2019b_plus' | 'pre_r2019b' | 'unknown'
     readonly pathEpoch: number
     readonly isUriInWorkspace: (uri: string) => boolean
-    readonly primaryOwnedScopes: readonly ScopedVisitContext[]
-    readonly preR2019bOwnedScopes: readonly ScopedVisitContext[] | null
+    readonly ownedScopes: readonly ScopedVisitContext[]
     readonly ensureFileIndexed: (uri: string) => Promise<Readonly<FileIndexEntry> | undefined>
     readonly resolveAtPosition: (position: Position) => Promise<DefinitionWithStatusResult>
     readonly resolveNameInScope: (
@@ -557,69 +551,6 @@ function computeActiveDocumentRootUri (canonicalUri: string): string | null {
     return toCanonicalFileUri(dir)
 }
 
-function locationsMatch (a: readonly Location[], b: readonly Location[]): boolean {
-    if (a.length !== b.length) {
-        return false
-    }
-    for (let i = 0; i < a.length; i++) {
-        const la = a[i]
-        const lb = b[i]
-        if (
-            canonicalFileKey(la.uri) !== canonicalFileKey(lb.uri) ||
-            la.range.start.line !== lb.range.start.line ||
-            la.range.start.character !== lb.range.start.character ||
-            la.range.end.line !== lb.range.end.line ||
-            la.range.end.character !== lb.range.end.character
-        ) {
-            return false
-        }
-    }
-    return true
-}
-
-function definitionCandidateComparisonKey (candidate: DefinitionCandidateInfo): string {
-    if (candidate.kind === 'local') {
-        return JSON.stringify([
-            'local',
-            candidate.label,
-            canonicalFileKey(candidate.uri),
-            candidate.range.start.line,
-            candidate.range.start.character,
-            candidate.range.end.line,
-            candidate.range.end.character
-        ])
-    }
-    if (candidate.kind === 'external') {
-        return JSON.stringify(['external', candidate.label, externalTargetKey(candidate.externalTarget)])
-    }
-    return JSON.stringify(['label', candidate.label])
-}
-
-function definitionResultsMatch (a: DefinitionWithStatusResult, b: DefinitionWithStatusResult): boolean {
-    if (a.status !== b.status) {
-        return false
-    }
-    if (a.status === 'resolved') {
-        return locationsMatch(a.locations, b.locations)
-    }
-    if (a.status === 'external') {
-        const aKey = a.externalTarget != null ? externalTargetKey(a.externalTarget) : ''
-        const bKey = b.externalTarget != null ? externalTargetKey(b.externalTarget) : ''
-        return aKey === bKey && locationsMatch(a.locations, b.locations)
-    }
-    if (a.status === 'ambiguous' && b.status === 'ambiguous') {
-        const aKeys = a.candidates.map(definitionCandidateComparisonKey).sort().join('\0')
-        const bKeys = b.candidates.map(definitionCandidateComparisonKey).sort().join('\0')
-        const aCodes = normalizeAmbiguityCodes(a.ambiguityCodes).join('\0')
-        const bCodes = normalizeAmbiguityCodes(b.ambiguityCodes).join('\0')
-        return aKeys === bKeys && aCodes === bCodes
-    }
-    if (a.status === 'unsupported') {
-        return a.unsupportedCause === b.unsupportedCause
-    }
-    return true
-}
-
 function deduplicateLocations (locations: readonly Location[]): Location[] {
     const seen = new Set<string>()
     const result: Location[] = []
@@ -722,8 +653,7 @@ function skipBalancedParens (text: string, openOffset: number): number {
 function hasEnclosingVariableBinding (
     name: string,
     ctx: ScopedVisitContext,
-    sourceIndex: SourceIndex | null,
-    inheritNestedImports: boolean
+    sourceIndex: SourceIndex | null
 ): boolean {
     const scopeHasVar = (fnScope: MatlabFunctionScopeInfo): boolean => (
         fnScope.variables.has(name) ||
@@ -739,10 +669,6 @@ function hasEnclosingVariableBinding (
 
     const scopeChain: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
     const importChain: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
-
-    if (!inheritNestedImports) {
-        return scopeChain.some(scopeHasVar)
-    }
 
     for (let i = scopeChain.length - 1; i >= 0; i--) {
         if (scopeHasVar(scopeChain[i])) {
@@ -1181,14 +1107,6 @@ class DefinitionProvider {
         }
 
         const sourceIndex = SourceIndex.forEntry(refreshedEntry, documentManager, trackedView)
-        let releaseMode: 'r2019b_plus' | 'pre_r2019b' | 'unknown' = 'unknown'
-        if (this.deps.renameEnvProvider != null) {
-            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
-            if (envInfo != null) {
-                releaseMode = envInfo.isR2019bOrLater ? 'r2019b_plus' : 'pre_r2019b'
-            }
-        }
-        const inheritNestedImports = releaseMode !== 'pre_r2019b'
 
         let pathEpoch = this.deps.pathSynchronizer?.getPathEpoch() ?? 0
         if (this.deps.pathSynchronizer != null && typeof this.deps.pathSynchronizer.ensurePathReady === 'function') {
@@ -1227,16 +1145,13 @@ class DefinitionProvider {
             return false
         }
 
-        const primaryOwnedScopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
-        const preR2019bOwnedScopes = releaseMode === 'unknown'
-            ? collectOwnedScopes(codeInfo, sourceIndex, false)
-            : null
+        const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
 
         // Per-session memoization caches so multi-site consumers avoid redundant MVM/filesystem work
         const privateFileCache = new Map<string, string | null>()
         const expressionFileCache = new Map<string, ExpressionFileResolution>()
         const externalMFileCache = new Map<string, { location: Location, inferredKind?: ExternalFileTargetKind }>()
-        const metaAnalysisCache = new WeakMap<ScopedVisitContext[], ReturnType<typeof analyzeFileMetaClassReferences>>()
+        let metaAnalysis: ReturnType<typeof analyzeFileMetaClassReferences> | undefined
         const staticReceiverCache = new Map<string, ResolvedClassHandle>()
         const openDocsByKey = new Map<string, TextDocument>()
         for (const doc of documentManager.all()) {
@@ -1313,7 +1228,7 @@ class DefinitionProvider {
         // =====================================================================
         // Helper: Resolve a class name -> workspace_class | external_class | ambiguous | not_found
         // =====================================================================
-        const baseClassResolutionDeps = {
+        const classResolutionDeps = {
             fileInfoIndex: this.deps.fileInfoIndex,
             trackedView,
             pathResolver: this.deps.pathResolver,
@@ -1325,22 +1240,17 @@ class DefinitionProvider {
             resolvePrivateFile,
             resolveExpressionFile
         }
-        const r2019bClassResolutionDeps = { ...baseClassResolutionDeps, inheritNestedImports: true }
-        const preR2019bClassResolutionDeps = { ...baseClassResolutionDeps, inheritNestedImports: false }
-        const getClassResolutionDeps = (useR2019bSemantics: boolean): typeof r2019bClassResolutionDeps =>
-            useR2019bSemantics ? r2019bClassResolutionDeps : preR2019bClassResolutionDeps
 
         const resolveClassByName = async (
             rawClassName: string,
             contextUri: string,
-            activeImports?: ActiveImportsSnapshot,
-            useR2019bSemantics: boolean = inheritNestedImports
+            activeImports?: ActiveImportsSnapshot
         ): Promise<ResolvedClassHandle> => {
             return await resolveSharedClassByName(
                 rawClassName,
                 contextUri,
                 activeImports,
-                getClassResolutionDeps(useR2019bSemantics)
+                classResolutionDeps
             )
         }
 
@@ -2047,12 +1957,9 @@ class DefinitionProvider {
         // =====================================================================
         const resolveStaticReceiverClass = async (
             varName: string,
-            ctx: ScopedVisitContext,
-            activeOwnedScopes: ScopedVisitContext[],
-            useR2019bSemantics: boolean
+            ctx: ScopedVisitContext
         ): Promise<ResolvedClassHandle> => {
-            const modeTag = useR2019bSemantics ? 'cur' : 'pre'
-            const cacheKey = `${modeTag}\0${ctx.scopeKey}\0${varName}`
+            const cacheKey = `${ctx.scopeKey}\0${varName}`
             const cached = staticReceiverCache.get(cacheKey)
             if (cached != null) {
                 return cached
@@ -2063,8 +1970,8 @@ class DefinitionProvider {
                 codeInfo,
                 canonicalUri,
                 sourceIndex,
-                activeOwnedScopes,
-                getClassResolutionDeps(useR2019bSemantics)
+                ownedScopes,
+                classResolutionDeps
             )
             staticReceiverCache.set(cacheKey, res)
             return res
@@ -2136,13 +2043,11 @@ class DefinitionProvider {
         const resolveVariableMemberChain = async (
             components: readonly NamedRange[],
             selectedIdx: number,
-            ctx: ScopedVisitContext,
-            activeOwnedScopes: ScopedVisitContext[],
-            useR2019bSemantics: boolean
+            ctx: ScopedVisitContext
         ): Promise<DefinitionWithStatusResult> => {
             const varName = components[0].name
             const exprText = components.slice(0, selectedIdx + 1).map(c => c.name).join('.')
-            const receiverClass = await resolveStaticReceiverClass(varName, ctx, activeOwnedScopes, useR2019bSemantics)
+            const receiverClass = await resolveStaticReceiverClass(varName, ctx)
 
             if (receiverClass.kind === 'ambiguous') {
                 return ambiguousDefinition(receiverClass.ambiguityCodes, receiverClass.candidates)
@@ -2682,152 +2587,86 @@ class DefinitionProvider {
             }
         }
 
-        const resolveBareOrDottedCallForMode = async (
+        const resolveBareOrDottedCall = async (
             components: readonly NamedRange[],
             selectedIdx: number,
             isFunctionHandle: boolean,
             firstArgIdName: string | undefined,
-            ctxForMode: ScopedVisitContext,
-            activeOwnedScopes: ScopedVisitContext[],
-            useR2019bSemantics: boolean
+            ctx: ScopedVisitContext
         ): Promise<DefinitionWithStatusResult> => {
             const leadingComp = components[0]
             if (components.length === 1 && selectedIdx === 0) {
                 const bareName = leadingComp.name
-                const scopeImports = ctxForMode.importTable.getScopeImports()
+                const scopeImports = ctx.importTable.getScopeImports()
 
-                if (useR2019bSemantics) {
-                    if (ctxForMode.scope instanceof MatlabFunctionScopeInfo) {
-                        const frameScopes: MatlabFunctionScopeInfo[] = [...ctxForMode.parentFunctionScopes, ctxForMode.scope]
-                        const frameTables: ScopeImportTable[] = [...ctxForMode.parentImportTables, ctxForMode.importTable]
-                        for (let i = frameScopes.length - 1; i >= 0; i--) {
-                            const frameTable = frameTables[i]
-                            const ownAmbiguity = frameTable.getOwnAmbiguityForAlias(bareName)
-                            if (ownAmbiguity.length > 0) {
-                                return ambiguousDefinition(['import_scope'])
-                            }
-                            const ownExact = frameTable.getOwnExactByAlias().get(bareName)
-                            if (ownExact != null) {
-                                return await resolveWithImportsAndPackageCheck(
-                                    components,
-                                    0,
-                                    {
-                                        exactByAlias: new Map([[bareName, ownExact]]),
-                                        wildcardPrefixes: [],
-                                        isAmbiguous: false,
-                                        ambiguityReasons: [],
-                                        hasGlobalAmbiguity: false,
-                                        ambiguousAliases: new Map()
-                                    },
-                                    false
-                                )
-                            }
-                            const nested = frameScopes[i].functionScopes.get(bareName)?.functionScopeInfo
-                            if (nested != null) {
-                                return {
-                                    locations: [Location.create(toCanonicalFileUri(codeInfo.uri), nested.declarationNameId.range)],
-                                    status: 'resolved'
-                                }
-                            }
-                        }
-                    } else {
-                        const ownAmbiguity = ctxForMode.importTable.getOwnAmbiguityForAlias(bareName)
+                if (ctx.scope instanceof MatlabFunctionScopeInfo) {
+                    const frameScopes: MatlabFunctionScopeInfo[] = [...ctx.parentFunctionScopes, ctx.scope]
+                    const frameTables: ScopeImportTable[] = [...ctx.parentImportTables, ctx.importTable]
+                    for (let i = frameScopes.length - 1; i >= 0; i--) {
+                        const frameTable = frameTables[i]
+                        const ownAmbiguity = frameTable.getOwnAmbiguityForAlias(bareName)
                         if (ownAmbiguity.length > 0) {
                             return ambiguousDefinition(['import_scope'])
                         }
-                        if (scopeImports.exactByAlias.has(bareName)) {
-                            return await resolveWithImportsAndPackageCheck(components, 0, scopeImports, false)
+                        const ownExact = frameTable.getOwnExactByAlias().get(bareName)
+                        if (ownExact != null) {
+                            return await resolveWithImportsAndPackageCheck(
+                                components,
+                                0,
+                                {
+                                    exactByAlias: new Map([[bareName, ownExact]]),
+                                    wildcardPrefixes: [],
+                                    isAmbiguous: false,
+                                    ambiguityReasons: [],
+                                    hasGlobalAmbiguity: false,
+                                    ambiguousAliases: new Map()
+                                },
+                                false
+                            )
                         }
-                    }
-
-                    const fileFn = codeInfo.globalScopeInfo.functionScopes.get(bareName)
-                    if (fileFn?.functionScopeInfo != null && !fileFn.isMethod && !(fileFn.isPublic && codeInfo.package.length > 0)) {
-                        return {
-                            locations: [Location.create(toCanonicalFileUri(codeInfo.uri), fileFn.functionScopeInfo.declarationNameId.range)],
-                            status: 'resolved'
-                        }
-                    }
-
-                    if (scopeImports.wildcardPrefixes.length > 0) {
-                        const postWc = await resolveWithImportsAndPackageCheck(
-                            components,
-                            0,
-                            {
-                                exactByAlias: new Map(),
-                                wildcardPrefixes: scopeImports.wildcardPrefixes,
-                                isAmbiguous: false,
-                                ambiguityReasons: [],
-                                hasGlobalAmbiguity: false,
-                                ambiguousAliases: new Map()
-                            },
-                            false,
-                            { wildcardOnly: true }
-                        )
-                        if (postWc.status === 'resolved' || postWc.status === 'external' || postWc.status === 'ambiguous') {
-                            return postWc
-                        }
-                    }
-                } else {
-                    const ownAmbiguity = ctxForMode.importTable.getOwnAmbiguityForAlias(bareName)
-                    if (ownAmbiguity.length > 0) {
-                        return ambiguousDefinition(['import_scope'])
-                    }
-                    const ownExact = ctxForMode.importTable.getOwnExactByAlias().get(bareName)
-                    if (ownExact != null) {
-                        return await resolveWithImportsAndPackageCheck(
-                            components,
-                            0,
-                            {
-                                exactByAlias: new Map([[bareName, ownExact]]),
-                                wildcardPrefixes: [],
-                                isAmbiguous: false,
-                                ambiguityReasons: [],
-                                hasGlobalAmbiguity: false,
-                                ambiguousAliases: new Map()
-                            },
-                            false
-                        )
-                    }
-                    const ownWildcards = ctxForMode.importTable.getOwnWildcardPrefixes()
-                    if (ownWildcards.length > 0) {
-                        const preWc = await resolveWithImportsAndPackageCheck(
-                            components,
-                            0,
-                            {
-                                exactByAlias: new Map(),
-                                wildcardPrefixes: ownWildcards,
-                                isAmbiguous: false,
-                                ambiguityReasons: [],
-                                hasGlobalAmbiguity: false,
-                                ambiguousAliases: new Map()
-                            },
-                            false,
-                            { wildcardOnly: true }
-                        )
-                        if (preWc.status === 'resolved' || preWc.status === 'external' || preWc.status === 'ambiguous') {
-                            return preWc
-                        }
-                    }
-
-                    if (ctxForMode.scope instanceof MatlabFunctionScopeInfo) {
-                        const chain = [...ctxForMode.parentFunctionScopes, ctxForMode.scope]
-                        for (let i = chain.length - 1; i >= 0; i--) {
-                            const nested = chain[i].functionScopes.get(bareName)?.functionScopeInfo
-                            if (nested != null) {
-                                return {
-                                    locations: [Location.create(toCanonicalFileUri(codeInfo.uri), nested.declarationNameId.range)],
-                                    status: 'resolved'
-                                }
+                        const nested = frameScopes[i].functionScopes.get(bareName)?.functionScopeInfo
+                        if (nested != null) {
+                            return {
+                                locations: [Location.create(toCanonicalFileUri(codeInfo.uri), nested.declarationNameId.range)],
+                                status: 'resolved'
                             }
                         }
                     }
+                } else {
+                    const ownAmbiguity = ctx.importTable.getOwnAmbiguityForAlias(bareName)
+                    if (ownAmbiguity.length > 0) {
+                        return ambiguousDefinition(['import_scope'])
+                    }
+                    if (scopeImports.exactByAlias.has(bareName)) {
+                        return await resolveWithImportsAndPackageCheck(components, 0, scopeImports, false)
+                    }
+                }
 
-                    const fileFn = codeInfo.globalScopeInfo.functionScopes.get(bareName)
-                    if (fileFn?.functionScopeInfo != null && !fileFn.isMethod && !(fileFn.isPublic && codeInfo.package.length > 0)) {
-                        return {
-                            locations: [Location.create(toCanonicalFileUri(codeInfo.uri), fileFn.functionScopeInfo.declarationNameId.range)],
-                            status: 'resolved'
-                        }
+                const fileFn = codeInfo.globalScopeInfo.functionScopes.get(bareName)
+                if (fileFn?.functionScopeInfo != null && !fileFn.isMethod && !(fileFn.isPublic && codeInfo.package.length > 0)) {
+                    return {
+                        locations: [Location.create(toCanonicalFileUri(codeInfo.uri), fileFn.functionScopeInfo.declarationNameId.range)],
+                        status: 'resolved'
+                    }
+                }
+
+                if (scopeImports.wildcardPrefixes.length > 0) {
+                    const wildcard = await resolveWithImportsAndPackageCheck(
+                        components,
+                        0,
+                        {
+                            exactByAlias: new Map(),
+                            wildcardPrefixes: scopeImports.wildcardPrefixes,
+                            isAmbiguous: false,
+                            ambiguityReasons: [],
+                            hasGlobalAmbiguity: false,
+                            ambiguousAliases: new Map()
+                        },
+                        false,
+                        { wildcardOnly: true }
+                    )
+                    if (wildcard.status === 'resolved' || wildcard.status === 'external' || wildcard.status === 'ambiguous') {
+                        return wildcard
                     }
                 }
 
@@ -2839,7 +2678,7 @@ class DefinitionProvider {
 
                 // Step 7: Function-syntax object method call `method(obj, ...)`
                 if (!isFunctionHandle && firstArgIdName != null) {
-                    const firstArgClass = await resolveStaticReceiverClass(firstArgIdName, ctxForMode, activeOwnedScopes, useR2019bSemantics)
+                    const firstArgClass = await resolveStaticReceiverClass(firstArgIdName, ctx)
                     if (firstArgClass.kind === 'ambiguous') {
                         return ambiguousDefinition(firstArgClass.ambiguityCodes, firstArgClass.candidates)
                     }
@@ -2883,17 +2722,13 @@ class DefinitionProvider {
             return await resolveWithImportsAndPackageCheck(
                 components,
                 selectedIdx,
-                ctxForMode.importTable.getScopeImports(),
+                ctx.importTable.getScopeImports(),
                 false
             )
         }
 
-        const resolveStepsForMode = async (
-            activeOwnedScopes: ScopedVisitContext[],
-            useR2019bSemantics: boolean,
-            position: Position
-        ): Promise<DefinitionWithStatusResult> => {
-            const enclosingCtx = findEnclosingScopeContext(activeOwnedScopes, position)
+        const resolveAtPosition = async (position: Position): Promise<DefinitionWithStatusResult> => {
+            const enclosingCtx = findEnclosingScopeContext(ownedScopes, position)
 
             // =====================================================================
             // STEP 1: Direct declaration sites inside classdef
@@ -3076,11 +2911,7 @@ class DefinitionProvider {
             // STEP 4: Meta-class references (`?Cls`, `?pkg.Cls`, `Access = ?Friend`, `meta.class.fromName(...)`)
             // =====================================================================
             if (sourceIndex != null) {
-                let metaAnalysis = metaAnalysisCache.get(activeOwnedScopes)
-                if (metaAnalysis == null) {
-                    metaAnalysis = analyzeFileMetaClassReferences(codeInfo, sourceIndex, activeOwnedScopes)
-                    metaAnalysisCache.set(activeOwnedScopes, metaAnalysis)
-                }
+                metaAnalysis ??= analyzeFileMetaClassReferences(codeInfo, sourceIndex, ownedScopes)
                 for (const metaRef of metaAnalysis.references) {
                     const matchedCompIdx = metaRef.components.findIndex(c => isPositionWithinRange(position, c.range))
                     const inFullRange = isPositionWithinRange(position, metaRef.fullRange)
@@ -3277,9 +3108,7 @@ class DefinitionProvider {
                     return await resolveVariableMemberChain(
                         recovered.components,
                         selectedIdx,
-                        enclosingCtx,
-                        activeOwnedScopes,
-                        useR2019bSemantics
+                        enclosingCtx
                     )
                 }
             }
@@ -3315,7 +3144,7 @@ class DefinitionProvider {
                             const prefixComponents = splitClassRefComponents(sourceIndex, classRef)
                             const allComponents = [...prefixComponents, ...recovered.trailingComponents]
                             const selectedIdx = prefixComponents.length + trailingIdx
-                            const refCtx = findEnclosingScopeContext(activeOwnedScopes, classRef.range.start)
+                            const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
                             return await resolveWithImportsAndPackageCheck(
                                 allComponents,
                                 selectedIdx,
@@ -3326,7 +3155,7 @@ class DefinitionProvider {
                     }
 
                     if (isPositionWithinRange(position, classRef.range)) {
-                        const refCtx = findEnclosingScopeContext(activeOwnedScopes, classRef.range.start)
+                        const refCtx = findEnclosingScopeContext(ownedScopes, classRef.range.start)
                         const refScopeImports = refCtx.importTable.getScopeImports()
                         // Own non-packaged class name inside the classdef file (only when not shadowed by import or private/)
                         if (
@@ -3377,55 +3206,6 @@ class DefinitionProvider {
             // =====================================================================
             // STEP 8: Function / unbound references + dot-member & named-handle recovery
             // =====================================================================
-            const resolveRecoveredReferenceForMode = async (
-                recovered: RecoveredDottedChain,
-                selectedIdx: number,
-                ref: FunctionOrUnboundIdentifier,
-                ctxForMode: ScopedVisitContext,
-                useR2019bSemantics: boolean
-            ): Promise<DefinitionWithStatusResult> => {
-            // Check Step 1: Enclosing variable shadowing (excluding `@fn` handles)
-                const leadingComp = recovered.components[0]
-                if (
-                    !recovered.isFunctionHandle &&
-                hasEnclosingVariableBinding(leadingComp.name, ctxForMode, sourceIndex, useR2019bSemantics)
-                ) {
-                    if (selectedIdx === 0) {
-                        const localDefs = await SymbolSearchService.findDefinitions(
-                            canonicalUri,
-                            position,
-                            this.deps.fileInfoIndex,
-                            documentManager,
-                            this.deps.pathResolver,
-                            this.deps.indexer,
-                            RequestType.Definition,
-                            trackedView
-                        )
-                        if (localDefs.length > 0) {
-                            return { locations: deduplicateLocations(localDefs), status: 'resolved' }
-                        }
-                        return { locations: [], status: 'not_found' }
-                    }
-                    return await resolveVariableMemberChain(
-                        recovered.components,
-                        selectedIdx,
-                        ctxForMode,
-                        activeOwnedScopes,
-                        useR2019bSemantics
-                    )
-                }
-
-                return await resolveBareOrDottedCallForMode(
-                    recovered.components,
-                    selectedIdx,
-                    recovered.isFunctionHandle,
-                    ref.firstArgIdName,
-                    ctxForMode,
-                    activeOwnedScopes,
-                    useR2019bSemantics
-                )
-            }
-
             for (const refInfo of enclosingCtx.scope.functionOrUnboundReferences.values()) {
                 for (const ref of refInfo.references) {
                     const recovered = sourceIndex != null
@@ -3456,12 +3236,36 @@ class DefinitionProvider {
                         }
                     }
 
-                    return await resolveRecoveredReferenceForMode(
-                        recovered,
+                    // Check Step 1: Enclosing variable shadowing (excluding `@fn` handles)
+                    if (
+                        !recovered.isFunctionHandle &&
+                        hasEnclosingVariableBinding(recovered.components[0].name, enclosingCtx, sourceIndex)
+                    ) {
+                        if (selectedIdx === 0) {
+                            const localDefs = await SymbolSearchService.findDefinitions(
+                                canonicalUri,
+                                position,
+                                this.deps.fileInfoIndex,
+                                documentManager,
+                                this.deps.pathResolver,
+                                this.deps.indexer,
+                                RequestType.Definition,
+                                trackedView
+                            )
+                            if (localDefs.length > 0) {
+                                return { locations: deduplicateLocations(localDefs), status: 'resolved' }
+                            }
+                            return { locations: [], status: 'not_found' }
+                        }
+                        return await resolveVariableMemberChain(recovered.components, selectedIdx, enclosingCtx)
+                    }
+
+                    return await resolveBareOrDottedCall(
+                        recovered.components,
                         selectedIdx,
-                        ref,
-                        enclosingCtx,
-                        useR2019bSemantics
+                        recovered.isFunctionHandle,
+                        ref.firstArgIdName,
+                        enclosingCtx
                     )
                 }
             }
@@ -3502,136 +3306,32 @@ class DefinitionProvider {
             return { locations: [], status: 'not_found' }
         }
 
-        const resolveAtPosition = async (position: Position): Promise<DefinitionWithStatusResult> => {
-            if (releaseMode !== 'unknown' || preR2019bOwnedScopes == null) {
-                return await resolveStepsForMode(primaryOwnedScopes, releaseMode !== 'pre_r2019b', position)
-            }
-
-            // Unknown MATLAB release: when any scope in the file contains an import or import ambiguity,
-            // compare R2019b+ vs pre-R2019b across ALL resolution steps (meta-class, superclass dispatch,
-            // variable receivers, class references, and function/unbound references) and fail closed
-            // (`unsupported`) if the two release semantics diverge.
-            const anyScopeHasImport =
-                primaryOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity) ||
-                preR2019bOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity)
-            const r2019bResult = await resolveStepsForMode(primaryOwnedScopes, true, position)
-            if (!anyScopeHasImport) {
-                return r2019bResult
-            }
-            const pre2019bResult = await resolveStepsForMode(preR2019bOwnedScopes, false, position)
-            if (definitionResultsMatch(r2019bResult, pre2019bResult)) {
-                return r2019bResult
-            }
-            return {
-                locations: [],
-                status: 'unsupported',
-                unsupportedCause: 'release_ambiguous',
-                reason: 'Cannot resolve symbol: MATLAB release version is unavailable and resolution depends on R2019a vs R2019b+ import semantics.'
-            }
-        }
-
-        const resolveNameInScopeForMode = async (
+        const resolveNameInScope = async (
             dottedName: string,
-            activeOwnedScopes: ScopedVisitContext[],
-            useR2019bSemantics: boolean,
             scopePosition: Position,
             options?: { isFunctionHandle?: boolean }
         ): Promise<DefinitionWithStatusResult> => {
-            const ctx = findEnclosingScopeContext(activeOwnedScopes, scopePosition)
+            const ctx = findEnclosingScopeContext(ownedScopes, scopePosition)
             const parts = dottedName.split('.').filter(p => p.length > 0)
             if (parts.length === 0) {
                 return { locations: [], status: 'not_found', reason: `Empty target name "${dottedName}".` }
             }
             const dummyRange = Range.create(scopePosition, scopePosition)
             const components: NamedRange[] = parts.map(name => ({ name, range: dummyRange }))
-            return await resolveBareOrDottedCallForMode(
+            return await resolveBareOrDottedCall(
                 components,
                 components.length - 1,
                 options?.isFunctionHandle ?? false,
                 undefined,
-                ctx,
-                activeOwnedScopes,
-                useR2019bSemantics
+                ctx
             )
-        }
-
-        const resolveNameInScope = async (
-            dottedName: string,
-            scopePosition: Position,
-            options?: { isFunctionHandle?: boolean }
-        ): Promise<DefinitionWithStatusResult> => {
-            if (releaseMode !== 'unknown' || preR2019bOwnedScopes == null) {
-                return await resolveNameInScopeForMode(
-                    dottedName,
-                    primaryOwnedScopes,
-                    releaseMode !== 'pre_r2019b',
-                    scopePosition,
-                    options
-                )
-            }
-            const anyScopeHasImport =
-                primaryOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity) ||
-                preR2019bOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity)
-            const r2019bResult = await resolveNameInScopeForMode(dottedName, primaryOwnedScopes, true, scopePosition, options)
-            if (!anyScopeHasImport) {
-                return r2019bResult
-            }
-            const pre2019bResult = await resolveNameInScopeForMode(dottedName, preR2019bOwnedScopes, false, scopePosition, options)
-            if (definitionResultsMatch(r2019bResult, pre2019bResult)) {
-                return r2019bResult
-            }
-            return {
-                locations: [],
-                status: 'unsupported',
-                unsupportedCause: 'release_ambiguous',
-                reason: `Cannot resolve "${dottedName}": MATLAB release version is unavailable and resolution depends on R2019a vs R2019b+ import semantics.`
-            }
-        }
-
-        const resolvedClassHandlesMatch = (a: ResolvedClassHandle, b: ResolvedClassHandle): boolean => {
-            if (a.kind !== b.kind) {
-                return false
-            }
-            if (a.kind === 'workspace_class' && b.kind === 'workspace_class') {
-                return a.canonicalKey === b.canonicalKey
-            }
-            if (a.kind === 'external_class' && b.kind === 'external_class') {
-                return a.qualifiedName === b.qualifiedName
-            }
-            if (a.kind === 'primitive_type' && b.kind === 'primitive_type') {
-                return a.qualifiedName.toLowerCase() === b.qualifiedName.toLowerCase()
-            }
-            if (a.kind === 'ambiguous' && b.kind === 'ambiguous') {
-                return a.ambiguityCodes.join(',') === b.ambiguityCodes.join(',')
-            }
-            return true
         }
 
         const resolveReceiverClassAtScope = async (
             varName: string,
             scopePosition: Position
         ): Promise<ResolvedClassHandle> => {
-            const ctx = findEnclosingScopeContext(primaryOwnedScopes, scopePosition)
-            const r2019bHandle = await resolveStaticReceiverClass(varName, ctx, primaryOwnedScopes, releaseMode !== 'pre_r2019b')
-            if (releaseMode !== 'unknown' || preR2019bOwnedScopes == null) {
-                return r2019bHandle
-            }
-            const anyScopeHasImport =
-                primaryOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity) ||
-                preR2019bOwnedScopes.some(s => s.importTable.hasAnyImportOrAmbiguity)
-            if (!anyScopeHasImport) {
-                return r2019bHandle
-            }
-            const preCtx = findEnclosingScopeContext(preR2019bOwnedScopes, scopePosition)
-            const pre2019bHandle = await resolveStaticReceiverClass(varName, preCtx, preR2019bOwnedScopes, false)
-            if (resolvedClassHandlesMatch(r2019bHandle, pre2019bHandle)) {
-                return r2019bHandle
-            }
-            return {
-                kind: 'ambiguous',
-                ambiguityCodes: ['import_scope'],
-                candidates: []
-            }
+            return await resolveStaticReceiverClass(varName, findEnclosingScopeContext(ownedScopes, scopePosition))
         }
 
         const checkBuiltins = async (names: readonly string[]): Promise<ReadonlySet<string>> => {
@@ -3645,11 +3345,9 @@ class DefinitionProvider {
             canonicalUri,
             codeInfo,
             sourceIndex,
-            releaseMode,
             pathEpoch,
             isUriInWorkspace,
-            primaryOwnedScopes,
-            preR2019bOwnedScopes,
+            ownedScopes,
             ensureFileIndexed,
             resolveAtPosition,
             resolveNameInScope,

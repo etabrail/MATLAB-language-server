@@ -1737,7 +1737,6 @@ async function checkNonStructClassReceiver (
         externalMetadataProvider: deps.externalMetadataProvider,
         pathEpoch: deps.pathEpoch,
         isUriInWorkspace: deps.isUriInWorkspace,
-        inheritNestedImports: deps.inheritNestedImports,
         requireSingleParamForSelfReceiver: true
     }
     const receiverClass = await resolveStaticReceiverClass(

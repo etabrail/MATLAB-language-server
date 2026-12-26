@@ -803,8 +803,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
             fileInfoIndex: h.fileInfoIndex,
             pathResolver: h.pathResolver,
             pathEpoch: 1,
-            isUriInWorkspace: () => true,
-            inheritNestedImports: true
+            isUriInWorkspace: () => true
         }
         const cached = await buildWorkspaceFieldSolveCache({
             eligibleKeys,
@@ -914,8 +913,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                 resolvePath: async (name: string) => (name === 'readVal' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const })
             } as unknown as Parameters<typeof buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
             pathEpoch: 1,
-            isUriInWorkspace: () => true,
-            inheritNestedImports: true
+            isUriInWorkspace: () => true
         }
         const cached = await buildWorkspaceFieldSolveCache({
             eligibleKeys,
@@ -1001,8 +999,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                     }
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
-                isUriInWorkspace: () => true,
-                inheritNestedImports: true
+                isUriInWorkspace: () => true
             }
         }
         assert.strictEqual(await errGetOrBuild('err-key', errSolveOpts), undefined)
@@ -1099,8 +1096,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                     }
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
-                isUriInWorkspace: () => true,
-                inheritNestedImports: true
+                isUriInWorkspace: () => true
             }
         })
         const provPriv = h.provider as unknown as {
@@ -1251,8 +1247,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                     resolvePath: async () => ({ status: 'not_found' as const })
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
-                isUriInWorkspace: () => true,
-                inheritNestedImports: true
+                isUriInWorkspace: () => true
             }
         })
         assert.ok(first?.budgetExceededReason != null && first.budgetExceededReason.includes('graph node budget'))
@@ -1319,8 +1314,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                     }
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
-                isUriInWorkspace: () => true,
-                inheritNestedImports: true
+                isUriInWorkspace: () => true
             }
         })
         const shape = await FieldPathEngine.describeStructShape({
@@ -1340,8 +1334,7 @@ describe('FieldPathProvider (Wave 9a)', () => {
                     resolvePath: async (name: string) => name === 'helper' ? makeResolvedPathResult(helperUri) : { status: 'not_found' as const }
                 } as unknown as Parameters<typeof FieldPathEngine.buildWorkspaceFieldSolveCache>[0]['deps']['pathResolver'],
                 pathEpoch: 1,
-                isUriInWorkspace: () => true,
-                inheritNestedImports: true
+                isUriInWorkspace: () => true
             }
         })
         assert.strictEqual(shape.outcome, 'analyzed')

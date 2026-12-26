@@ -37,6 +37,7 @@ import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from './PathResolver'
 import { ExternalClassMetadataProvider } from '../../indexing/ClassHierarchyIndex'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
+import { CURRENT_MIN_RELEASE } from '../../utils/DeprecationUtils'
 import NotificationService, { Notification } from '../../notifications/NotificationService'
 import { findOpenDocumentByUri, parseEventDeclarations, SourceIndex } from '../../indexing/MatlabSourceRecovery'
 import { createHierarchicalDocumentSymbols } from '../../indexing/MatlabSymbolTree'
@@ -172,16 +173,8 @@ class NavigationSupportProvider {
             )
         }
 
-        let inheritNestedImports = true
-        let missingReleaseEnv = false
-        if (this.renameEnvProvider != null) {
-            const envInfo = await this.renameEnvProvider.getEnvironmentInfo()
-            if (envInfo != null) {
-                inheritNestedImports = envInfo.isR2019bOrLater
-            } else {
-                missingReleaseEnv = true
-            }
-        }
+        const missingReleaseEnv = this.renameEnvProvider != null &&
+            await this.renameEnvProvider.getEnvironmentInfo() == null
 
         const openDoc = findOpenDocumentByUri(documentManager, params.textDocument.uri)
         const analysisPos = lspPositionToAnalysisPosition(params.position, hasUtf8Bom(openDoc))
@@ -202,8 +195,7 @@ class NavigationSupportProvider {
                 pathResolver: this.pathResolver,
                 indexer: this.indexer,
                 requestType: RequestType.References,
-                externalMetadataProvider: this.externalClassMetadataProvider,
-                inheritNestedImports
+                externalMetadataProvider: this.externalClassMetadataProvider
             }
         )
 
@@ -212,7 +204,7 @@ class NavigationSupportProvider {
                 ...result,
                 locations: shiftLocationsForOpenBom(result.locations, documentManager),
                 status: 'partial',
-                reason: 'Could not determine MATLAB release information from MVM; release-aware import precedence could not be verified as complete.'
+                reason: `The MATLAB release is unknown or older than ${CURRENT_MIN_RELEASE}; import precedence could not be verified as complete.`
             }
         }
         return result != null

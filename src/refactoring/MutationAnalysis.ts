@@ -27,6 +27,7 @@ import { canonicalFileKey } from '../utils/CanonicalUriUtils'
 import { isMFile } from '../utils/FileNameUtils'
 import type { ContractReasonCode } from './MatlabContractGuards'
 import { RenameEnvironmentInfo } from './MatlabRenameEnvironmentService'
+import { CURRENT_MIN_RELEASE } from '../utils/DeprecationUtils'
 import { RenameCollisionInfo } from './MatlabRenameValidator'
 import type { ExpectedDirectoryTree } from './MutationResourceInventory'
 
@@ -147,7 +148,7 @@ export async function analyzeMutation (
     selection?.guard.throwIfCancelled()
     const environment = await deps.renameEnvProvider.getEnvironmentInfo()
     if (environment == null) {
-        return refuse('partial', 'release_unavailable', 'Cannot verify import precedence without MATLAB release information.')
+        return refuse('partial', 'release_unavailable', `Cannot verify name resolution because the MATLAB release is unknown or older than ${CURRENT_MIN_RELEASE}.`)
     }
 
     selection?.guard.throwIfCancelled()
@@ -179,8 +180,7 @@ export async function analyzeMutation (
     const view = { ...deps, documentManager, trackedView: selection?.tracker }
     const attempt = await runSingleCrossFileReferencesAttempt(canonicalUri, position, {
         ...view,
-        requestType: rename ? RequestType.RenameSymbol : RequestType.References,
-        inheritNestedImports: environment.isR2019bOrLater
+        requestType: rename ? RequestType.RenameSymbol : RequestType.References
     }, {
         includeContentHashes: selection != null,
         preparedWorkspace: workspace,

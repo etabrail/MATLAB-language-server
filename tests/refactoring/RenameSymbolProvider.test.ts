@@ -169,9 +169,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         value: {
             namelengthmax: 63,
             keywords: DEFAULT_MATLAB_KEYWORDS,
-            matlabRelease: 'R2026b',
-            isR2019bOrLater: true,
-            isR2026aOrLater: true
+            matlabRelease: 'R2026b'
         } as RenameEnvironmentInfo
     }
 
@@ -520,6 +518,14 @@ async function addLocalFunction (h: RenameTestHarness): Promise<string> {
             ]
         }
     }))
+}
+
+function sortedLocalEdits (result: PublishedMutation, uri: string): Array<[number, number, number, string]> {
+    const docEdits = (result.workspaceEdit.documentChanges ?? []).filter((c): c is TextDocumentEdit => 'textDocument' in c)
+    assert.deepStrictEqual(docEdits.map(e => e.textDocument), [{ uri, version: 1 }])
+    return docEdits[0].edits
+        .map(e => [e.range.start.line, e.range.start.character, e.range.end.character, e.newText] as [number, number, number, string])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1])
 }
 
 describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
@@ -3212,14 +3218,6 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             return uri
         }
         const readDemoFile = async (h: RenameTestHarness): Promise<string> => await fs.readFile(path.join(h.rootDir, 'demo.m'), 'utf8')
-        const sortedLocalEdits = (result: PublishedMutation, uri: string): Array<[number, number, number, string]> => {
-            const docEdits = (result.workspaceEdit.documentChanges ?? []).filter((c): c is TextDocumentEdit => 'textDocument' in c)
-            assert.deepStrictEqual(docEdits.map(e => e.textDocument), [{ uri, version: 1 }])
-            return docEdits[0].edits
-                .map(e => [e.range.start.line, e.range.start.character, e.range.end.character, e.newText] as [number, number, number, string])
-                .sort((a, b) => a[0] - b[0] || a[1] - b[1])
-        }
-
         it('local: reports the single local declaration at 5:9 across all affected scopes', async () => {
             const h = await createRenameHarness()
             try {
@@ -4389,7 +4387,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
         })
 
-        it('import: child parameter rename inherits a parent exact import on R2019b+ but not on pre-R2019b', async () => {
+        it('import: child parameter rename inherits a parent exact import', async () => {
             const h = await createRenameHarness()
             try {
                 await addPackageFn(h, 'pkg', 'taken')
@@ -4416,83 +4414,12 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 const before = await readDemoFile(h)
                 await h.openDoc(uri)
 
-                const modernRes = await h.planRename(uri, [2, 20], 'taken')
-                assertRefused(modernRes, 'rejected')
-                assert.deepStrictEqual(modernRes.collisions, [
+                const res = await h.planRename(uri, [2, 20], 'taken')
+                assertRefused(res, 'rejected')
+                assert.deepStrictEqual(res.collisions, [
                     { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(1, 15, 1, 20) }
                 ])
 
-                h.envInfo.value = {
-                    namelengthmax: 63,
-                    keywords: DEFAULT_MATLAB_KEYWORDS,
-                    matlabRelease: 'R2019a',
-                    isR2019bOrLater: false,
-                    isR2026aOrLater: false
-                }
-                const legacyRes = await h.planRename(uri, [2, 20], 'taken')
-                assertPlanned(legacyRes)
-                assert.deepStrictEqual(sortedLocalEdits(legacyRes, uri), [
-                    [2, 20, 21, 'taken'],
-                    [3, 8, 9, 'taken'],
-                    [3, 12, 13, 'taken']
-                ])
-                assert.strictEqual(await readDemoFile(h), before)
-            } finally {
-                await h.cleanup()
-            }
-        })
-
-        it('import: pre-R2019b outer variable rename hitting a nested exact import reports explicit_import binding_conflict', async () => {
-            const h = await createRenameHarness()
-            try {
-                await addPackageFn(h, 'pkg', 'taken')
-                h.envInfo.value = {
-                    namelengthmax: 63,
-                    keywords: DEFAULT_MATLAB_KEYWORDS,
-                    matlabRelease: 'R2019a',
-                    isR2019bOrLater: false,
-                    isR2026aOrLater: false
-                }
-                const uri = await addDemoFile(h, [
-                    'function demo()',
-                    '    x = 42;',
-                    '    function inner()',
-                    '        import pkg.taken',
-                    '        y = taken();',
-                    '    end',
-                    'end'
-                ], [
-                    makeFn('demo', [0, 9, 0, 13], [0, 0, 6, 3], {
-                        variableDefinitions: [makeRef(1, 4, 'x')],
-                        variableReferences: [makeRef(1, 4, 'x')],
-                        nestedScopes: [
-                            makeFn('inner', [2, 13, 2, 18], [2, 4, 5, 7], {
-                                isPublic: false,
-                                variableDefinitions: [makeRef(4, 8, 'y')],
-                                variableReferences: [makeRef(4, 8, 'y')],
-                                functionOrUnboundReferences: [makeRef(3, 8, 'import'), makeRef(3, 15, 'pkg.taken'), makeRef(4, 12, 'taken')]
-                            })
-                        ]
-                    })
-                ])
-                const before = await readDemoFile(h)
-                await h.openDoc(uri)
-
-                const res = await h.planRename(uri, [1, 4], 'taken')
-                assertRefused(res, 'rejected')
-                assert.deepStrictEqual(res.collisions, [
-                    { kind: 'binding_conflict', bindingKind: 'explicit_import', uri, range: Range.create(3, 19, 3, 24) },
-                    { kind: 'site_conflict', cause: 'shadows_bare_reference', uri, range: Range.create(4, 12, 4, 17) }
-                ])
-                await assert.rejects(
-                    async () => await h.renameProvider.handleRenameRequest(
-                        { textDocument: { uri }, position: Position.create(1, 4), newName: 'taken' },
-                        h.documentManager
-                    ),
-                    (err: unknown) => err instanceof ResponseError &&
-                        err.code === ErrorCodes.InvalidRequest &&
-                        err.message === 'Name "taken" collides with explicit import "pkg.taken" in scope "fn:2:4:inner".'
-                )
                 assert.strictEqual(await readDemoFile(h), before)
             } finally {
                 await h.cleanup()
@@ -4704,7 +4631,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertRefused(revReject, 'rejected')
             assert.ok(revReject.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step5_wildcard_reverse_capture'))
 
-            // Now test root function `rootFn.m` captured at Step 6 (`private/`), Step 7 (object method), Step 8 (Simulink), & pre-R2026a `@Class`
+            // Now test root function `rootFn.m` captured at Step 6 (`private/`), Step 7 (object method), Step 8 (Simulink), & Step 10 (`@Class` constructor)
             const rootFnSrc = 'function y = rootFn(a)\n    y = a;\nend\n'
             const rootFnUri = await h.addDiskFile('lib/rootFn.m', rootFnSrc, makeCodeInfo({
                 globalScope: {
@@ -4780,14 +4707,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 (c.kind === 'site_conflict' && c.cause === 'step8_simulink_model_capture')
             ))
 
-            // Step 10 pre-R2026a `@Class` precedence
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2025b',
-                isR2019bOrLater: true,
-                isR2026aOrLater: false
-            }
+            // Step 10: `@Class` constructor on the path
             const oldStyleClassPath = process.platform === 'win32'
                 ? 'C:\\other\\@OldStyleCls\\OldStyleCls.m'
                 : '/other/@OldStyleCls/OldStyleCls.m'
@@ -4799,10 +4719,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 existCode: 2,
                 hasLoadedSimulinkModel: false
             })
-            const pre26a = await h.planRename(rootFnUri, [0, 14], 'OldStyleCls')
-            assertRefused(pre26a, 'rejected')
-            assert.ok(pre26a.collisions.some(c =>
-                (c.kind === 'destination_conflict' || c.kind === 'site_conflict') && c.cause === 'pre_r2026a_class_precedence'
+            const step10 = await h.planRename(rootFnUri, [0, 14], 'OldStyleCls')
+            assertRefused(step10, 'rejected')
+            assert.ok(step10.collisions.some(c =>
+                (c.kind === 'destination_conflict' && c.cause === 'path_shadowing') ||
+                (c.kind === 'site_conflict' && c.cause === 'step10_path_capture')
             ))
         } finally {
             await h.cleanup()
@@ -5234,6 +5155,36 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
+    it('provides no environment information for a MATLAB release which is not supported', async () => {
+        let envCalls = 0
+        let matlabRelease = 'R2025b'
+        const mockMvm = {
+            isReady: () => true,
+            feval: async () => {
+                envCalls += 1
+                return { result: [{ status: 'ok', namelengthmax: 63, keywords: ['if', 'end'], matlabRelease }] }
+            }
+        } as any
+        const svc = new MatlabRenameEnvironmentService(mockMvm)
+        assert.strictEqual(await svc.getEnvironmentInfo(), null)
+        assert.strictEqual(await svc.getEnvironmentInfo(), null)
+        assert.strictEqual(envCalls, 1, 'The release of a session does not change')
+
+        for (const supported of ['R2026a', 'R2026b', 'R2027a']) {
+            matlabRelease = supported
+            svc.invalidateSessionCache()
+            assert.strictEqual((await svc.getEnvironmentInfo())?.matlabRelease, supported)
+        }
+
+        // An unknown release is not cached, so the next request asks MATLAB again
+        matlabRelease = ''
+        svc.invalidateSessionCache()
+        envCalls = 0
+        assert.strictEqual(await svc.getEnvironmentInfo(), null)
+        assert.strictEqual(await svc.getEnvironmentInfo(), null)
+        assert.strictEqual(envCalls, 2)
+    })
+
     it('unwraps 1x1 MDA struct arrays, validates strict booleans, and never persistently caches collision probes', async () => {
         let envCalls = 0
         let probeCalls = 0
@@ -5252,9 +5203,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                                 status: ['ok'],
                                 namelengthmax: [63],
                                 keywords: [{ mwtype: 'cell', mwsize: [1, 2], mwdata: ['if', 'end'] }],
-                                matlabRelease: ['R2026b'],
-                                isR2019bOrLater: [true],
-                                isR2026aOrLater: [true]
+                                matlabRelease: ['R2026b']
                             }
                         }]
                     }
@@ -5328,8 +5277,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         const env = await svc.getEnvironmentInfo()
         assert.ok(env != null)
         assert.strictEqual(env?.namelengthmax, 63)
-        assert.strictEqual(env?.isR2019bOrLater, true)
-        assert.strictEqual(env?.isR2026aOrLater, true)
+        assert.strictEqual(env?.matlabRelease, 'R2026b')
         assert.ok(env?.keywords.has('if'))
         assert.strictEqual(envCalls, 1)
 
@@ -5630,10 +5578,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('enforces R2019b+ exact import conflicts, continued call Step 7 dispatch, Step 7 static/private exclusions, and exact which entry parsing', async () => {
+    it('enforces exact import conflicts, continued call Step 7 dispatch, Step 7 static/private exclusions, and exact which entry parsing', async () => {
         const h = await createRenameHarness()
         try {
-            // 1. R2019b+ exact import vs same-scope nested function conflict
+            // 1. Exact import vs same-scope nested function conflict
             const pkgFnSrc = 'function y = pkgFn(x)\n    y = x + 1;\nend\n'
             const pkgFnUri = await h.addDiskFile('+mypkg/pkgFn.m', pkgFnSrc, makeCodeInfo({
                 package: 'mypkg',
@@ -6539,7 +6487,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('separates nested exact-import legality from outer bindings and gates R2019a vs R2019b+ precedence', async () => {
+    it('separates nested exact-import legality from outer bindings and lets a local function outrank a wildcard import', async () => {
         const h = await createRenameHarness()
         try {
             const pkgFnSrc = 'function y = pkgFn(a)\n    y = a + 1;\nend\n'
@@ -6601,13 +6549,13 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }))
             await h.openDoc(pkgFnUri)
 
-            // Under R2026b (isR2019bOrLater=true), nested exact import legally shadows unshared outer `x` and sibling `sibling`!
+            // The nested exact import legally shadows unshared outer `x` and sibling `sibling`!
             const shadowOuterVarOk = await h.planRename(pkgFnUri, [0, 15], 'x')
             assertPlanned(shadowOuterVarOk)
             const shadowSiblingOk = await h.planRename(pkgFnUri, [0, 15], 'sibling')
             assertPlanned(shadowSiblingOk)
 
-            // Remove outerFn.m and test R2019a vs R2019b+ wildcard vs local function precedence
+            // Remove outerFn.m and test wildcard vs local function precedence
             h.fileInfoIndex.deleteFile(nestedImpUri)
             h.eligibleFileKeys.delete(canonicalFileKey(nestedImpUri))
             await fs.unlink(tryGetNormalizedFsPath(nestedImpUri)!)
@@ -6640,21 +6588,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
 
-            // Under R2019b+: local function outranks wildcard import -> REJECTED (`step4_local_function_capture`)!
-            const r19bRes = await h.planRename(pkgFnUri, [0, 15], 'targetLocal')
-            assertRefused(r19bRes, 'rejected')
-            assert.ok(r19bRes.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step4_local_function_capture'))
-
-            // Under R2019a (isR2019bOrLater=false): wildcard import outranks local function -> COMPLETE!
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
-            }
-            const r19aRes = await h.planRename(pkgFnUri, [0, 15], 'targetLocal')
-            assertPlanned(r19aRes)
+            // Local function outranks wildcard import -> REJECTED (`step4_local_function_capture`)!
+            const localFnRes = await h.planRename(pkgFnUri, [0, 15], 'targetLocal')
+            assertRefused(localFnRes, 'rejected')
+            assert.ok(localFnRes.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step4_local_function_capture'))
         } finally {
             await h.cleanup()
         }
@@ -7118,7 +7055,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('enforces R2019a outer-var precedence & no parent-import inheritance, and nested reverse wildcard capture', async () => {
+    it('enforces parent-import inheritance and nested reverse wildcard capture', async () => {
         const h = await createRenameHarness()
         try {
             const pkgFnSrc = 'function y = pkgFn(a)\n    y = a + 1;\nend\n'
@@ -7137,7 +7074,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('mypkg.pkgFn', { status: 'resolved', uri: pkgFnUri, canonicalKey: canonicalFileKey(pkgFnUri), fsPath: tryGetNormalizedFsPath(pkgFnUri)! })
             await h.openDoc(pkgFnUri)
 
-            // 1. High #3 (R2019b+): Outer declares `newFn = 1`, nested has `import mypkg.*` and calls `newFn()`
+            // 1. High #3: Outer declares `newFn = 1`, nested has `import mypkg.*` and calls `newFn()`
             //    without referencing outer `newFn` -> reverse wildcard capture MUST reject!
             const revNestedSrc = [
                 'function out = revOuter()',
@@ -7181,62 +7118,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.eligibleFileKeys.delete(canonicalFileKey(revNestedUri))
             await fs.unlink(tryGetNormalizedFsPath(revNestedUri)!)
 
-            // 2. High #2 (R2019a): outer `x = 1`, nested `import mypkg.pkgFn; pkgFn(v)` renamed to `x` -> REJECTED!
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
-            }
-            const r19aOuterVarSrc = [
-                'function out = outerVarR19a(a)',
-                '    x = 1;',
-                '    out = inner(a) + x;',
-                '    function r = inner(v)',
-                '        import mypkg.pkgFn',
-                '        r = pkgFn(v);',
-                '    end',
-                'end'
-            ].join('\n')
-            const r19aOuterVarUri = await h.addDiskFile('outerVarR19a.m', r19aOuterVarSrc, makeCodeInfo({
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [
-                        makeFn('outerVarR19a', [0, 15, 0, 27], [0, 0, 7, 3], {
-                            inputArgs: ['a'],
-                            outputArgs: ['out'],
-                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out')],
-                            variableReferences: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(1, 4, 'x'), makeRef(2, 4, 'out'), makeRef(2, 16, 'a'), makeRef(2, 21, 'x')],
-                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
-                            nestedScopes: [
-                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
-                                    inputArgs: ['v'],
-                                    outputArgs: ['r'],
-                                    variableDefinitions: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(5, 8, 'r')],
-                                    variableReferences: [makeRef(3, 13, 'r'), makeRef(3, 23, 'v'), makeRef(5, 8, 'r'), makeRef(5, 18, 'v')],
-                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'mypkg.pkgFn'), makeRef(5, 12, 'pkgFn')]
-                                })
-                            ]
-                        })
-                    ]
-                }
-            }))
-            const r19aVarConflict = await h.planRename(pkgFnUri, [0, 15], 'x')
-            assertRefused(r19aVarConflict, 'rejected')
-            assert.ok(r19aVarConflict.collisions.some(c => c.kind === 'site_conflict' && c.cause === 'step1_variable_capture'))
-
-            h.fileInfoIndex.deleteFile(r19aOuterVarUri)
-            h.eligibleFileKeys.delete(canonicalFileKey(r19aOuterVarUri))
-            await fs.unlink(tryGetNormalizedFsPath(r19aOuterVarUri)!)
-
-            // 3. High #2 (R2019a): outer `import mypkg.pkgFn;`, nested (NO import) calls `pkgFn()` ->
-            //    nested call MUST NOT be edited under R2019a (nested functions do not inherit imports before R2019b)!
-            const r19aNoInheritSrc = [
-                'function out = outerImpR19a(a)',
+            // 2. High #2: outer `import mypkg.pkgFn;`, nested (NO import) calls `pkgFn()` ->
+            //    nested call MUST be edited, because nested functions inherit imports!
+            const inheritedImportSrc = [
+                'function out = outerImport(a)',
                 '    import mypkg.pkgFn',
                 '    out = pkgFn(a) + inner(a);',
                 '    function r = inner(v)',
@@ -7244,14 +7129,14 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 '    end',
                 'end'
             ].join('\n')
-            const r19aNoInheritUri = await h.addDiskFile('outerImpR19a.m', r19aNoInheritSrc, makeCodeInfo({
+            const inheritedImportUri = await h.addDiskFile('outerImport.m', inheritedImportSrc, makeCodeInfo({
                 globalScope: {
                     variableDefinitions: [],
                     variableReferences: [],
                     functionOrUnboundReferences: [],
                     globals: [],
                     functionScopes: [
-                        makeFn('outerImpR19a', [0, 15, 0, 27], [0, 0, 6, 3], {
+                        makeFn('outerImport', [0, 15, 0, 27], [0, 0, 6, 3], {
                             inputArgs: ['a'],
                             outputArgs: ['out'],
                             variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 28, 'a'), makeRef(2, 4, 'out')],
@@ -7270,15 +7155,15 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            const r19aEditRes = await h.planRename(pkgFnUri, [0, 15], 'pkgFnV2')
-            assertPlanned(r19aEditRes)
-            const outerDocEdits = (r19aEditRes.workspaceEdit.documentChanges ?? []).filter(
-                (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(r19aNoInheritUri)
+            const inheritedImportRes = await h.planRename(pkgFnUri, [0, 15], 'pkgFnV2')
+            assertPlanned(inheritedImportRes)
+            const outerDocEdits = (inheritedImportRes.workspaceEdit.documentChanges ?? []).filter(
+                (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(inheritedImportUri)
             )
             assert.strictEqual(outerDocEdits.length, 1)
             const editedLines = outerDocEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b)
-            // Only lines 1 (import) and 2 (outer call) are edited — line 4 (nested call) MUST NOT be edited!
-            assert.deepStrictEqual(editedLines, [1, 2])
+            // The import (line 1), the outer call (line 2), and the nested call (line 4) are edited!
+            assert.deepStrictEqual(editedLines, [1, 2, 4])
         } finally {
             await h.cleanup()
         }
@@ -7475,9 +7360,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                                 status: 'ok',
                                 namelengthmax: 63,
                                 keywords: ['if'],
-                                matlabRelease: 'R2026b',
-                                isR2019bOrLater: true,
-                                isR2026aOrLater: true
+                                matlabRelease: 'R2026b'
                             }]
                         }
                     }
@@ -7519,9 +7402,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                                         mwsize: [1, 2],
                                         mwdata: ['if', { mwtype: 'cell', mwsize: [1, 1], mwdata: ['end'] }]
                                     }],
-                                    matlabRelease: ['R2026b'],
-                                    isR2019bOrLater: [true],
-                                    isR2026aOrLater: [true]
+                                    matlabRelease: ['R2026b']
                                 }
                             }]
                         }
@@ -7566,18 +7447,11 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('enforces R2019a local-target discovery & prepareRename, classReferences reverse capture, private-method Step 6/Step 7, and package-qualified external-subclass string dispatch', async () => {
+    it('follows inherited imports in string dispatch, enforces classReferences reverse capture, private-method Step 6/Step 7, and package-qualified external-subclass string dispatch', async () => {
         const h = await createRenameHarness()
         try {
-            // 1. High #1 + Low #1: R2019a local nested function + outer `import pkg.feval` & outer `import pkg.foo`
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
-            }
-            const r19aFevalSrc = [
+            // 1. High #1: Local nested function + outer `import pkg.feval`
+            const fevalSrc = [
                 'function y = outerFeval()',
                 '    import pkg.feval',
                 '    y = caller();',
@@ -7589,7 +7463,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 '    end',
                 'end'
             ].join('\n')
-            const r19aFevalUri = await h.addDiskFile('outerFeval.m', r19aFevalSrc, makeCodeInfo({
+            const fevalUri = await h.addDiskFile('outerFeval.m', fevalSrc, makeCodeInfo({
                 globalScope: {
                     variableDefinitions: [],
                     variableReferences: [],
@@ -7620,96 +7494,15 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                     ]
                 }
             }))
-            await h.openDoc(r19aFevalUri)
-            // Nested `caller()` does NOT inherit `import pkg.feval` on R2019a -> `feval('localFn')` is builtin feval -> REJECTED!
-            const r19aFevalRes = await h.planRename(r19aFevalUri, [6, 19], 'localFnV2')
-            assertRefused(r19aFevalRes, 'rejected')
-            assert.strictEqual(r19aFevalRes.reasonCode, 'blocking_references')
-            assert.deepStrictEqual(r19aFevalRes.collisions, [])
-            assert.deepStrictEqual(r19aFevalRes.blockingSites, [{
-                uri: r19aFevalUri,
-                range: Range.create(4, 19, 4, 26),
-                role: 'string_dispatch',
-                expression: "feval('localFn')"
-            }])
-
-            const r19aSiblingSrc = [
-                'function y = outerSib()',
-                '    import pkg.sibFn',
-                '    y = sibFn() + caller();',
-                '    function z = caller()',
-                '        z = sibFn();',
-                '    end',
-                '    function r = sibFn()',
-                '        r = 1;',
-                '    end',
-                'end'
-            ].join('\n')
-            const r19aSiblingUri = await h.addDiskFile('outerSib.m', r19aSiblingSrc, makeCodeInfo({
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [
-                        makeFn('outerSib', [0, 13, 0, 21], [0, 0, 9, 3], {
-                            outputArgs: ['y'],
-                            variableDefinitions: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
-                            variableReferences: [makeRef(0, 9, 'y'), makeRef(2, 4, 'y')],
-                            functionOrUnboundReferences: [makeRef(1, 4, 'import'), makeRef(1, 11, 'pkg.sibFn'), makeRef(2, 8, 'sibFn'), makeRef(2, 18, 'caller')],
-                            nestedScopes: [
-                                makeFn('caller', [3, 17, 3, 23], [3, 4, 5, 7], {
-                                    isPublic: false,
-                                    outputArgs: ['z'],
-                                    variableDefinitions: [makeRef(3, 13, 'z'), makeRef(4, 8, 'z')],
-                                    variableReferences: [makeRef(3, 13, 'z'), makeRef(4, 8, 'z')],
-                                    functionOrUnboundReferences: [makeRef(4, 12, 'sibFn')]
-                                }),
-                                makeFn('sibFn', [6, 17, 6, 22], [6, 4, 8, 7], {
-                                    isPublic: false,
-                                    outputArgs: ['r'],
-                                    variableDefinitions: [makeRef(6, 13, 'r'), makeRef(7, 8, 'r')],
-                                    variableReferences: [makeRef(6, 13, 'r'), makeRef(7, 8, 'r')]
-                                })
-                            ]
-                        })
-                    ]
-                }
-            }))
-            await h.openDoc(r19aSiblingUri)
-            // On R2019a, `prepareRename` on nested `sibFn()` at line 4 resolves to local sibling `sibFn` (not `pkg.sibFn`)!
-            const prepSib = await h.renameProvider.prepareRename({
-                textDocument: { uri: r19aSiblingUri },
-                position: { line: 4, character: 14 }
-            }, h.documentManager)
-            assert.ok(prepSib != null && prepSib.placeholder === 'sibFn')
-            // Renaming sibling nested `sibFn` edits ONLY lines 4 and 6 (NOT outer line 2 bound to `import pkg.sibFn`)!
-            const r19aSibRes = await h.planRename(r19aSiblingUri, [6, 19], 'sibFnV2')
-            assertPlanned(r19aSibRes)
-            const sibEdits = (r19aSibRes.workspaceEdit.documentChanges ?? []).filter(
-                (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(r19aSiblingUri)
-            )
-            assert.strictEqual(sibEdits.length, 1)
-            assert.deepStrictEqual(sibEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b), [4, 6])
-
-            // Clean up R2019a-specific fixtures before restoring R2026b environment
-            await h.closeDoc(r19aFevalUri)
-            await h.closeDoc(r19aSiblingUri)
-            h.fileInfoIndex.deleteFile(r19aFevalUri)
-            h.eligibleFileKeys.delete(canonicalFileKey(r19aFevalUri))
-            await fs.unlink(tryGetNormalizedFsPath(r19aFevalUri)!)
-            h.fileInfoIndex.deleteFile(r19aSiblingUri)
-            h.eligibleFileKeys.delete(canonicalFileKey(r19aSiblingUri))
-            await fs.unlink(tryGetNormalizedFsPath(r19aSiblingUri)!)
-
-            // Restore R2026b env for remaining checks
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2026b',
-                isR2019bOrLater: true,
-                isR2026aOrLater: true
-            }
+            await h.openDoc(fevalUri)
+            // Nested `caller()` inherits `import pkg.feval` -> `feval('localFn')` is not the builtin feval -> COMPLETE!
+            const fevalRes = await h.planRename(fevalUri, [6, 19], 'localFnV2')
+            assertPlanned(fevalRes)
+            assert.deepStrictEqual(sortedLocalEdits(fevalRes, fevalUri), [[6, 17, 24, 'localFnV2']])
+            await h.closeDoc(fevalUri)
+            h.fileInfoIndex.deleteFile(fevalUri)
+            h.eligibleFileKeys.delete(canonicalFileKey(fevalUri))
+            await fs.unlink(tryGetNormalizedFsPath(fevalUri)!)
 
             // 2. High #2: Reverse wildcard capture of single-component `classReferences` (`NewCls()`)
             const pkgOldSrc = 'classdef OldCls\nend\n'
@@ -7983,17 +7776,10 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('enforces R2019a wildcard local-fn & outer-var shadowing, ordered earlier-wildcard reverse exemption, and external method prototype Step 6 skip', async () => {
+    it('enforces local-fn over wildcard & nested exact import over outer-var, ordered earlier-wildcard reverse exemption, and external method prototype Step 6 skip', async () => {
         const h = await createRenameHarness()
         try {
-            // 1. High #1 (R2019a): wildcard import outranks local function -> declaration & usage sites fail closed!
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
-            }
+            // 1. High #1: Local function outranks wildcard import -> declaration & usage sites select it!
             const wcLocalSrc = [
                 'function y = useLocalWc()',
                 '    import mypkg.*',
@@ -8026,20 +7812,21 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(wcLocalUri)
-            // Declaration-site rename MUST fail closed (`partial`), not blindly edit `targetLocal()` under `import mypkg.*`!
-            const r19aDeclRes = await h.planRename(wcLocalUri, [4, 15], 'targetLocalV2')
-            assertRefused(r19aDeclRes, 'partial')
-            assert.ok(r19aDeclRes.unresolvedCandidates.length > 0)
-            // Usage-site rename on `targetLocal()` MUST NOT misbind to local `targetLocal`!
-            const r19aUsageRes = await h.planRename(wcLocalUri, [2, 10], 'targetLocalV2')
-            assert.strictEqual(r19aUsageRes.outcome, 'refused')
+            for (const [line, character] of [[4, 15], [2, 10]]) {
+                const localRes = await h.planRename(wcLocalUri, [line, character], 'targetLocalV2')
+                assertPlanned(localRes)
+                assert.deepStrictEqual(sortedLocalEdits(localRes, wcLocalUri), [
+                    [2, 8, 19, 'targetLocalV2'],
+                    [4, 13, 24, 'targetLocalV2']
+                ])
+            }
 
             await h.closeDoc(wcLocalUri)
             h.fileInfoIndex.deleteFile(wcLocalUri)
             h.eligibleFileKeys.delete(canonicalFileKey(wcLocalUri))
             await fs.unlink(tryGetNormalizedFsPath(wcLocalUri)!)
 
-            // 2. High #2 (R2019a): outer variable `f` shadows nested `import pkg.f` -> `f(2)` is NOT edited when renaming `pkg.f -> pkg.g`!
+            // 2. High #2: Nested `import pkg.f` shadows outer variable `f` -> `f(2)` is edited when renaming `pkg.f -> pkg.g`!
             const pkgFSrc = 'function y = f(x)\n    y = x;\nend\n'
             const pkgFUri = await h.addDiskFile('+pkg/f.m', pkgFSrc, makeCodeInfo({
                 package: 'pkg',
@@ -8091,211 +7878,31 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
                 }
             }))
             await h.openDoc(pkgFUri)
-            const r19aFRes = await h.planRename(pkgFUri, [0, 13], 'g')
-            assertPlanned(r19aFRes)
-            const outerFEdits = (r19aFRes.workspaceEdit.documentChanges ?? []).filter(
+            const pkgFRes = await h.planRename(pkgFUri, [0, 13], 'g')
+            assertPlanned(pkgFRes)
+            const outerFEdits = (pkgFRes.workspaceEdit.documentChanges ?? []).filter(
                 (dc): dc is TextDocumentEdit => 'textDocument' in dc && canonicalFileKey(dc.textDocument.uri) === canonicalFileKey(outerVarFUri)
             )
             assert.strictEqual(outerFEdits.length, 1)
-            // Only line 4 (`import pkg.f`) is edited — line 5 (`f(2)` indexing outer variable `f`) MUST NOT be edited!
-            assert.deepStrictEqual(outerFEdits[0].edits.map(e => e.range.start.line), [4])
+            // Only `import pkg.f` (line 4) and `f(2)` (line 5) are edited, not the outer variable `f`!
+            assert.deepStrictEqual(outerFEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b), [4, 5])
 
-            // Round 6 High #1 (R2019a usage-site rename): cursor on `f(2)` inside `inner()` MUST select
-            // the enclosing variable / parameter / persistent / global binding instead of `pkg.f`!
-            // 2a. Outer local variable usage site (`outerVarFUri`, line 5, col 12)
+            // The usage site `f(2)` inside `inner()` selects `pkg.f`, and the outer variable keeps its own edits!
             await h.openDoc(outerVarFUri)
-            const r19aVarUsageRes = await h.planRename(outerVarFUri, [5, 12], 'g')
-            assertPlanned(r19aVarUsageRes)
-            assert.strictEqual(
-                (r19aVarUsageRes.workspaceEdit.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
-                false,
-                'Usage-site rename of outer variable on R2019a must NOT rename +pkg/f.m'
-            )
-            const varUsageEdits = (r19aVarUsageRes.workspaceEdit.documentChanges ?? []).filter(
-                (dc): dc is TextDocumentEdit => 'textDocument' in dc
-            )
-            assert.strictEqual(varUsageEdits.length, 1)
-            assert.strictEqual(canonicalFileKey(varUsageEdits[0].textDocument.uri), canonicalFileKey(outerVarFUri))
-            assert.deepStrictEqual(
-                varUsageEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b),
-                [1, 2, 5]
-            )
+            const usageRes = await h.planRename(outerVarFUri, [5, 12], 'g')
+            assertPlanned(usageRes)
+            assert.ok((usageRes.workspaceEdit.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'))
+            const outerVarRes = await h.planRename(outerVarFUri, [1, 4], 'g')
+            assertPlanned(outerVarRes)
+            assert.deepStrictEqual(sortedLocalEdits(outerVarRes, outerVarFUri), [
+                [1, 4, 5, 'g'],
+                [2, 20, 21, 'g']
+            ])
             await h.closeDoc(outerVarFUri)
 
-            // 2b. Outer parameter usage site (`outerParamF(f)`, line 4, col 12)
-            const outerParamFSrc = [
-                'function out = outerParamF(f)',
-                '    out = inner() + f(1);',
-                '    function z = inner()',
-                '        import pkg.f',
-                '        z = f(2);',
-                '    end',
-                'end'
-            ].join('\n')
-            const outerParamFUri = await h.addDiskFile('outerParamF.m', outerParamFSrc, makeCodeInfo({
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [
-                        makeFn('outerParamF', [0, 15, 0, 26], [0, 0, 6, 3], {
-                            inputArgs: ['f'],
-                            outputArgs: ['out'],
-                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(0, 27, 'f'), makeRef(1, 4, 'out')],
-                            variableReferences: [makeRef(0, 9, 'out'), makeRef(0, 27, 'f'), makeRef(1, 4, 'out'), makeRef(1, 20, 'f')],
-                            functionOrUnboundReferences: [makeRef(1, 10, 'inner')],
-                            nestedScopes: [
-                                makeFn('inner', [2, 17, 2, 22], [2, 4, 5, 7], {
-                                    isPublic: false,
-                                    outputArgs: ['z'],
-                                    variableDefinitions: [makeRef(2, 13, 'z'), makeRef(4, 8, 'z')],
-                                    variableReferences: [makeRef(2, 13, 'z'), makeRef(4, 8, 'z')],
-                                    functionOrUnboundReferences: [makeRef(3, 8, 'import'), makeRef(3, 15, 'pkg.f'), makeRef(4, 12, 'f')]
-                                })
-                            ]
-                        })
-                    ]
-                }
-            }))
-            await h.openDoc(outerParamFUri)
-            const r19aParamUsageRes = await h.planRename(outerParamFUri, [4, 12], 'g')
-            assertPlanned(r19aParamUsageRes)
-            assert.strictEqual(
-                (r19aParamUsageRes.workspaceEdit.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
-                false,
-                'Usage-site rename of outer parameter on R2019a must NOT rename +pkg/f.m'
-            )
-            const paramUsageEdits = (r19aParamUsageRes.workspaceEdit.documentChanges ?? []).filter(
-                (dc): dc is TextDocumentEdit => 'textDocument' in dc
-            )
-            assert.strictEqual(paramUsageEdits.length, 1)
-            assert.strictEqual(canonicalFileKey(paramUsageEdits[0].textDocument.uri), canonicalFileKey(outerParamFUri))
-            assert.deepStrictEqual(
-                paramUsageEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b),
-                [0, 1, 4]
-            )
-            await h.closeDoc(outerParamFUri)
-            h.fileInfoIndex.deleteFile(outerParamFUri)
-            h.eligibleFileKeys.delete(canonicalFileKey(outerParamFUri))
-            await fs.unlink(tryGetNormalizedFsPath(outerParamFUri)!)
-
-            // 2c. Outer persistent variable usage site (`outerPersistF`, line 6, col 12)
-            const outerPersistFSrc = [
-                'function out = outerPersistF()',
-                '    persistent f',
-                '    f = [10, 20];',
-                '    out = inner();',
-                '    function z = inner()',
-                '        import pkg.f',
-                '        z = f(2);',
-                '    end',
-                'end'
-            ].join('\n')
-            const outerPersistFUri = await h.addDiskFile('outerPersistF.m', outerPersistFSrc, makeCodeInfo({
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [
-                        makeFn('outerPersistF', [0, 15, 0, 28], [0, 0, 8, 3], {
-                            outputArgs: ['out'],
-                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(2, 4, 'f'), makeRef(3, 4, 'out')],
-                            variableReferences: [makeRef(0, 9, 'out'), makeRef(2, 4, 'f'), makeRef(3, 4, 'out')],
-                            functionOrUnboundReferences: [makeRef(3, 10, 'inner')],
-                            nestedScopes: [
-                                makeFn('inner', [4, 17, 4, 22], [4, 4, 7, 7], {
-                                    isPublic: false,
-                                    outputArgs: ['z'],
-                                    variableDefinitions: [makeRef(4, 13, 'z'), makeRef(6, 8, 'z')],
-                                    variableReferences: [makeRef(4, 13, 'z'), makeRef(6, 8, 'z')],
-                                    functionOrUnboundReferences: [makeRef(5, 8, 'import'), makeRef(5, 15, 'pkg.f'), makeRef(6, 12, 'f')]
-                                })
-                            ]
-                        })
-                    ]
-                }
-            }))
-            await h.openDoc(outerPersistFUri)
-            const r19aPersistUsageRes = await h.planRename(outerPersistFUri, [6, 12], 'g')
-            assertPlanned(r19aPersistUsageRes)
-            assert.strictEqual(
-                (r19aPersistUsageRes.workspaceEdit.documentChanges ?? []).some(dc => 'kind' in dc && dc.kind === 'rename'),
-                false,
-                'Usage-site rename of outer persistent variable on R2019a must NOT rename +pkg/f.m'
-            )
-            const persistUsageEdits = (r19aPersistUsageRes.workspaceEdit.documentChanges ?? []).filter(
-                (dc): dc is TextDocumentEdit => 'textDocument' in dc
-            )
-            assert.strictEqual(persistUsageEdits.length, 1)
-            assert.strictEqual(canonicalFileKey(persistUsageEdits[0].textDocument.uri), canonicalFileKey(outerPersistFUri))
-            assert.deepStrictEqual(
-                persistUsageEdits[0].edits.map(e => e.range.start.line).sort((a, b) => a - b),
-                [1, 2, 6]
-            )
-            await h.closeDoc(outerPersistFUri)
-            h.fileInfoIndex.deleteFile(outerPersistFUri)
-            h.eligibleFileKeys.delete(canonicalFileKey(outerPersistFUri))
-            await fs.unlink(tryGetNormalizedFsPath(outerPersistFUri)!)
-
-            // 2d. Outer global variable usage site (`outerGlobalF`, line 5, col 12) -> unsupported global
-            const outerGlobalFSrc = [
-                'function out = outerGlobalF()',
-                '    global f',
-                '    out = inner();',
-                '    function z = inner()',
-                '        import pkg.f',
-                '        z = f(2);',
-                '    end',
-                'end'
-            ].join('\n')
-            const outerGlobalFUri = await h.addDiskFile('outerGlobalF.m', outerGlobalFSrc, makeCodeInfo({
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [
-                        makeFn('outerGlobalF', [0, 15, 0, 27], [0, 0, 7, 3], {
-                            outputArgs: ['out'],
-                            globals: ['f'],
-                            variableDefinitions: [makeRef(0, 9, 'out'), makeRef(2, 4, 'out')],
-                            variableReferences: [makeRef(0, 9, 'out'), makeRef(2, 4, 'out')],
-                            functionOrUnboundReferences: [makeRef(2, 10, 'inner')],
-                            nestedScopes: [
-                                makeFn('inner', [3, 17, 3, 22], [3, 4, 6, 7], {
-                                    isPublic: false,
-                                    outputArgs: ['z'],
-                                    variableDefinitions: [makeRef(3, 13, 'z'), makeRef(5, 8, 'z')],
-                                    variableReferences: [makeRef(3, 13, 'z'), makeRef(5, 8, 'z')],
-                                    functionOrUnboundReferences: [makeRef(4, 8, 'import'), makeRef(4, 15, 'pkg.f'), makeRef(5, 12, 'f')]
-                                })
-                            ]
-                        })
-                    ]
-                }
-            }))
-            await h.openDoc(outerGlobalFUri)
-            const r19aGlobalUsageRes = await h.planRename(outerGlobalFUri, [5, 12], 'g')
-            assertRefused(r19aGlobalUsageRes, 'unsupported')
-            assert.strictEqual(r19aGlobalUsageRes.reasonCode, 'global_variable')
-            await h.closeDoc(outerGlobalFUri)
-            h.fileInfoIndex.deleteFile(outerGlobalFUri)
-            h.eligibleFileKeys.delete(canonicalFileKey(outerGlobalFUri))
-            await fs.unlink(tryGetNormalizedFsPath(outerGlobalFUri)!)
-
-            // Restore R2026b and clean up outerVarF
             h.fileInfoIndex.deleteFile(outerVarFUri)
             h.eligibleFileKeys.delete(canonicalFileKey(outerVarFUri))
             await fs.unlink(tryGetNormalizedFsPath(outerVarFUri)!)
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2026b',
-                isR2019bOrLater: true,
-                isR2026aOrLater: true
-            }
 
             // 3. Medium #1: Reverse wildcard capture MUST skip when earlier `import other.*` already wins over `import pkg.*`!
             await h.addDiskFile('+other/newTarget.m', 'function y = newTarget()\n    y = 777;\nend\n', makeCodeInfo({
@@ -8412,7 +8019,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             ]])
 
             // 5. Round 7 Medium #1: Nested descendant shielding for variable renames (empirically verified in MATLAB R2026b)
-            // 5a. Case A (R2026b): outer `x -> pkgFn`, unedited `inner` has `import pkg.pkgFn; y = pkgFn()` -> COMPLETE!
+            // 5a. Case A: outer `x -> pkgFn`, unedited `inner` has `import pkg.pkgFn; y = pkgFn()` -> COMPLETE!
             const shieldASrc = [
                 'function out = shieldA()',
                 '    x = 42;',
@@ -8452,26 +8059,9 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             const shieldARes = await h.planRename(shieldAUri, [1, 4], 'pkgFn')
             assertPlanned(shieldARes)
 
-            // 5b. Case A on R2019a (`!isR2019bOrLater`): outer variable beats nested exact import -> REJECTED!
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2019a',
-                isR2019bOrLater: false,
-                isR2026aOrLater: false
-            }
-            const shieldAR19a = await h.planRename(shieldAUri, [1, 4], 'pkgFn')
-            assertRefused(shieldAR19a, 'rejected')
-            h.envInfo.value = {
-                namelengthmax: 63,
-                keywords: DEFAULT_MATLAB_KEYWORDS,
-                matlabRelease: 'R2026b',
-                isR2019bOrLater: true,
-                isR2026aOrLater: true
-            }
             await h.closeDoc(shieldAUri)
 
-            // 5c. Case A2 (R2026b): `inner` ALSO reads `x` alongside `import pkg.pkgFn` -> REJECTED (would turn `x` into `pkg.pkgFn()`!)
+            // 5b. Case A2: `inner` ALSO reads `x` alongside `import pkg.pkgFn` -> REJECTED (would turn `x` into `pkg.pkgFn()`!)
             const shieldA2Src = [
                 'function out = shieldA2()',
                 '    x = 42;',
@@ -8512,7 +8102,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertRefused(shieldA2Res, 'rejected')
             await h.closeDoc(shieldA2Uri)
 
-            // 5d. Case B2 (R2026b): unedited `inner(newName)` declares own parameter `newName` -> COMPLETE!
+            // 5c. Case B2: unedited `inner(newName)` declares own parameter `newName` -> COMPLETE!
             const shieldB2Src = [
                 'function out = shieldB2()',
                 '    x = 42;',
@@ -8552,7 +8142,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertPlanned(shieldB2Res)
             await h.closeDoc(shieldB2Uri)
 
-            // 5e. Case B (R2026b): `inner(x)` shadows `oldName` `x` (NOT `newName`) and calls `newName()` -> MUST REJECT!
+            // 5d. Case B: `inner(x)` shadows `oldName` `x` (NOT `newName`) and calls `newName()` -> MUST REJECT!
             //     (Live MATLAB R2026b proves renaming outer `x -> newName` shares outer `newName` into `inner(x)` and hijacks `newName()`!)
             const shieldBSrc = [
                 'function out = shieldB()',
@@ -8594,7 +8184,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertRefused(shieldBRes, 'rejected')
             await h.closeDoc(shieldBUri)
 
-            // 5f. Case B4 (R2026b): `inner()` declares `persistent newName` -> MUST REJECT (MATLAB compile error!)
+            // 5e. Case B4: `inner()` declares `persistent newName` -> MUST REJECT (MATLAB compile error!)
             const shieldB4Src = [
                 'function out = shieldB4()',
                 '    x = 42;',

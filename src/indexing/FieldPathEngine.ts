@@ -365,7 +365,7 @@ async function buildWorkspaceFieldGraphCore (
     const tIrStart = Date.now()
     for (const item of capturedEntries) {
         await cancel.checkpointNow()
-        const ir = getCachedOrExtractFileFieldPathIR(item.codeInfo, item.sourceText, item.entryFsPath, deps.inheritNestedImports)
+        const ir = getCachedOrExtractFileFieldPathIR(item.codeInfo, item.sourceText, item.entryFsPath)
         sourcesByUri.set(ir.uri, item.source)
         fileIRs.set(item.key, ir)
         for (const sc of ir.scopes) {

@@ -103,7 +103,6 @@ class FieldPathProvider {
         failedFiles: readonly string[],
         skippedFiles: readonly string[],
         workspaceRootPaths: readonly string[],
-        inheritNestedImports: boolean,
         missingReleaseEnv: boolean,
         workspaceDiscoveryIncomplete: boolean
     ): string {
@@ -119,7 +118,6 @@ class FieldPathProvider {
             snapshot.indexContentRevision,
             snapshot.pathEpoch,
             snapshot.resolverCacheEpoch,
-            inheritNestedImports,
             missingReleaseEnv,
             workspaceDiscoveryIncomplete
         ])
@@ -301,9 +299,7 @@ class FieldPathProvider {
                 )
             }
 
-            const envInfo = await this.deps.renameEnvProvider.getEnvironmentInfo()
-            const inheritNestedImports = envInfo != null ? envInfo.isR2019bOrLater : true
-            const missingReleaseEnv = envInfo == null
+            const missingReleaseEnv = await this.deps.renameEnvProvider.getEnvironmentInfo() == null
 
             const { canonicalUri } = await guard.prepare()
             const targetKey = canonicalFileKey(canonicalUri)
@@ -396,8 +392,7 @@ class FieldPathProvider {
                 pathResolver: this.deps.pathResolver,
                 externalMetadataProvider: this.deps.externalMetadataProvider,
                 pathEpoch,
-                isUriInWorkspace,
-                inheritNestedImports
+                isUriInWorkspace
             }
             const cacheKey = this.computeSnapshotSolveKey(
                 snapshot,
@@ -405,7 +400,6 @@ class FieldPathProvider {
                 eligible.failedFiles,
                 eligible.skippedFiles,
                 workspaceRootPaths,
-                inheritNestedImports,
                 missingReleaseEnv,
                 workspaceDiscoveryIncomplete
             )

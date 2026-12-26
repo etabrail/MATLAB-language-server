@@ -490,7 +490,6 @@ export interface ClassNameResolutionDeps {
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly pathEpoch: number
     readonly isUriInWorkspace: (uri: string) => boolean
-    readonly inheritNestedImports?: boolean
     /**
      * When `true` (required for closed-world elimination in `CrossFileReferenceEngine` and
      * `FieldPathEngine`), Branch 1 self-receiver inference requires a single formal parameter
@@ -765,7 +764,7 @@ export async function resolveClassByName (
 
 /**
  * Resolves the declared `arguments (Output)` return class of a strictly monomorphic
- * call expression, enforcing MATLAB R2019b+ name-resolution precedence:
+ * call expression, enforcing MATLAB name-resolution precedence:
  *   exact import -> nested -> local/same-file primary -> wildcard import -> private/ -> class/static/bare.
  */
 async function resolveMonomorphicCallReturnClass (
@@ -816,7 +815,7 @@ async function resolveMonomorphicCallReturnClass (
         }
         let imports = calleeImports
         if (imports == null) {
-            const calleeScopes = collectOwnedScopes(calleeCodeInfo, calleeSource, deps.inheritNestedImports ?? true)
+            const calleeScopes = collectOwnedScopes(calleeCodeInfo, calleeSource)
             const matchedScope = calleeScopes.find(s => s.scope === calleeFn)
             imports = matchedScope?.importTable.getScopeImports()
         }
@@ -960,15 +959,14 @@ async function resolveMonomorphicCallReturnClass (
         return null
     }
 
-    const inheritNestedImports = deps.inheritNestedImports ?? true
     const searchScopes: Array<MatlabFunctionScopeInfo | MatlabGlobalScopeInfo> = [
         ownerScope,
         ...[...ownerCtx.parentFunctionScopes].reverse()
     ]
 
-    // In R2019b+, walk enclosing frames innermost-first so a direct nested function inside an
+    // Walk enclosing frames innermost-first so a direct nested function inside an
     // inner frame outranks an exact `import` inherited from an enclosing outer frame.
-    if (inheritNestedImports && !rawExpr.includes('.') && ownerScope instanceof MatlabFunctionScopeInfo) {
+    if (!rawExpr.includes('.') && ownerScope instanceof MatlabFunctionScopeInfo) {
         const frameScopes: MatlabFunctionScopeInfo[] = [
             ownerScope,
             ...[...ownerCtx.parentFunctionScopes].reverse()
@@ -998,14 +996,6 @@ async function resolveMonomorphicCallReturnClass (
     if (exact != null) {
         const expanded = rawParts.length > 1 ? `${exact}.${rawParts.slice(1).join('.')}` : exact
         return await resolveQualifiedSymbolExpr(expanded)
-    }
-
-    // Pre-R2019b: wildcard imports outrank nested and local functions
-    if (!inheritNestedImports) {
-        const preR19bWildcard = await resolveWildcardImports()
-        if (preR19bWildcard != null) {
-            return preR19bWildcard
-        }
     }
 
     // Step 3 & 4: Nested functions, then local / same-file primary functions
@@ -1044,12 +1034,10 @@ async function resolveMonomorphicCallReturnClass (
         }
     }
 
-    // Step 5 (MATLAB R2019b+): Wildcard `import pkg.*` outranks `private/` and bare workspace symbols.
-    if (inheritNestedImports) {
-        const r19bWildcard = await resolveWildcardImports()
-        if (r19bWildcard != null) {
-            return r19bWildcard
-        }
+    // Step 5: Wildcard `import pkg.*` outranks `private/` and bare workspace symbols.
+    const wildcard = await resolveWildcardImports()
+    if (wildcard != null) {
+        return wildcard
     }
 
     // Step 6: `private/<name>.m` takes precedence over bare path classes/functions/builtins;

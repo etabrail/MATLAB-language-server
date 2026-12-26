@@ -1501,7 +1501,6 @@ export class ScopeImportTable {
     readonly hasOwnGlobalAmbiguity: boolean
     private readonly physicalImportItems: readonly ImportStatementItem[]
     private readonly ownExactByAlias: ReadonlyMap<string, string>
-    private readonly ownWildcardPrefixes: readonly string[]
     private readonly ownGlobalAmbiguityReasons: readonly string[]
     private readonly globalAmbiguityReasons: readonly string[]
     private readonly ownAmbiguousAliases: ReadonlyMap<string, readonly string[]>
@@ -1655,7 +1654,6 @@ export class ScopeImportTable {
         this.hasOwnGlobalAmbiguity = ownGlobalAmbiguityReasons.length > 0
         this.physicalImportItems = physicalItems
         this.ownExactByAlias = ownExactByAlias
-        this.ownWildcardPrefixes = ownWildcardItems.map(item => item.prefix)
         this.ownGlobalAmbiguityReasons = ownGlobalAmbiguityReasons
         this.globalAmbiguityReasons = globalAmbiguityReasons
         this.ownAmbiguousAliases = ownAmbiguousAliases
@@ -1805,13 +1803,6 @@ export class ScopeImportTable {
      */
     getOwnExactByAlias (): ReadonlyMap<string, string> {
         return this.ownExactByAlias
-    }
-
-    /**
-     * Returns wildcard prefixes declared directly in this scope (excluding inherited ones).
-     */
-    getOwnWildcardPrefixes (): readonly string[] {
-        return this.ownWildcardPrefixes
     }
 
     /**
@@ -2363,14 +2354,13 @@ export interface ScopedVisitContext {
  */
 export function collectOwnedScopes (
     codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null,
-    inheritNestedImports: boolean = true
+    sourceIndex: SourceIndex | null
 ): ScopedVisitContext[] {
     const contexts: ScopedVisitContext[] = []
     const fileKey = canonicalFileKey(codeInfo.uri)
 
     const globalImports = sourceIndex != null
-        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri, inheritNestedImports)
+        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri)
         : EMPTY_SCOPE_IMPORT_TABLE
 
     contexts.push({
@@ -2392,7 +2382,7 @@ export function collectOwnedScopes (
             return
         }
         const imports = sourceIndex != null
-            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri, inheritNestedImports)
+            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentImports, codeInfo.uri)
             : EMPTY_SCOPE_IMPORT_TABLE
 
         contexts.push({
@@ -2404,7 +2394,7 @@ export function collectOwnedScopes (
         })
 
         const nextParents = [...parentFunctionScopes, fnScope]
-        const nextParentImports = [...parentImportTables, inheritNestedImports ? imports : EMPTY_SCOPE_IMPORT_TABLE]
+        const nextParentImports = [...parentImportTables, imports]
         for (const [nestedName, nestedInfo] of fnScope.functionScopes.entries()) {
             if (nestedInfo.functionScopeInfo != null) {
                 visitFunctionScope(
@@ -2412,7 +2402,7 @@ export function collectOwnedScopes (
                     `${scopeKey}>${nestedName}`,
                     nextParents,
                     nextParentImports,
-                    inheritNestedImports ? imports : undefined
+                    imports
                 )
             }
         }
@@ -2479,8 +2469,7 @@ export function parseScopeImports (
     scope: MatlabGlobalScopeInfo | MatlabFunctionScopeInfo,
     conditionalBlocks: readonly ConditionalBlockInfo[],
     parentImports?: ScopeImportTable,
-    uri?: string,
-    isR2019bOrLater: boolean = true
+    uri?: string
 ): ScopeImportTable {
     const events: ScopeImportEvent[] = []
     const text = sourceIndex.text
@@ -2790,10 +2779,9 @@ export function parseScopeImports (
         }
     }
 
-    // On MATLAB R2019b+, importing an exact symbol with the same alias as a direct nested function
+    // Importing an exact symbol with the same alias as a direct nested function
     // in the same scope is forbidden (`MATLAB:lang:ImportedFunctionAndNestedFunctionHaveSameName`).
-    // Pre-R2019b allowed the exact import to shadow the nested function in the outer scope.
-    if (isR2019bOrLater && scope instanceof MatlabFunctionScopeInfo && scope.functionScopes.size > 0) {
+    if (scope instanceof MatlabFunctionScopeInfo && scope.functionScopes.size > 0) {
         for (const event of events) {
             if (event.kind !== 'import' || event.isInherited) {
                 continue

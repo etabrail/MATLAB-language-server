@@ -23,8 +23,7 @@ import {
     evaluateImplementations,
     ImplementationDependencies,
     ImplementationDiagnostics,
-    ImplementationEvaluation,
-    implementationImportPolicy
+    ImplementationEvaluation
 } from '../../indexing/ImplementationEngine'
 import {
     captureWorkspaceAnalysisSnapshot,
@@ -42,6 +41,7 @@ import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import { ImplementationsResult, parseImplementationsParams } from './MatlabNavigationProtocol'
 import PathResolver from './PathResolver'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
+import { CURRENT_MIN_RELEASE } from '../../utils/DeprecationUtils'
 import Logger from '../../logging/Logger'
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import { canonicalFileKey, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
@@ -80,7 +80,7 @@ function standardImplementationResult (evaluation: ImplementationEvaluation): St
     if (discoveryError != null) parts.push(discoveryError)
     if (metadataError != null) parts.push(metadataError)
     if (limitations.includes('release_unavailable')) {
-        parts.push('MATLAB release information was unavailable. Import precedence could not be verified')
+        parts.push(`The MATLAB release is unknown or older than ${CURRENT_MIN_RELEASE}. Import precedence could not be verified`)
     }
     parts.push(...new Set(unverifiedReasons))
     const locations = evaluation.sites.map(site => site.location)
@@ -268,7 +268,8 @@ class ImplementationProvider {
             return { locations: [], status: 'complete', ...EMPTY_IMPLEMENTATION_DIAGNOSTICS }
         }
 
-        const inheritNestedImports = await implementationImportPolicy(this.renameEnvProvider)
+        const releaseUnavailable = this.renameEnvProvider != null &&
+            await this.renameEnvProvider.getEnvironmentInfo() == null
         const result = await findImplementations(
             params.textDocument.uri,
             analysisPos,
@@ -281,7 +282,7 @@ class ImplementationProvider {
                 pathResolver: this.pathResolver,
                 indexer: this.indexer,
                 externalMetadataProvider: this.externalMetadataProvider,
-                inheritNestedImports
+                releaseUnavailable
             }
         )
         return {

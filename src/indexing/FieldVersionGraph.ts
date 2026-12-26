@@ -97,7 +97,6 @@ export interface FieldPathEngineDependencies {
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly pathEpoch: number
     readonly isUriInWorkspace: (uri: string) => boolean
-    readonly inheritNestedImports: boolean
 }
 
 // ============================================================================

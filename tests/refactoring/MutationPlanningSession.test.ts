@@ -88,7 +88,7 @@ describe('Source-bound mutation planning', () => {
                 matlabLifecycleManager: { isMatlabConnected: () => true },
                 pathResolver: { getCacheEpoch: () => 0 },
                 pathSynchronizer: { getPathEpoch: () => 0, ensurePathReady: async () => 0 },
-                renameEnvProvider: { getEnvironmentInfo: async () => ({ isR2019bOrLater: true }) },
+                renameEnvProvider: { getEnvironmentInfo: async () => ({ matlabRelease: 'R2026b' }) },
                 workspaceIndexer: {
                     getState: () => current,
                     getStatus: () => current,
@@ -140,7 +140,7 @@ describe('Source-bound mutation planning', () => {
             matlabLifecycleManager: { isMatlabConnected: () => true },
             pathResolver: { getCacheEpoch: () => 0 },
             pathSynchronizer: { getPathEpoch: () => 0, ensurePathReady: async () => 0 },
-            renameEnvProvider: { getEnvironmentInfo: async () => ({ isR2019bOrLater: true }) },
+            renameEnvProvider: { getEnvironmentInfo: async () => ({ matlabRelease: 'R2026b' }) },
             workspaceIndexer: {
                 getState: () => ({
                     state: 'complete' as const,
@@ -222,10 +222,10 @@ describe('Source-bound mutation planning', () => {
                     },
                     {
                         kind: 'site_conflict' as const,
-                        cause: 'pre_r2026a_class_precedence' as const,
+                        cause: 'step10_path_capture' as const,
                         uri,
                         range: { start: { line: 4, character: 8 }, end: { line: 4, character: 12 } },
-                        message: 'Internal pre-R2026a site message'
+                        message: 'Internal path capture site message'
                     },
                     {
                         kind: 'destination_conflict' as const,
@@ -235,10 +235,10 @@ describe('Source-bound mutation planning', () => {
                     },
                     {
                         kind: 'destination_conflict' as const,
-                        cause: 'pre_r2026a_class_precedence' as const,
+                        cause: 'path_shadowing' as const,
                         uri,
                         relatedUri,
-                        message: 'Internal pre-R2026a destination message'
+                        message: 'Internal path shadowing destination message'
                     }
                 ]
             })
@@ -293,7 +293,7 @@ describe('Source-bound mutation planning', () => {
                 },
                 {
                     kind: 'site_conflict',
-                    cause: 'pre_r2026a_class_precedence',
+                    cause: 'step10_path_capture',
                     uri,
                     range: { start: { line: 4, character: 8 }, end: { line: 4, character: 12 } }
                 },
@@ -304,7 +304,7 @@ describe('Source-bound mutation planning', () => {
                 },
                 {
                     kind: 'destination_conflict',
-                    cause: 'pre_r2026a_class_precedence',
+                    cause: 'path_shadowing',
                     uri,
                     relatedUri
                 }

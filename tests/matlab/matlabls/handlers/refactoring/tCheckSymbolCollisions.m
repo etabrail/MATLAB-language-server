@@ -45,11 +45,9 @@ classdef tCheckSymbolCollisions < matlab.unittest.TestCase
             res = matlabls.handlers.refactoring.getRenameEnvironmentInfo();
             testCase.verifyEqual(res.status, 'ok');
             testCase.verifyGreaterThanOrEqual(res.namelengthmax, 63);
-            testCase.verifyTrue(islogical(res.isR2019bOrLater));
-            testCase.verifyTrue(islogical(res.isR2026aOrLater));
             testCase.verifyTrue(any(strcmp(res.keywords, 'if')));
             testCase.verifyTrue(any(strcmp(res.keywords, 'end')));
-            testCase.verifyNotEmpty(res.matlabRelease);
+            testCase.verifyEqual(res.matlabRelease, char(matlabRelease().Release));
         end
 
         function testCheckSymbolCollisionsBuiltinSimFolderContextDirAndPwdRestore (testCase)

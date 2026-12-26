@@ -179,8 +179,7 @@ function makeWorkspace (options: {
         pathResolver,
         externalMetadataProvider,
         pathEpoch: 1,
-        isUriInWorkspace: (uri: string) => workspaceUris.has(canonicalFileKey(uri)),
-        inheritNestedImports: true
+        isUriInWorkspace: (uri: string) => workspaceUris.has(canonicalFileKey(uri))
     }
 
     const tryQuery = async (uri: string, pos: Position) => await findFieldPathUsages({

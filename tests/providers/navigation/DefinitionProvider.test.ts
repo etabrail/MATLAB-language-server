@@ -32,7 +32,6 @@ import { createFileExternalTarget } from '../../../src/providers/navigation/Exte
 import { NavigationReadTracker } from '../../../src/indexing/MatlabNavigationSession'
 import { buildDefinitionFromOutcome } from '../../../src/indexing/MatlabDefinitionResolver'
 import PathResolver, { PathResolutionResult } from '../../../src/providers/navigation/PathResolver'
-import { RenameEnvironmentInfo, RenameEnvironmentProvider } from '../../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, toCanonicalFileUri } from '../../../src/utils/CanonicalUriUtils'
 
 type RangeTuple = [startLine: number, startCharacter: number, endLine: number, endCharacter: number]
@@ -86,7 +85,6 @@ function makeTestHarness (options: {
     pathMap?: Record<string, string>
     builtins?: readonly string[]
     externalMetadata?: Record<string, any>
-    envInfo?: RenameEnvironmentInfo | null
 } = {}) {
     const fileInfoIndex = new FileInfoIndex()
     const matlabLifecycleManager = new MatlabLifecycleManager()
@@ -167,20 +165,6 @@ function makeTestHarness (options: {
         }
     }
 
-    const envInfo = options.envInfo !== undefined
-        ? options.envInfo
-        : {
-            namelengthmax: 63,
-            keywords: new Set(['if', 'end', 'function']),
-            matlabRelease: 'R2026b',
-            isR2019bOrLater: true,
-            isR2026aOrLater: true
-        }
-    const renameEnvProvider: RenameEnvironmentProvider = {
-        getEnvironmentInfo: async () => envInfo,
-        probeSymbolCollisions: async () => []
-    }
-
     const provider = new DefinitionProvider({
         matlabLifecycleManager,
         fileInfoIndex,
@@ -189,8 +173,7 @@ function makeTestHarness (options: {
         pathResolver,
         workspaceIndexer,
         pathSynchronizer,
-        externalMetadataProvider,
-        renameEnvProvider
+        externalMetadataProvider
     })
 
     const registerFile = (fsPath: string, sourceText: string, codeInfo: CodeInfo, open: boolean = true): string => {
@@ -1338,12 +1321,11 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(taintedRes.status, 'unsupported')
     })
 
-    it('enforces per-frame lexical precedence (direct nested beats outer exact import), wildcard-only probes, and release-unknown fail-closed', async () => {
+    it('enforces per-frame lexical precedence (direct nested beats outer exact import) and wildcard-only probes', async () => {
         const pkgAFooPath = path.join(tempDir, '+pkgA', 'foo.m')
         const pathFooPath = path.join(tempDir, 'foo.m')
         const privFooPath = path.join(tempDir, 'sub', 'private', 'foo.m')
         const nestedFilePath = path.join(tempDir, 'nestedPrec.m')
-        const wcPrePath = path.join(tempDir, 'wcPre.m')
         const wcPrivPath = path.join(tempDir, 'sub', 'wcPriv.m')
 
         await fs.mkdir(path.dirname(pkgAFooPath), { recursive: true })
@@ -1363,15 +1345,6 @@ describe('DefinitionProvider (Wave 7)', () => {
             'end'
         ].join('\n')
 
-        const wcPreSrc = [
-            'function wcPre()',
-            '    import emptyPkg.*',
-            '    foo();',
-            'end',
-            'function foo()',
-            'end'
-        ].join('\n')
-
         const wcPrivSrc = [
             'function wcPriv()',
             '    import emptyPkg.*',
@@ -1379,14 +1352,13 @@ describe('DefinitionProvider (Wave 7)', () => {
             'end'
         ].join('\n')
 
-        const makePrecedenceHarness = (envInfo: RenameEnvironmentInfo | null) => {
+        const makePrecedenceHarness = () => {
             const h = makeTestHarness({
                 workspaceRoots: [toCanonicalFileUri(tempDir)],
                 pathMap: {
                     'pkgA.foo': pkgAFooPath,
                     foo: pathFooPath
-                },
-                envInfo
+                }
             })
             h.registerFile(pkgAFooPath, 'function foo()\nend\n', createCodeInfo({
                 package: 'pkgA',
@@ -1445,31 +1417,6 @@ describe('DefinitionProvider (Wave 7)', () => {
                     ]
                 }
             }))
-            const wcPreUri = h.registerFile(wcPrePath, wcPreSrc, createCodeInfo({
-                globalScope: {
-                    variableDefinitions: [],
-                    variableReferences: [],
-                    functionOrUnboundReferences: [],
-                    globals: [],
-                    functionScopes: [
-                        createRawFunction('wcPre', [0, 9, 0, 14], [0, 0, 3, 3], {
-                            functionOrUnboundReferences: [
-                                {
-                                    name: 'import',
-                                    range: [1, 4, 1, 10],
-                                    components: [{ name: 'import', range: [1, 4, 1, 10] }]
-                                },
-                                {
-                                    name: 'foo',
-                                    range: [2, 4, 2, 7],
-                                    components: [{ name: 'foo', range: [2, 4, 2, 7] }]
-                                }
-                            ]
-                        }),
-                        createRawFunction('foo', [4, 9, 4, 12], [4, 0, 5, 3], { isPublic: false })
-                    ]
-                }
-            }))
             const wcPrivUri = h.registerFile(wcPrivPath, wcPrivSrc, createCodeInfo({
                 globalScope: {
                     variableDefinitions: [],
@@ -1494,101 +1441,26 @@ describe('DefinitionProvider (Wave 7)', () => {
                     ]
                 }
             }))
-            return { h, nestedUri, wcPreUri, wcPrivUri }
+            return { h, nestedUri, wcPrivUri }
         }
 
-        // 1. Finding #2: On R2019b+, direct nested `foo` beats outer inherited `import pkgA.foo`
-        const r2019b = makePrecedenceHarness({
-            namelengthmax: 63,
-            release: 'R2026b',
-            isR2019bOrLater: true,
-            isCaseInsensitiveFs: true,
-            loadedSimulinkModels: new Set()
-        })
-        const nestedRes = await r2019b.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2019b.nestedUri }, position: Position.create(3, 9) },
-            r2019b.h.documentManager
+        // 1. Finding #2: Direct nested `foo` beats outer inherited `import pkgA.foo`
+        const precedence = makePrecedenceHarness()
+        const nestedRes = await precedence.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: precedence.nestedUri }, position: Position.create(3, 9) },
+            precedence.h.documentManager
         )
         assert.strictEqual(nestedRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(nestedRes.locations[0].uri), canonicalFileKey(r2019b.nestedUri))
+        assert.strictEqual(canonicalFileKey(nestedRes.locations[0].uri), canonicalFileKey(precedence.nestedUri))
         assert.strictEqual(nestedRes.locations[0].range.start.line, 4)
 
-        // 2. Finding #3 (R2019b+): wildcard miss does NOT resolve path `foo.m` before `sub/private/foo.m`
-        const privRes = await r2019b.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2019b.wcPrivUri }, position: Position.create(2, 5) },
-            r2019b.h.documentManager
+        // 2. Finding #3: wildcard miss does NOT resolve path `foo.m` before `sub/private/foo.m`
+        const privRes = await precedence.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: precedence.wcPrivUri }, position: Position.create(2, 5) },
+            precedence.h.documentManager
         )
         assert.strictEqual(privRes.status, 'resolved')
         assert.strictEqual(canonicalFileKey(privRes.locations[0].uri), canonicalFileKey(toCanonicalFileUri(privFooPath)))
-
-        // 3. Finding #3 (pre-R2019b): wildcard miss does NOT resolve path `foo.m` before local `foo`
-        sinon.restore()
-        const pre2019b = makePrecedenceHarness({
-            namelengthmax: 63,
-            release: 'R2019a',
-            isR2019bOrLater: false,
-            isCaseInsensitiveFs: true,
-            loadedSimulinkModels: new Set()
-        })
-        const preLocalRes = await pre2019b.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: pre2019b.wcPreUri }, position: Position.create(2, 5) },
-            pre2019b.h.documentManager
-        )
-        assert.strictEqual(preLocalRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(preLocalRes.locations[0].uri), canonicalFileKey(pre2019b.wcPreUri))
-        assert.strictEqual(preLocalRes.locations[0].range.start.line, 4)
-
-        // 4. Finding #11: Missing release info (`null`) fails closed ONLY when R2019a vs R2019b+ diverges
-        sinon.restore()
-        const divergeSrc = [
-            'function diverge()',
-            '    import pkgA.*',
-            '    foo();',
-            'end',
-            'function foo()',
-            'end'
-        ].join('\n')
-        const divergePath = path.join(tempDir, 'diverge.m')
-        const unknownH = makePrecedenceHarness(null)
-        const divergeUri = unknownH.h.registerFile(divergePath, divergeSrc, createCodeInfo({
-            globalScope: {
-                variableDefinitions: [],
-                variableReferences: [],
-                functionOrUnboundReferences: [],
-                globals: [],
-                functionScopes: [
-                    createRawFunction('diverge', [0, 9, 0, 16], [0, 0, 3, 3], {
-                        functionOrUnboundReferences: [
-                            {
-                                name: 'import',
-                                range: [1, 4, 1, 10],
-                                components: [{ name: 'import', range: [1, 4, 1, 10] }]
-                            },
-                            {
-                                name: 'foo',
-                                range: [2, 4, 2, 7],
-                                components: [{ name: 'foo', range: [2, 4, 2, 7] }]
-                            }
-                        ]
-                    }),
-                    createRawFunction('foo', [4, 9, 4, 12], [4, 0, 5, 3], { isPublic: false })
-                ]
-            }
-        }))
-        const divergeRes = await unknownH.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: divergeUri }, position: Position.create(2, 5) },
-            unknownH.h.documentManager
-        )
-        assert.strictEqual(divergeRes.status, 'unsupported')
-        assert.ok(divergeRes.reason?.includes('R2019a'))
-
-        // Unaffected call (`nestedRes` where both releases resolve to direct nested `foo`) STILL resolves!
-        const unaffectedRes = await unknownH.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: unknownH.nestedUri }, position: Position.create(3, 9) },
-            unknownH.h.documentManager
-        )
-        assert.strictEqual(unaffectedRes.status, 'resolved')
-        assert.strictEqual(unaffectedRes.locations[0].range.start.line, 4)
     })
 
     it('fails closed on reassigned/tainted self-receiver, filters static/private methods in Step 7, and detects inherited member and property conflicts', async () => {
@@ -2464,7 +2336,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         }
     })
 
-    it('handles Round 2 edge cases: evalc taint, compact one-line body reassignment, guarded struct() fallback, nested alias conflicts, direct external inherited members, import/meta external ranges, omitted envProvider, and root-level files', async () => {
+    it('handles Round 2 edge cases: evalc taint, compact one-line body reassignment, guarded struct() fallback, nested alias conflicts, direct external inherited members, import/meta external ranges, and root-level files', async () => {
         const wsDir = path.join(tempDir, 'r2_ws')
         const extDir = path.join(tempDir, 'r2_ext')
         const classAPath = path.join(wsDir, 'R2ClassA.m')
@@ -3037,27 +2909,17 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(fromNameExtRes.status, 'external')
         assert.strictEqual(fromNameExtRes.locations[0].range.start.line, 3)
 
-        // R2 #9: Omitting optional `renameEnvProvider` defaults to `unknown` release (fails closed when divergent, resolves when unaffected)
-        const noEnvProvider = new DefinitionProvider({
-            matlabLifecycleManager: (h.provider as any).deps.matlabLifecycleManager,
-            fileInfoIndex: h.fileInfoIndex,
-            indexer: h.indexer,
-            documentIndexer: h.documentIndexer,
-            pathResolver: h.pathResolver,
-            workspaceIndexer: h.workspaceIndexer,
-            pathSynchronizer: h.pathSynchronizer
-            // renameEnvProvider intentionally omitted!
-        })
-        const divergePath = path.join(wsDir, 'noEnvDiverge.m')
-        const divergeSrc = 'function noEnvDiverge()\n    import pkg.*\n    foo();\nend\nfunction foo()\nend\n'
-        const divergeUri = h.registerFile(divergePath, divergeSrc, createCodeInfo({
+        // R2 #9: A file-local function beats a wildcard import
+        const localWinsPath = path.join(wsDir, 'localWinsFn.m')
+        const localWinsSrc = 'function localWinsFn()\n    import pkg.*\n    foo();\nend\nfunction foo()\nend\n'
+        const localWinsUri = h.registerFile(localWinsPath, localWinsSrc, createCodeInfo({
             globalScope: {
                 variableDefinitions: [],
                 variableReferences: [],
                 functionOrUnboundReferences: [],
                 globals: [],
                 functionScopes: [
-                    createRawFunction('noEnvDiverge', [0, 9, 0, 21], [0, 0, 3, 3], {
+                    createRawFunction('localWinsFn', [0, 9, 0, 20], [0, 0, 3, 3], {
                         functionOrUnboundReferences: [
                             { name: 'import', range: [1, 4, 1, 10], components: [{ name: 'import', range: [1, 4, 1, 10] }] },
                             { name: 'foo', range: [2, 4, 2, 7], components: [{ name: 'foo', range: [2, 4, 2, 7] }] }
@@ -3067,18 +2929,13 @@ describe('DefinitionProvider (Wave 7)', () => {
                 ]
             }
         }))
-        const omittedDivergeRes = await noEnvProvider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: divergeUri }, position: Position.create(2, 5) },
+        const localWinsRes = await h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: localWinsUri }, position: Position.create(2, 5) },
             h.documentManager
         )
-        assert.strictEqual(omittedDivergeRes.status, 'unsupported')
-
-        // Unaffected call (`pkg.foo` inside `nestedAmb.m`) still resolves with omitted renameEnvProvider!
-        const omittedUnaffectedRes = await noEnvProvider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: nestedAmbUri }, position: Position.create(4, 13) },
-            h.documentManager
-        )
-        assert.strictEqual(omittedUnaffectedRes.status, 'resolved')
+        assert.strictEqual(localWinsRes.status, 'resolved')
+        assert.strictEqual(canonicalFileKey(localWinsRes.locations[0].uri), canonicalFileKey(localWinsUri))
+        assert.strictEqual(localWinsRes.locations[0].range.start.line, 4)
 
         // R2 #10: Folderless root-level file (e.g. `C:\caller.m` or `/caller.m`) does NOT treat entire drive/root as local
         sinon.restore()
@@ -3113,7 +2970,7 @@ describe('DefinitionProvider (Wave 7)', () => {
         assert.strictEqual(rootExtRes.status, 'external')
     })
 
-    it('handles Round 3 edge cases: unknown-release dual comparison across Steps 4/6/7 and same-scope exact-import/nested collisions, plus arguments-block default guards', async () => {
+    it('handles Round 3 edge cases: inherited imports across Steps 6/7 and same-scope exact-import/nested collisions, plus arguments-block default guards', async () => {
         const wsDir = path.join(tempDir, 'r3_ws')
         const pkgClsPath = path.join(wsDir, '+pkg', 'Foo.m')
         const rootClsPath = path.join(wsDir, 'Foo.m')
@@ -3191,10 +3048,9 @@ describe('DefinitionProvider (Wave 7)', () => {
             'end'
         ].join('\n')
 
-        const buildHarnessForEnv = (envInfo: RenameEnvironmentInfo | null) => {
+        const buildHarness = () => {
             const h = makeTestHarness({
                 workspaceRoots: [toCanonicalFileUri(wsDir)],
-                envInfo,
                 pathMap: {
                     'pkg.Foo': pkgClsPath,
                     Foo: rootClsPath,
@@ -3447,113 +3303,62 @@ describe('DefinitionProvider (Wave 7)', () => {
             return { h, pkgClsUri, rootClsUri, pkgFnUri, nestedStepsUri, sameScopeClashUri, argDefaultsUri }
         }
 
-        // 1. Unknown release (`null`): R3 #2 Steps 6 (obj.bar), 7 (Foo.stat) AND R3 #5 (same-scope clashFn)
-        //    fail closed as `unsupported` because R2019a vs R2019b+ diverge; `?Foo` ignores imports and resolves root `Foo`.
-        const unknownEnv = buildHarnessForEnv(null)
-        const unknownMetaRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(3, 14) },
-            unknownEnv.h.documentManager
+        // 1. Steps 6/7 resolve to `+pkg/Foo.m`; `?Foo` ignores imports and resolves root `Foo.m`; same-scope clashFn reports `ambiguous`!
+        const env = buildHarness()
+        const metaRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.nestedStepsUri }, position: Position.create(3, 14) },
+            env.h.documentManager
         )
-        assert.strictEqual(unknownMetaRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(unknownMetaRes.locations[0].uri), canonicalFileKey(unknownEnv.rootClsUri))
+        assert.strictEqual(metaRes.status, 'resolved')
+        assert.strictEqual(canonicalFileKey(metaRes.locations[0].uri), canonicalFileKey(env.rootClsUri))
 
-        const unknownVarRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(5, 13) },
-            unknownEnv.h.documentManager
+        const varRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.nestedStepsUri }, position: Position.create(5, 13) },
+            env.h.documentManager
         )
-        assert.strictEqual(unknownVarRes.status, 'unsupported')
+        assert.strictEqual(varRes.status, 'resolved')
+        assert.strictEqual(canonicalFileKey(varRes.locations[0].uri), canonicalFileKey(env.pkgClsUri))
+        assert.strictEqual(varRes.locations[0].range.start.line, 2)
 
-        const unknownClassRefRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: unknownEnv.nestedStepsUri }, position: Position.create(6, 13) },
-            unknownEnv.h.documentManager
+        const classRefRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.nestedStepsUri }, position: Position.create(6, 13) },
+            env.h.documentManager
         )
-        assert.strictEqual(unknownClassRefRes.status, 'unsupported')
+        assert.strictEqual(classRefRes.status, 'resolved')
+        assert.strictEqual(canonicalFileKey(classRefRes.locations[0].uri), canonicalFileKey(env.pkgClsUri))
+        assert.strictEqual(classRefRes.locations[0].range.start.line, 6)
 
-        const unknownClashRes = await unknownEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: unknownEnv.sameScopeClashUri }, position: Position.create(2, 6) },
-            unknownEnv.h.documentManager
+        const clashRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.sameScopeClashUri }, position: Position.create(2, 6) },
+            env.h.documentManager
         )
-        assert.strictEqual(unknownClashRes.status, 'unsupported')
+        assert.strictEqual(clashRes.status, 'ambiguous')
 
-        // 2. Known R2026b: Steps 6/7 resolve to `+pkg/Foo.m`; `?Foo` ignores imports and resolves root `Foo.m`; same-scope clashFn reports `ambiguous`!
-        sinon.restore()
-        const r2026bEnv = buildHarnessForEnv({
-            namelengthmax: 63,
-            release: 'R2026b',
-            isR2019bOrLater: true,
-            isCaseInsensitiveFs: true,
-            loadedSimulinkModels: new Set()
-        })
-        const r26MetaRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(3, 14) },
-            r2026bEnv.h.documentManager
-        )
-        assert.strictEqual(r26MetaRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(r26MetaRes.locations[0].uri), canonicalFileKey(r2026bEnv.rootClsUri))
-
-        const r26VarRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(5, 13) },
-            r2026bEnv.h.documentManager
-        )
-        assert.strictEqual(r26VarRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(r26VarRes.locations[0].uri), canonicalFileKey(r2026bEnv.pkgClsUri))
-        assert.strictEqual(r26VarRes.locations[0].range.start.line, 2)
-
-        const r26ClassRefRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.nestedStepsUri }, position: Position.create(6, 13) },
-            r2026bEnv.h.documentManager
-        )
-        assert.strictEqual(r26ClassRefRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(r26ClassRefRes.locations[0].uri), canonicalFileKey(r2026bEnv.pkgClsUri))
-        assert.strictEqual(r26ClassRefRes.locations[0].range.start.line, 6)
-
-        const r26ClashRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.sameScopeClashUri }, position: Position.create(2, 6) },
-            r2026bEnv.h.documentManager
-        )
-        assert.strictEqual(r26ClashRes.status, 'ambiguous')
-
-        // 3. R3 #3: `arguments` block defaults & unresolved non-struct types
-        const argObjRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(8, 16) },
-            r2026bEnv.h.documentManager
+        // 2. R3 #3: `arguments` block defaults & unresolved non-struct types
+        const argObjRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.argDefaultsUri }, position: Position.create(8, 16) },
+            env.h.documentManager
         )
         assert.strictEqual(argObjRes.status, 'unsupported')
 
-        const argCompactRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(10, 20) },
-            r2026bEnv.h.documentManager
+        const argCompactRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.argDefaultsUri }, position: Position.create(10, 20) },
+            env.h.documentManager
         )
         assert.strictEqual(argCompactRes.status, 'unsupported')
 
-        const argStructRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(12, 19) },
-            r2026bEnv.h.documentManager
+        const argStructRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.argDefaultsUri }, position: Position.create(12, 19) },
+            env.h.documentManager
         )
         assert.strictEqual(argStructRes.status, 'resolved')
         assert.strictEqual(argStructRes.locations[0].range.start.line, 11)
 
-        const argUnknownRes = await r2026bEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2026bEnv.argDefaultsUri }, position: Position.create(14, 20) },
-            r2026bEnv.h.documentManager
+        const argUnknownRes = await env.h.provider.resolveDefinitionStatusForDocument(
+            { textDocument: { uri: env.argDefaultsUri }, position: Position.create(14, 20) },
+            env.h.documentManager
         )
         assert.strictEqual(argUnknownRes.status, 'unsupported')
-
-        // 4. Known R2019a: same-scope exact import shadows nested `clashFn` -> resolves to `+pkg/clashFn.m`
-        sinon.restore()
-        const r2019aEnv = buildHarnessForEnv({
-            namelengthmax: 63,
-            release: 'R2019a',
-            isR2019bOrLater: false,
-            isCaseInsensitiveFs: true,
-            loadedSimulinkModels: new Set()
-        })
-        const r19ClashRes = await r2019aEnv.h.provider.resolveDefinitionStatusForDocument(
-            { textDocument: { uri: r2019aEnv.sameScopeClashUri }, position: Position.create(2, 6) },
-            r2019aEnv.h.documentManager
-        )
-        assert.strictEqual(r19ClashRes.status, 'resolved')
-        assert.strictEqual(canonicalFileKey(r19ClashRes.locations[0].uri), canonicalFileKey(r2019aEnv.pkgFnUri))
     })
 
     describe('V9 resolution', () => {

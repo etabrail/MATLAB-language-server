@@ -1,7 +1,6 @@
 # This workflow will do a clean installation of node dependencies, cache/restore them, build the source code and run tests across different versions of node
 # For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-nodejs
 
-# The tests on macOS are in macos.yml
 name: Build and Test
 
 on:
@@ -72,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        matlab-version: [R2021b, R2022a, R2022b, R2023a, R2023b, R2024a, latest]
+        matlab-version: [R2026a, latest]
         os: [windows-latest, ubuntu-latest]
     steps:
     - name: Checkout

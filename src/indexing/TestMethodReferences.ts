@@ -29,8 +29,7 @@ export interface TestMethodScanHelpers {
         name: string,
         firstArgIdName: string | undefined,
         ctx: ScopedVisitContext,
-        codeInfo: MatlabCodeInfo,
-        inheritNestedImports: boolean
+        codeInfo: MatlabCodeInfo
     ) => LocalFunctionOrMethodBinding
     readonly hasNestedWrite: (
         parentScope: MatlabFunctionScopeInfo,
@@ -180,7 +179,7 @@ export async function scanTestMethodFiles (
                         if (helpers.hasTrailingAt(source, chain.components[0].range.end)) {
                             uncertain(chain.components[0].range, ref.name)
                         } else {
-                            const binding = helpers.resolveLocalBinding(name, ref.firstArgIdName, ctx, codeInfo, prep.inheritNestedImports)
+                            const binding = helpers.resolveLocalBinding(name, ref.firstArgIdName, ctx, codeInfo)
                             const activeImports = ctx.importTable.getActiveImportsAt(ref.range.start)
                             if (binding?.kind === 'function' && !binding.fnInfo.isPublic) {
                                 // Shadowed by a nested or file-local subfunction (outranks class methods in MATLAB).

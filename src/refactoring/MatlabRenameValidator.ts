@@ -54,7 +54,6 @@ import {
 import { isPositionWithinRange } from '../utils/PositionUtils'
 
 export type RenameSiteConflictCause =
-    | 'pre_r2026a_class_precedence'
     | 'shadows_bare_reference'
     | 'step1_variable_capture'
     | 'step2_exact_import_capture'
@@ -75,7 +74,6 @@ export type RenameDestinationConflictCause =
     | 'namespace_or_path_shadowing'
     | 'namespace_precedence_shadowing'
     | 'path_shadowing'
-    | 'pre_r2026a_class_precedence'
     | 'simulink_model_shadowing'
 
 export type RenameResourceConflictCause = 'destination_exists' | 'filesystem_shadowing'
@@ -202,13 +200,12 @@ interface ValidatorScopeContext {
 
 function collectValidatorScopes (
     codeInfo: MatlabCodeInfo,
-    sourceIndex: SourceIndex | null,
-    inheritNestedImports: boolean = true
+    sourceIndex: SourceIndex | null
 ): ValidatorScopeContext[] {
     const out: ValidatorScopeContext[] = []
     const fileKey = canonicalFileKey(codeInfo.uri)
     const globalImportTable = sourceIndex != null
-        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri, inheritNestedImports)
+        ? parseScopeImports(sourceIndex, codeInfo.globalScopeInfo, codeInfo.conditionalBlocks, undefined, codeInfo.uri)
         : EMPTY_SCOPE_IMPORT_TABLE
     out.push({
         scope: codeInfo.globalScopeInfo,
@@ -227,7 +224,7 @@ function collectValidatorScopes (
             return
         }
         const importTable = sourceIndex != null
-            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentTable, codeInfo.uri, inheritNestedImports)
+            ? parseScopeImports(sourceIndex, fnScope, codeInfo.conditionalBlocks, parentTable, codeInfo.uri)
             : EMPTY_SCOPE_IMPORT_TABLE
         const scopeKey = `fn:${fnScope.range.start.line}:${fnScope.range.start.character}:${fnScope.declarationNameId.name}`
         out.push({
@@ -241,7 +238,7 @@ function collectValidatorScopes (
             if (nested.functionScopeInfo != null) {
                 visitFn(
                     nested.functionScopeInfo,
-                    inheritNestedImports ? importTable : undefined,
+                    importTable,
                     nextParents
                 )
             }
@@ -844,19 +841,15 @@ type LexicalStep1Or2Result =
 
 /**
  * Resolves lexical Step 1 (variables) vs Step 2 (exact imports) walking outward from `ctx`
- * through enclosing nested-function parents, honoring R2019b+ vs pre-R2019b semantics:
- * - R2019b+: A nested function's own exact `import pkg.x` suppresses an UNSHARED outer variable `x`
- *   (walking innermost -> outermost checking `ownVars` then `ownExact`).
- * - Pre-R2019b: Outer variables win over nested exact imports, and nested functions do NOT
- *   inherit parent imports (check ALL enclosing `ownVars` first, then only `ctx`'s own exact import).
+ * through enclosing nested-function parents. A nested function's own exact `import pkg.x`
+ * suppresses an UNSHARED outer variable `x`, so each scope checks `ownVars` and then `ownExact`.
  * A disputed alias stops the lookup without falling through to lower-precedence steps.
  */
 function resolveLexicalStep1Or2 (
     ctx: ValidatorScopeContext,
     name: string,
     exactImportByScope: ReadonlyMap<ValidatorScopeContext['scope'], { readonly proposed: ProposedExactImport }>,
-    sourceIndex: SourceIndex | null,
-    isR2019bOrLater: boolean
+    sourceIndex: SourceIndex | null
 ): LexicalStep1Or2Result {
     const chain: Array<ValidatorScopeContext['scope']> = [ctx.scope]
     for (let idx = ctx.parentFunctionScopes.length - 1; idx >= 0; idx--) {
@@ -868,15 +861,6 @@ function resolveLexicalStep1Or2 (
             return { winner: 'none' }
         }
         return own.kind === 'disputed' ? { winner: 'disputed' } : { winner: 'exact_import', qualifiedName: own.qualifiedName }
-    }
-    if (!isR2019bOrLater) {
-        for (const frame of chain) {
-            const ownVars = collectOwnScopeBoundVariables(frame, sourceIndex)
-            if (ownVars.has(name)) {
-                return { winner: 'variable' }
-            }
-        }
-        return resolveOwnExact(ctx.scope)
     }
     for (const frame of chain) {
         const ownVars = collectOwnScopeBoundVariables(frame, sourceIndex)
@@ -913,8 +897,7 @@ class FileImportPrecedenceAnalysis {
         private readonly newName: string,
         oldQualifiedName: string,
         newQualifiedName: string,
-        private readonly edits: RenameEditSet,
-        private readonly isR2019bOrLater: boolean
+        private readonly edits: RenameEditSet
     ) {
         this.projection = projectExactImportsForRename(scopes, oldName, newName, oldQualifiedName, newQualifiedName)
     }
@@ -922,7 +905,7 @@ class FileImportPrecedenceAnalysis {
     resolve (ctx: ValidatorScopeContext): LexicalStep1Or2Result {
         const state = this.getState(ctx)
         state.step12 ??= resolveLexicalStep1Or2(
-            ctx, this.newName, this.projection, this.sourceIndex, this.isR2019bOrLater
+            ctx, this.newName, this.projection, this.sourceIndex
         )
         return state.step12
     }
@@ -1341,7 +1324,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 reason: `Source code for "${targetUri}" is unavailable for local rename validation.`
             }
         }
-        const scopes = collectValidatorScopes(codeInfo, sourceIndex, envInfo.isR2019bOrLater)
+        const scopes = collectValidatorScopes(codeInfo, sourceIndex)
         const enclosingCtx = findEnclosingValidatorScope(scopes, targetPosition)
         const targetFileEdits = edits.getFile(canonicalFileKey(targetUri))?.edits ?? []
 
@@ -1413,7 +1396,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 // against sharing `newName`, and nested `persistent`/`global newName` is a
                 // MATLAB compile error when an enclosing function defines `newName`):
                 //  1. Unedited scope shielded by a strictly-below `inputArgs`/`outputArgs` parameter `newName`.
-                //  2. On R2019b+, unedited scope with no own `newName` variable binding shielded by
+                //  2. Unedited scope with no own `newName` variable binding shielded by
                 //     an unambiguous strictly-below exact import for `newName`.
                 const subChain: MatlabFunctionScopeInfo[] = [
                     ...ctx.parentFunctionScopes.slice(ownerIdx + 1),
@@ -1423,14 +1406,13 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 const shieldedByNewNameParam =
                     !hasEditInScope &&
                     subChain.some(s => s.inputArgs.has(newName) || s.outputArgs.has(newName))
-                const shieldedByR2019bExactImport =
-                    envInfo.isR2019bOrLater &&
+                const shieldedByExactImport =
                     !hasEditInScope &&
                     !collectOwnScopeBoundVariables(ctx.scope, sourceIndex).has(newName) &&
                     !hasDirectNestedFunction(ctx.scope, newName) &&
                     !subChain.some(s => ctxByScope.get(s)?.importTable.hasOwnAmbiguity === true) &&
                     subChain.some(s => ctxByScope.get(s)?.importTable.getOwnExactByAlias().has(newName) === true)
-                if (shieldedByNewNameParam || shieldedByR2019bExactImport) {
+                if (shieldedByNewNameParam || shieldedByExactImport) {
                     continue
                 }
                 affectedScopes.push(ctx)
@@ -1498,78 +1480,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             if (winningImport != null && winningImport.components.length > 0) {
                 const importRange = winningImport.components[winningImport.components.length - 1].range
                 emitBindingConflict('explicit_import', winningImport.uri, importRange, bindingConflictMessage('explicit_import', oldName, newName, targetUri, ctx, winningImport.qualifiedName))
-            }
-
-            // On pre-R2019b, wildcard imports outrank nested and local functions.
-            if (
-                !envInfo.isR2019bOrLater &&
-                (target.localSubtype === 'local_function' || target.localSubtype === 'nested_function')
-            ) {
-                const scopeImports = ctx.importTable.getScopeImports()
-                const localWildcardReqs: SymbolCollisionProbeRequest[] = []
-                const localWildcardIdxByQualified = new Map<string, number>()
-                for (const prefix of scopeImports.wildcardPrefixes) {
-                    const wildcardCand = `${prefix}.${newName}`
-                    if (!localWildcardIdxByQualified.has(wildcardCand)) {
-                        localWildcardIdxByQualified.set(wildcardCand, localWildcardReqs.length)
-                        localWildcardReqs.push({ candidate: wildcardCand, contextDir: '' })
-                    }
-                }
-                if (localWildcardReqs.length > 0) {
-                    const probed = await renameEnvProvider.probeSymbolCollisions(localWildcardReqs)
-                    if (probed == null || probed.length !== localWildcardReqs.length) {
-                        return {
-                            ok: false,
-                            status: 'partial',
-                            reason: `Failed to verify pre-R2019b wildcard imports for "${newName}" in MATLAB MVM.`,
-                            collisions
-                        }
-                    }
-                    for (const pr of probed) {
-                        if (pr.error != null) {
-                            return {
-                                ok: false,
-                                status: 'partial',
-                                reason: `Failed to verify pre-R2019b wildcard import candidate "${pr.candidate}": ${pr.error}`,
-                                collisions
-                            }
-                        }
-                    }
-                    for (const prefix of scopeImports.wildcardPrefixes) {
-                        const wildcardCand = `${prefix}.${newName}`
-                        const probeIdx = localWildcardIdxByQualified.get(wildcardCand)
-                        const probe = probeIdx != null ? probed[probeIdx] : undefined
-                        let foundUri: string | undefined
-                        if (eligibleWorkspaceKeys != null) {
-                            for (const wsKey of eligibleWorkspaceKeys) {
-                                const wsEntry = fileInfoIndex.getEntryByCanonicalKey(wsKey)
-                                if (wsEntry?.status !== 'ok' || wsEntry.codeInfo == null || wsEntry.codeInfo.package !== prefix) {
-                                    continue
-                                }
-                                const pubFn = wsEntry.codeInfo.globalScopeInfo.functionScopes.get(newName)
-                                const clsDecl = wsEntry.codeInfo.globalScopeInfo.classScope?.classdefInfo?.declarationNameId.name
-                                if (pubFn?.isPublic === true || clsDecl === newName) {
-                                    foundUri = wsEntry.uri
-                                    break
-                                }
-                            }
-                        }
-                        const foundExternal = probe != null && (
-                            probe.isBuiltin ||
-                            probe.hasLoadedSimulinkModel ||
-                            probe.entries.some(raw => !parseWhichEntry(raw).isNotFound)
-                        )
-                        if (foundUri != null || foundExternal) {
-                            emitSiteConflict(
-                                'step5_wildcard_import_capture',
-                                targetUri,
-                                target.localDeclarations[0]?.range ?? Range.create(targetPosition, targetPosition),
-                                `On pre-R2019b MATLAB, wildcard import "${prefix}.*" resolves "${wildcardCand}" ahead of ${target.localSubtype.replace('_', ' ')} "${newName}".`,
-                                foundUri
-                            )
-                        }
-                    }
-                }
             }
 
             // Reject shadowing ANY existing bare function/unbound or class reference in the affected scope!
@@ -1944,7 +1854,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         }
     }
 
-    // Shared workspace symbol lookup and release-aware ordered wildcard evaluator used across
+    // Shared workspace symbol lookup and ordered wildcard evaluator used across
     // `private_static_method`, `local_class` private methods, and workspace-scoped symbols.
     const workspaceSymbolUri = (qualified: string): string | undefined => {
         if (eligibleWorkspaceKeys == null) {
@@ -2049,7 +1959,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     'step5_wildcard_import_capture',
                     callerUri,
                     loc.range,
-                    `At ${callerBaseName}:${loc.range.start.line + 1}, wildcard import "${wPrefix}.*" would capture "${newName}" (${envInfo.isR2019bOrLater ? 'Step 5' : 'Step 2'}).`,
+                    `At ${callerBaseName}:${loc.range.start.line + 1}, wildcard import "${wPrefix}.*" would capture "${newName}" (Step 5).`,
                     candidate.relatedUri
                 )
                 return 'captured'
@@ -2115,7 +2025,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             const cFsPath = tryGetNormalizedFsPath(cEntry.uri) ?? ''
             const cDirPath = cFsPath.length > 0 ? path.dirname(cFsPath) : ''
             const cBaseName = path.basename(cFsPath.length > 0 ? cFsPath : cEntry.uri)
-            const cScopes = collectValidatorScopes(cCodeInfo, cSource, envInfo.isR2019bOrLater)
+            const cScopes = collectValidatorScopes(cCodeInfo, cSource)
             classPreps.push({ cKey, cEntry, cCodeInfo, cSource, cDirPath, cBaseName, cScopes })
 
             if (target.kind === 'private_static_method' || target.memberKind === 'method') {
@@ -2194,7 +2104,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 if (importAnalysis == null) {
                     importAnalysis = new FileImportPrecedenceAnalysis(
                         cScopes, cCodeInfo, cEntry.uri, cSource, oldName, newName,
-                        oldQualifiedStatic, postQualifiedStatic, edits, envInfo.isR2019bOrLater
+                        oldQualifiedStatic, postQualifiedStatic, edits
                     )
                     classImportAnalyses.set(cKey, importAnalysis)
                 }
@@ -2214,12 +2124,12 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     }
                 }
 
-                // Second pass: R2019b+ same-scope exact-import legality + reverse exact/wildcard capture
+                // Second pass: same-scope exact-import legality + reverse exact/wildcard capture
                 let variableBindings: ReadonlyMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> | undefined
                 for (const ctx of cScopes) {
                     const proj = importProjection.get(ctx.scope)
                     const ownVars = collectOwnScopeBoundVariables(ctx.scope, cSource)
-                    if (proj?.introducesDirectImport === true && envInfo.isR2019bOrLater) {
+                    if (proj?.introducesDirectImport === true) {
                         if (ownVars.has(newName) && cSource != null) {
                             variableBindings ??= resolveScopeVariableBindings(cScopes, cSource, newName)
                             const variableRange = variableBindings.get(ctx.scope)
@@ -2270,10 +2180,8 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             ownVars.has(newName) ||
                             proj?.hasEffectiveExactImport === true ||
                             earlierWildcardWins ||
-                            (
-                                envInfo.isR2019bOrLater &&
-                                (hasNestedFunctionInScopeChain(ctx, newName) || hasLocalFunctionInFile(cCodeInfo, newName))
-                            )
+                            hasNestedFunctionInScopeChain(ctx, newName) ||
+                            hasLocalFunctionInFile(cCodeInfo, newName)
                         if (!shadowedByHigher) {
                             const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
                             for (const refRange of uneditedBareRanges) {
@@ -2288,7 +2196,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     }
                 }
 
-                // Check every bare edited site inside this class file (Steps 1-6, release-aware ordered wildcard)
+                // Check every bare edited site inside this class file (Steps 1-6)
                 for (const edit of edits.getFile(cKey)?.edits ?? []) {
                     const loc = edit.location
                     if (edit.role === 'declaration' || edit.role === 'import' || edit.role === 'metaclass' || edit.role === 'layout') {
@@ -2326,15 +2234,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (step12.winner === 'disputed') {
                         continue
                     }
-                    // Pre-R2019b: ordered wildcard import resolution runs BEFORE nested & local functions!
-                    if (!envInfo.isR2019bOrLater) {
-                        const wcPre = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, findClassWildcard
-                        )
-                        if (wcPre === 'resolved' || wcPre === 'captured') {
-                            continue
-                        }
-                    }
                     if (hasNestedFunctionInScopeChain(ctx, newName)) {
                         emitSiteConflict(
                             'step3_nested_function_capture',
@@ -2353,13 +2252,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         )
                         continue
                     }
-                    if (envInfo.isR2019bOrLater) {
-                        const wcPost = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, findClassWildcard
-                        )
-                        if (wcPost === 'resolved' || wcPost === 'captured') {
-                            continue
-                        }
+                    const wildcard = evaluateOrderedWildcardImportStep(
+                        ctx, loc, cEntry.uri, cBaseName, postQualifiedStatic, findClassWildcard
+                    )
+                    if (wildcard === 'resolved' || wildcard === 'captured') {
+                        continue
                     }
                     if (cDirPath.length > 0) {
                         const privHit = await checkDirHasShadowingEntry(path.join(cDirPath, 'private'), newName, {
@@ -2408,7 +2305,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     if (ctx.scope instanceof MatlabFunctionScopeInfo && isPositionWithinRange(loc.range.start, ctx.scope.declarationNameId.range)) {
                         continue
                     }
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, exactImportByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, exactImportByScope, cSource)
                     if (step12.winner === 'variable') {
                         emitSiteConflict(
                             'step1_variable_capture',
@@ -2426,14 +2323,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                             `Renamed method call "${newName}" at line ${loc.range.start.line + 1} would be captured by explicit import "${step12.qualifiedName}".`
                         )
                         continue
-                    }
-                    if (!envInfo.isR2019bOrLater) {
-                        const wcPre = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, null, findClassWildcard
-                        )
-                        if (wcPre === 'captured') {
-                            continue
-                        }
                     }
                     if (hasNestedFunctionInScopeChain(ctx, newName)) {
                         emitSiteConflict(
@@ -2453,13 +2342,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                         )
                         continue
                     }
-                    if (envInfo.isR2019bOrLater) {
-                        const wcPost = evaluateOrderedWildcardImportStep(
-                            ctx, loc, cEntry.uri, cBaseName, null, findClassWildcard
-                        )
-                        if (wcPost === 'captured') {
-                            continue
-                        }
+                    const wildcard = evaluateOrderedWildcardImportStep(
+                        ctx, loc, cEntry.uri, cBaseName, null, findClassWildcard
+                    )
+                    if (wildcard === 'captured') {
+                        continue
                     }
                     if (privateDirHit != null) {
                         emitSiteConflict(
@@ -2474,7 +2361,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 // Check if renaming private method to `newName` would hijack any existing bare `newName` call
                 // reaching Step 7 (respecting full Steps 1-6 precedence and computed object arguments like `newM(C())`!).
                 for (const ctx of cScopes) {
-                    const step12 = resolveLexicalStep1Or2(ctx, newName, exactImportByScope, cSource, envInfo.isR2019bOrLater)
+                    const step12 = resolveLexicalStep1Or2(ctx, newName, exactImportByScope, cSource)
                     if (step12.winner !== 'none') {
                         continue
                     }
@@ -2749,7 +2636,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             return null
         }
         const sourceIndex = SourceIndex.forOpenDocumentUri(entry.uri, fileInfoIndex, documentManager)
-        const scopes = collectValidatorScopes(codeInfo, sourceIndex, envInfo.isR2019bOrLater)
+        const scopes = collectValidatorScopes(codeInfo, sourceIndex)
         const prepared: WorkspaceFileScopes = { fileKey, uri: entry.uri, codeInfo, sourceIndex, scopes }
         workspaceScopesByFileKey.set(fileKey, prepared)
         return prepared
@@ -2763,7 +2650,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
         if (analysis == null) {
             analysis = new FileImportPrecedenceAnalysis(
                 file.scopes, file.codeInfo, file.uri, file.sourceIndex, oldName, newName,
-                oldTargetQualified, postRenameQualified, edits, envInfo.isR2019bOrLater
+                oldTargetQualified, postRenameQualified, edits
             )
             workspaceImportAnalyses.set(file.fileKey, analysis)
         }
@@ -2926,16 +2813,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             // any top-level file, package member, class constructor, or `@NewName` folder is a direct collision!
             const isClassConstructorMatch = parsed.isClassFolderEntry && parsed.fsPath != null &&
                 path.basename(path.dirname(parsed.fsPath)).toLowerCase() === `@${newName.toLowerCase()}`
-            // Pre-R2026a: `@NewName` class folders on the path have special precedence over functions!
-            if (!envInfo.isR2026aOrLater && isClassConstructorMatch) {
-                emitDestinationConflict(
-                    'pre_r2026a_class_precedence',
-                    targetDefUri,
-                    `Destination "${label}" is shadowed by @Class folder "${rawEntry}" under pre-R2026a MATLAB precedence.`,
-                    relatedUri
-                )
-                return
-            }
             if (!parsed.isMethod || isClassConstructorMatch) {
                 emitDestinationConflict(
                     'path_shadowing',
@@ -3136,11 +3013,11 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
             }
         }
 
-        // Second pass over caller scopes: R2019b+ same-scope exact-import legality + reverse exact-import capture
+        // Second pass over caller scopes: same-scope exact-import legality + reverse exact-import capture
         let variableBindings: ReadonlyMap<MatlabGlobalScopeInfo | MatlabFunctionScopeInfo, Range> | undefined
         for (const ctx of caller.scopes) {
             const proj = importProjection.get(ctx.scope)
-            if (proj?.introducesDirectImport === true && envInfo.isR2019bOrLater) {
+            if (proj?.introducesDirectImport === true) {
                 if (collectOwnScopeBoundVariables(ctx.scope, caller.sourceIndex).has(newName) && caller.sourceIndex != null) {
                     variableBindings ??= resolveScopeVariableBindings(caller.scopes, caller.sourceIndex, newName)
                     const variableRange = variableBindings.get(ctx.scope)
@@ -3175,9 +3052,9 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 }
             }
             // Under MATLAB Function Precedence Step 4, a non-packaged primary function (`foo.m -> bar.m`)
-            // outranks wildcard imports (R2019b+), `private/` functions, and object methods inside its own
+            // outranks wildcard imports, `private/` functions, and object methods inside its own
             // defining file (primary, nested, and local functions). Block if any unedited bare call to
-            // `newName` exists in a scope where `newName` is not already shadowed by Steps 1-3 (or pre-R2019b wildcard).
+            // `newName` exists in a scope where `newName` is not already shadowed by Steps 1-3.
             if (
                 target.kind === 'public_function' &&
                 targetPackage.length === 0 &&
@@ -3186,10 +3063,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 const step12 = importAnalysis.resolve(ctx)
                 const shadowedByHigherStep =
                     step12.winner !== 'none' ||
-                    hasNestedFunctionInScopeChain(ctx, newName) ||
-                    (!envInfo.isR2019bOrLater && ctx.importTable.getScopeImports().wildcardPrefixes.some(prefix =>
-                        findWorkspaceWildcard(`${prefix}.${newName}`) != null
-                    ))
+                    hasNestedFunctionInScopeChain(ctx, newName)
                 if (!shadowedByHigherStep) {
                     const uneditedBareRanges = importAnalysis.getUneditedBareReferences(ctx)
                     for (const refRange of uneditedBareRanges) {
@@ -3253,16 +3127,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 continue
             }
 
-            // Pre-R2019b: Wildcard imports outrank nested functions (Step 3) and local functions (Step 4)!
-            if (!envInfo.isR2019bOrLater) {
-                const wcPre = evaluateOrderedWildcardImportStep(
-                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, findWorkspaceWildcard
-                )
-                if (wcPre === 'resolved' || wcPre === 'captured') {
-                    continue
-                }
-            }
-
             // STEP 3: Nested functions
             if (hasNestedFunctionInScopeChain(ctx, newName)) {
                 emitSiteConflict(
@@ -3286,14 +3150,12 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 continue
             }
 
-            // STEP 5 (R2019b+): Wildcard `import` statements (`import pkg.*`)
-            if (envInfo.isR2019bOrLater) {
-                const wcPost = evaluateOrderedWildcardImportStep(
-                    ctx, loc, caller.uri, callerBaseName, postRenameQualified, findWorkspaceWildcard
-                )
-                if (wcPost === 'resolved' || wcPost === 'captured') {
-                    continue
-                }
+            // STEP 5: Wildcard `import` statements (`import pkg.*`)
+            const wildcard = evaluateOrderedWildcardImportStep(
+                ctx, loc, caller.uri, callerBaseName, postRenameQualified, findWorkspaceWildcard
+            )
+            if (wildcard === 'resolved' || wildcard === 'captured') {
+                continue
             }
 
             // STEP 6: `private/` functions (caller folder or `@Class/private/`)
@@ -3364,7 +3226,7 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 continue
             }
 
-            // STEP 10: Remaining MATLAB path (built-ins, path order, release-aware `@Class` precedence)
+            // STEP 10: Remaining MATLAB path (built-ins, path order)
             if (callerProbe != null) {
                 if (callerProbe.isBuiltin) {
                     emitSiteConflict(
@@ -3392,16 +3254,6 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                     const isClassCtor = parsed.isClassFolderEntry && parsed.fsPath != null &&
                         path.basename(path.dirname(parsed.fsPath)).toLowerCase() === `@${newName.toLowerCase()}`
                     const { relatedUri } = probeLocation(parsed)
-                    if (!envInfo.isR2026aOrLater && isClassCtor) {
-                        emitSiteConflict(
-                            'pre_r2026a_class_precedence',
-                            caller.uri,
-                            loc.range,
-                            `At ${callerBaseName}:${loc.range.start.line + 1}, @Class folder "${rawEntry}" would capture "${newName}" under pre-R2026a precedence (Step 10).`,
-                            relatedUri
-                        )
-                        break
-                    }
                     if (!parsed.isMethod || isClassCtor) {
                         emitSiteConflict(
                             'step10_path_capture',
@@ -3462,16 +3314,14 @@ export async function validateMatlabRename (input: RenameValidationInput): Promi
                 .some(earlierPrefix => findWorkspaceWildcard(`${earlierPrefix}.${newName}`) != null)
             // Check if higher precedence steps (or an earlier winning wildcard import) already shadow `newName` in this scope.
             // Uses own/shared scope variables (NOT unshared outer variables!) so nested `newName()`
-            // calls with `import pkg.*` are never skipped; pre-R2019b wildcards outrank nested/local fns.
+            // calls with `import pkg.*` are never skipped.
             const ownVars = collectOwnScopeBoundVariables(ctx.scope, wsSource)
             if (
                 ownVars.has(newName) ||
                 proj?.hasEffectiveExactImport === true ||
                 earlierWildcardWins ||
-                (
-                    envInfo.isR2019bOrLater &&
-                    (hasNestedFunctionInScopeChain(ctx, newName) || hasLocalFunctionInFile(wsCodeInfo, newName))
-                )
+                hasNestedFunctionInScopeChain(ctx, newName) ||
+                hasLocalFunctionInFile(wsCodeInfo, newName)
             ) {
                 continue
             }

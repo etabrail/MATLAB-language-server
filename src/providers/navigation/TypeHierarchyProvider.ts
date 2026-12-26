@@ -44,7 +44,6 @@ import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs, Settings } from '
 import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHelper'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
-import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, toCanonicalFileUri } from '../../utils/CanonicalUriUtils'
 import {
     hasUtf8Bom,
@@ -72,7 +71,6 @@ export interface TypeHierarchyProviderDependencies {
     >
     readonly pathSynchronizer: Pick<PathSynchronizer, 'ensurePathReady' | 'getPathEpoch'>
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
-    readonly renameEnvProvider?: Pick<RenameEnvironmentProvider, 'getEnvironmentInfo'>
     readonly workspaceIndexTimeoutMs?: number
 }
 
@@ -237,10 +235,9 @@ function extractClassKeyFromItem (item: TypeHierarchyItem): string | null {
 function resolveEnclosingScopeContext (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex | null,
-    position: Position,
-    inheritNestedImports: boolean
+    position: Position
 ): ScopedVisitContext | undefined {
-    const scopes = collectOwnedScopes(codeInfo, sourceIndex, inheritNestedImports)
+    const scopes = collectOwnedScopes(codeInfo, sourceIndex)
     // Pick the innermost scope containing `position` (scopes[0] is global)
     let best = scopes[0]
     for (let i = 1; i < scopes.length; i++) {
@@ -255,10 +252,9 @@ function resolveEnclosingScopeContext (
 function resolveEnclosingScopeImports (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex | null,
-    position: Position,
-    inheritNestedImports: boolean
+    position: Position
 ): ActiveImportsSnapshot | undefined {
-    return resolveEnclosingScopeContext(codeInfo, sourceIndex, position, inheritNestedImports)?.importTable.getScopeImports()
+    return resolveEnclosingScopeContext(codeInfo, sourceIndex, position)?.importTable.getScopeImports()
 }
 
 function isArgumentsBlockTypePosition (
@@ -305,8 +301,7 @@ function isLeadShadowedByVariableOrLocal (
     codeInfo: MatlabCodeInfo,
     sourceIndex: SourceIndex,
     position: Position,
-    startOffset: number,
-    inheritNestedImports: boolean = true
+    startOffset: number
 ): boolean {
     if (enclosingCtx == null) {
         return false
@@ -329,21 +324,6 @@ function isLeadShadowedByVariableOrLocal (
     }
     const scopesToCheck = [sc, ...[...enclosingCtx.parentFunctionScopes].reverse()]
     const importChain = [enclosingCtx.importTable, ...[...enclosingCtx.parentImportTables].reverse()]
-    if (!inheritNestedImports) {
-        for (const cur of scopesToCheck) {
-            if (cur.variables.has(leadName) || cur.globals.has(leadName)) {
-                return true
-            }
-            if ('inputArgs' in cur) {
-                if (cur.inputArgs.has(leadName) || cur.outputArgs.has(leadName)) {
-                    return true
-                }
-                if (parsePersistentDeclarations(sourceIndex, cur).has(leadName)) {
-                    return true
-                }
-            }
-        }
-    }
     for (let i = 0; i < scopesToCheck.length; i++) {
         const cur = scopesToCheck[i]
         if (cur.variables.has(leadName) || cur.globals.has(leadName)) {
@@ -357,10 +337,8 @@ function isLeadShadowedByVariableOrLocal (
                 return true
             }
         }
-        // R2019b+: own exact import outranks nested/file-local functions; pre-R2019b nested functions
-        // do not inherit parent-scope imports.
-        const curImports = importChain[i]
-        if ((inheritNestedImports || i === 0) && (curImports?.getOwnExactByAlias().has(leadName) ?? false)) {
+        // An own exact import outranks nested/file-local functions.
+        if (importChain[i].getOwnExactByAlias().has(leadName)) {
             return false
         }
         const nested = cur.functionScopes.get(leadName)
@@ -411,7 +389,7 @@ class TypeHierarchyProvider {
             return null
         }
 
-        return await this.runWithConsistentHierarchy(documentManager, config, async ({ hierarchy, pathEpoch, inheritNestedImports, isUriInWorkspace }) => {
+        return await this.runWithConsistentHierarchy(documentManager, config, async ({ hierarchy, pathEpoch, isUriInWorkspace }) => {
             const entry = this.deps.fileInfoIndex.getEntryByCanonicalKey(targetKey)
             if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
                 return null
@@ -436,15 +414,14 @@ class TypeHierarchyProvider {
                 // 2. Cursor on a superclass reference in `classdef Foo < Base1 & pkg.Base2`
                 for (const base of classdefInfo.baseClasses) {
                     if (isPositionWithinRange(analysisPosition, base.range)) {
-                        const imports = resolveEnclosingScopeImports(codeInfo, sourceIndex, analysisPosition, inheritNestedImports)
+                        const imports = resolveEnclosingScopeImports(codeInfo, sourceIndex, analysisPosition)
                         const resolved = await resolveClassByName(base.name, canonicalUri, imports, {
                             fileInfoIndex: this.deps.fileInfoIndex,
                             pathResolver: this.deps.pathResolver,
                             documentManager,
                             externalMetadataProvider: this.deps.externalMetadataProvider,
                             pathEpoch,
-                            isUriInWorkspace,
-                            inheritNestedImports
+                            isUriInWorkspace
                         })
                         if (resolved.kind === 'workspace_class') {
                             const clsNode = hierarchy.getWorkspaceClass(resolved.canonicalKey)
@@ -487,9 +464,9 @@ class TypeHierarchyProvider {
             if (extracted == null) {
                 return null
             }
-            const enclosingCtx = resolveEnclosingScopeContext(codeInfo, sourceIndex, analysisPosition, inheritNestedImports)
+            const enclosingCtx = resolveEnclosingScopeContext(codeInfo, sourceIndex, analysisPosition)
             const leadName = extracted.name.split('.')[0]
-            if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, analysisPosition, extracted.startOffset, inheritNestedImports)) {
+            if (isLeadShadowedByVariableOrLocal(leadName, enclosingCtx, codeInfo, sourceIndex, analysisPosition, extracted.startOffset)) {
                 return null
             }
             // MATLAB metaclass operator `?pkg.Cls` ignores local `import` directives.
@@ -505,8 +482,7 @@ class TypeHierarchyProvider {
                 documentManager,
                 externalMetadataProvider: this.deps.externalMetadataProvider,
                 pathEpoch,
-                isUriInWorkspace,
-                inheritNestedImports
+                isUriInWorkspace
             })
             if (resolved.kind === 'workspace_class') {
                 const clsNode = hierarchy.getWorkspaceClass(resolved.canonicalKey)
@@ -578,15 +554,10 @@ class TypeHierarchyProvider {
         execute: (ctx: {
             readonly hierarchy: ClassHierarchyIndex
             readonly pathEpoch: number
-            readonly inheritNestedImports: boolean
             readonly isUriInWorkspace: (uri: string) => boolean
         }) => Promise<T> | T,
         extraOpenDocKey?: string
     ): Promise<T | null> {
-        const envInfo = this.deps.renameEnvProvider != null
-            ? await this.deps.renameEnvProvider.getEnvironmentInfo()
-            : null
-        const inheritNestedImports = envInfo != null ? envInfo.isR2019bOrLater : true
         const timeoutMs = resolveWorkspaceIndexTimeoutMs(this.deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
 
         const snapshotDeps = {
@@ -669,7 +640,6 @@ class TypeHierarchyProvider {
             const result = await execute({
                 hierarchy,
                 pathEpoch,
-                inheritNestedImports,
                 isUriInWorkspace
             })
 
