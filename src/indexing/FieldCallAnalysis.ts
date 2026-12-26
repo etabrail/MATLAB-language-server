@@ -32,6 +32,7 @@ import {
 } from './FieldControlFlow'
 import { analyzeForLoopIteration } from './FieldLoopExecution'
 import { SCOPE_TAINT_BUILTINS } from './StaticReceiverTypeResolver'
+import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
 export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
@@ -83,7 +84,7 @@ export function classifyIndirectWorkspaceMutationCall (
 }
 
 export interface FieldCallAnalysisDependencies {
-    readonly pathResolver: Pick<PathResolver, 'resolvePath'> & Partial<Pick<PathResolver, 'resolvePathsBatch'>>
+    readonly pathResolver: Pick<PathResolver, 'resolvePath'> & Partial<Pick<PathResolver, 'resolvePathsBatch' | 'getMatlabRoot'>>
     readonly isUriInWorkspace: (uri: string) => boolean
 }
 
@@ -106,6 +107,7 @@ export class FieldCallAnalysis {
     private readonly throwDependents = new Map<string, Set<string>>()
     private evaluatingThrowScope: string | null = null
     private _hadResolverErrors = false
+    private matlabRootKey: string | null = null
 
     get hadResolverErrors (): boolean {
         return this._hadResolverErrors
@@ -150,7 +152,7 @@ export class FieldCallAnalysis {
             !this.isBuiltinShadowedInWorkspace(sc, calleeName)
     }
 
-    private isCleanCapturedEvalc (sc: ScopeFieldIR, expr: Extract<FieldExpr, { kind: 'call' }>): boolean {
+    isCleanCapturedEvalc (sc: ScopeFieldIR, expr: Extract<FieldExpr, { kind: 'call' }>): boolean {
         if (expr.calleeName.toLowerCase() !== 'evalc' || expr.capturedCall == null || !this.isUnshadowedBuiltin(sc, 'evalc')) {
             return false
         }
@@ -159,6 +161,40 @@ export class FieldCallAnalysis {
             capturedTarget !== 'external' &&
             capturedTarget !== 'ambiguous' &&
             capturedTarget !== 'unavailable'
+    }
+
+    isResolvedIndexedRunCall (sc: ScopeFieldIR, expr: Extract<FieldExpr, { kind: 'call' }>): boolean {
+        if (expr.calleeName.toLowerCase() !== 'run' || !this.isUnshadowedBuiltin(sc, 'run')) {
+            return false
+        }
+        const fileIR = this.fileIRs.get(sc.fileKey)
+        if (fileIR == null) {
+            return false
+        }
+        const runCall = fileIR.dynamicDispatch.runCalls.find(rc =>
+            rc.scopeKey === sc.scopeKey &&
+            rc.range.start.line === expr.range.start.line &&
+            rc.range.start.character === expr.range.start.character
+        )
+        if (runCall?.resolvedPath == null) {
+            return false
+        }
+        return this.fileIRs.has(canonicalFileKey(toCanonicalFileUri(runCall.resolvedPath)))
+    }
+
+    private isWithinMatlabRoot (uri: string): boolean {
+        if (this.matlabRootKey == null) {
+            return false
+        }
+        const key = canonicalFileKey(uri)
+        if (key === this.matlabRootKey) {
+            return true
+        }
+        if (!key.startsWith(this.matlabRootKey)) {
+            return false
+        }
+        const nextChar = key[this.matlabRootKey.length]
+        return nextChar === '/' || nextChar === '\\'
     }
 
     private computeWorkspaceMutationScopes (scopes: ReadonlyMap<string, ScopeFieldIR>): void {
@@ -274,7 +310,7 @@ export class FieldCallAnalysis {
         )
     }
 
-    private stmtsMayMutateOwnWorkspace (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): boolean {
+    stmtsMayMutateOwnWorkspace (sc: ScopeFieldIR, stmts: readonly FieldStmt[]): boolean {
         return this.stmtsMatchExpr(
             stmts,
             expr => this.exprMutatesOwnWorkspace(sc, expr),
@@ -596,6 +632,16 @@ export class FieldCallAnalysis {
             scopeCallLists.push({ sc, names })
         }
 
+        const rawMatlabRoot = this.deps.pathResolver?.getMatlabRoot != null
+            ? await raceWithCancellation(
+                this.deps.pathResolver.getMatlabRoot(),
+                this.cancel?.cancellationToken
+            )
+            : null
+        if (rawMatlabRoot != null && rawMatlabRoot.length > 0) {
+            this.matlabRootKey = canonicalFileKey(toCanonicalFileUri(rawMatlabRoot)).replace(/[\\/]+$/, '')
+        }
+
         // Pre-warm PathResolver in bounded batches when batch resolution is available
         // so large workspaces avoid O(files * identifiers) sequential MVM round-trips.
         const batchResolver = this.deps.pathResolver?.resolvePathsBatch
@@ -648,7 +694,7 @@ export class FieldCallAnalysis {
         }
 
         const cacheKey = FieldCallAnalysis.key(callerScope, calleeName)
-        const probeTier = async (exprs: readonly string[]): Promise<{
+        const probeTier = async (exprs: readonly string[], isImportedTier: boolean): Promise<{
             readonly matched: boolean
             readonly result: FieldCallTarget
         }> => {
@@ -669,7 +715,12 @@ export class FieldCallAnalysis {
                 }
                 if (res.status === 'resolved') {
                     if (!this.deps.isUriInWorkspace(res.uri)) {
-                        this.shadowedWorkspaceBuiltins.add(cacheKey)
+                        // A bare call resolving inside MATLAB's own installation (`matlabroot`, e.g.,
+                        // `<matlabroot>/toolbox/matlab/.../setdiff.m` or `RandStream.m`) is the official
+                        // MATLAB built-in/toolbox implementation, not a shadowing override.
+                        if (isImportedTier || !this.isWithinMatlabRoot(res.uri)) {
+                            this.shadowedWorkspaceBuiltins.add(cacheKey)
+                        }
                         sawExternalMatch = true
                         continue
                     }
@@ -714,16 +765,16 @@ export class FieldCallAnalysis {
         }
 
         if (exactExpr != null) {
-            return (await probeTier([exactExpr])).result
+            return (await probeTier([exactExpr], true)).result
         }
         if (wildcardExprs.length > 0) {
-            const wildcardRes = await probeTier(wildcardExprs)
+            const wildcardRes = await probeTier(wildcardExprs, true)
             if (wildcardRes.matched) {
                 return wildcardRes.result
             }
         }
         if (bareExpr != null) {
-            return (await probeTier([bareExpr])).result
+            return (await probeTier([bareExpr], false)).result
         }
         return 'external'
     }

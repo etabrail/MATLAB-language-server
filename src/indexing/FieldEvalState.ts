@@ -67,42 +67,49 @@ export class FieldVarEnv {
     private assigned: Set<string>
     private emptyNumeric: Map<string, EmptyNumericState>
     private unmodeledLoopInputs: Map<string, VersionSet>
+    private nonConvertibleNumeric: Set<string>
     private versionsShared: boolean
     private assignedShared: boolean
     private emptyNumericShared: boolean
     private unmodeledLoopInputsShared: boolean
+    private nonConvertibleNumericShared: boolean
 
     private constructor (
         versions: Map<string, VersionSet>,
         assigned: Set<string>,
         emptyNumeric: Map<string, EmptyNumericState>,
         unmodeledLoopInputs: Map<string, VersionSet>,
+        nonConvertibleNumeric: Set<string>,
         versionsShared = false,
         assignedShared = false,
         emptyNumericShared = false,
-        unmodeledLoopInputsShared = false
+        unmodeledLoopInputsShared = false,
+        nonConvertibleNumericShared = false
     ) {
         this.versions = versions
         this.assigned = assigned
         this.emptyNumeric = emptyNumeric
         this.unmodeledLoopInputs = unmodeledLoopInputs
+        this.nonConvertibleNumeric = nonConvertibleNumeric
         this.versionsShared = versionsShared
         this.assignedShared = assignedShared
         this.emptyNumericShared = emptyNumericShared
         this.unmodeledLoopInputsShared = unmodeledLoopInputsShared
+        this.nonConvertibleNumericShared = nonConvertibleNumericShared
     }
 
     static empty (): FieldVarEnv {
-        return new FieldVarEnv(new Map(), new Set(), new Map(), new Map())
+        return new FieldVarEnv(new Map(), new Set(), new Map(), new Map(), new Set())
     }
 
     static fromParts (
         versions: Map<string, VersionSet>,
         assigned: Set<string>,
         emptyNumeric: Map<string, EmptyNumericState> = new Map(),
-        unmodeledLoopInputs: Map<string, VersionSet> = new Map()
+        unmodeledLoopInputs: Map<string, VersionSet> = new Map(),
+        nonConvertibleNumeric: Set<string> = new Set()
     ): FieldVarEnv {
-        return new FieldVarEnv(versions, assigned, emptyNumeric, unmodeledLoopInputs)
+        return new FieldVarEnv(versions, assigned, emptyNumeric, unmodeledLoopInputs, nonConvertibleNumeric)
     }
 
     clone (): FieldVarEnv {
@@ -110,11 +117,14 @@ export class FieldVarEnv {
         this.assignedShared = true
         this.emptyNumericShared = true
         this.unmodeledLoopInputsShared = true
+        this.nonConvertibleNumericShared = true
         return new FieldVarEnv(
             this.versions,
             this.assigned,
             this.emptyNumeric,
             this.unmodeledLoopInputs,
+            this.nonConvertibleNumeric,
+            true,
             true,
             true,
             true,
@@ -154,6 +164,14 @@ export class FieldVarEnv {
         return this.unmodeledLoopInputs
     }
 
+    private ensureOwnNonConvertibleNumeric (): Set<string> {
+        if (this.nonConvertibleNumericShared) {
+            this.nonConvertibleNumeric = new Set(this.nonConvertibleNumeric)
+            this.nonConvertibleNumericShared = false
+        }
+        return this.nonConvertibleNumeric
+    }
+
     getVersions (name: string): VersionSet | undefined {
         return this.versions.get(name)
     }
@@ -190,6 +208,24 @@ export class FieldVarEnv {
         }
     }
 
+    isNonConvertibleNumeric (name: string): boolean {
+        return this.nonConvertibleNumeric.has(name)
+    }
+
+    nonConvertibleNumericCount (): number {
+        return this.nonConvertibleNumeric.size
+    }
+
+    nonConvertibleNumericNames (): ReadonlySet<string> {
+        return this.nonConvertibleNumeric
+    }
+
+    deleteNonConvertibleNumeric (name: string): void {
+        if (this.nonConvertibleNumeric.has(name)) {
+            this.ensureOwnNonConvertibleNumeric().delete(name)
+        }
+    }
+
     isDefinitelyAssigned (name: string): boolean {
         return this.assigned.has(name)
     }
@@ -215,7 +251,13 @@ export class FieldVarEnv {
     }
 
     /** Records a definite variable value, clearing struct versions when the value is non-struct. */
-    assign (name: string, versions: VersionSet | null, emptyState?: EmptyNumericState, unmodeledInputs?: VersionSet): void {
+    assign (
+        name: string,
+        versions: VersionSet | null,
+        emptyState?: EmptyNumericState,
+        unmodeledInputs?: VersionSet,
+        nonConvertibleNumeric = false
+    ): void {
         if (!this.assigned.has(name)) {
             this.ensureOwnAssigned().add(name)
         }
@@ -234,6 +276,17 @@ export class FieldVarEnv {
         } else if (this.unmodeledLoopInputs.has(name)) {
             this.ensureOwnUnmodeledLoopInputs().delete(name)
         }
+        const keepNonConvertible = nonConvertibleNumeric &&
+            (versions == null || versions.size === 0) &&
+            emptyState == null &&
+            (unmodeledInputs == null || unmodeledInputs.size === 0)
+        if (keepNonConvertible) {
+            if (!this.nonConvertibleNumeric.has(name)) {
+                this.ensureOwnNonConvertibleNumeric().add(name)
+            }
+        } else if (this.nonConvertibleNumeric.has(name)) {
+            this.ensureOwnNonConvertibleNumeric().delete(name)
+        }
     }
 
     /** Sets field versions for an existing dynamic mutation result without changing assignment status. */
@@ -241,6 +294,7 @@ export class FieldVarEnv {
         this.ensureOwnVersions().set(name, versions)
         this.deleteEmptyNumeric(name)
         this.deleteUnmodeledLoopInputs(name)
+        this.deleteNonConvertibleNumeric(name)
     }
 
     /** Removes both assignment knowledge and struct versions (explicit clear or shadowing). */
@@ -253,6 +307,7 @@ export class FieldVarEnv {
         }
         this.deleteEmptyNumeric(name)
         this.deleteUnmodeledLoopInputs(name)
+        this.deleteNonConvertibleNumeric(name)
     }
 
     /** Discards definite assignment facts when workspace-wide mutation may remove locals. */
@@ -268,6 +323,10 @@ export class FieldVarEnv {
         if (this.unmodeledLoopInputs.size > 0) {
             this.unmodeledLoopInputs = new Map()
             this.unmodeledLoopInputsShared = false
+        }
+        if (this.nonConvertibleNumeric.size > 0) {
+            this.nonConvertibleNumeric = new Set()
+            this.nonConvertibleNumericShared = false
         }
     }
 
@@ -719,7 +778,21 @@ export function joinEnvs (envs: readonly FieldVarEnv[], graph: VersionGraph): Fi
             joinedUnmodeledLoopInputs.set(v, merged)
         }
     }
-    return FieldVarEnv.fromParts(joinedVersions, joinedAssigned, joinedEmptyNumeric, joinedUnmodeledLoopInputs)
+    const joinedNonConvertibleNumeric = new Set<string>(envs[0].nonConvertibleNumericNames())
+    for (let i = 1; i < envs.length; i++) {
+        for (const name of joinedNonConvertibleNumeric) {
+            if (!envs[i].isNonConvertibleNumeric(name)) {
+                joinedNonConvertibleNumeric.delete(name)
+            }
+        }
+    }
+    return FieldVarEnv.fromParts(
+        joinedVersions,
+        joinedAssigned,
+        joinedEmptyNumeric,
+        joinedUnmodeledLoopInputs,
+        joinedNonConvertibleNumeric
+    )
 }
 
 export interface ScopeLoopRuntime {
@@ -934,9 +1007,9 @@ export class ScopeExecutionState {
 
     /** Track resets along each arm. A branch-local value need not exist on
      * every path, but each read must follow a reset on its own path. */
-    private iterationLocals (stmt: Extract<FieldStmt, { kind: 'loop' }>): Set<string> {
+    private iterationLocals (stmt: Extract<FieldStmt, { kind: 'loop' }>, fieldCalls: FieldCallAnalysis): Set<string> {
         const locals = new Set<string>()
-        if (stmt.loopKind !== 'for' || stmt.loopVar == null || this.sc.hasSelfWorkspaceMutation || this.sc.hasCallerWorkspaceMutation) return locals
+        if (stmt.loopKind !== 'for' || stmt.loopVar == null || this.sc.hasCallerWorkspaceMutation || fieldCalls.stmtsMayMutateOwnWorkspace(this.sc, stmt.body)) return locals
         const written = new Set<string>()
         collectWrittenVarsInStmts(stmt.body, written)
         const carried = new Set<string>()
@@ -1049,6 +1122,18 @@ export class ScopeExecutionState {
                 if (!nextEnv.isDefinitelyAssigned(name)) {
                     envChanged = true
                     break
+                }
+            }
+        }
+        if (!envChanged) {
+            if (prevEnv.nonConvertibleNumericCount() !== nextEnv.nonConvertibleNumericCount()) {
+                envChanged = true
+            } else {
+                for (const name of prevEnv.nonConvertibleNumericNames()) {
+                    if (!nextEnv.isNonConvertibleNumeric(name)) {
+                        envChanged = true
+                        break
+                    }
                 }
             }
         }
@@ -1301,7 +1386,7 @@ export class ScopeExecutionState {
                     }
                 },
                 onNonConverged: (preLoopEnv, exitEnvs) => {
-                    const local = this.iterationLocals(stmt)
+                    const local = this.iterationLocals(stmt, fieldCalls)
                     const allVars = new Set<string>(preLoopEnv.versionKeys())
                     for (const exitEnv of exitEnvs) {
                         for (const v of exitEnv.versionKeys()) allVars.add(v)
@@ -1310,20 +1395,24 @@ export class ScopeExecutionState {
                         if (local.has(v)) continue
                         const preVs = preLoopEnv.getVersions(v)
                         const preEmpty = preVs == null || preVs.size === 0
-                        const preRes = runtime.computeEnvVarSig(preVs)
                         const toTaint = new Set<VersionId>()
-                        let sawChange = preRes.truncated
+                        let preRes: { readonly sig: string, readonly truncated: boolean } | null = null
+                        let sawChange = false
                         for (const exitEnv of exitEnvs) {
                             const postVs = exitEnv.getVersions(v)
                             const postEmpty = postVs == null || postVs.size === 0
-                            if (postEmpty) {
-                                if (!preEmpty) {
-                                    sawChange = true
-                                }
+                            if (preEmpty && postEmpty) {
                                 continue
                             }
-                            if (!preEmpty && (preVs === postVs || setsEqual(preVs, postVs)) && !preRes.truncated) {
+                            if (postEmpty) {
+                                sawChange = true
                                 continue
+                            }
+                            if (!preEmpty && (preVs === postVs || setsEqual(preVs, postVs))) {
+                                continue
+                            }
+                            if (preRes == null) {
+                                preRes = runtime.computeEnvVarSig(preVs)
                             }
                             const postRes = runtime.computeEnvVarSig(postVs)
                             if (preRes.sig !== postRes.sig || preRes.truncated || postRes.truncated) {

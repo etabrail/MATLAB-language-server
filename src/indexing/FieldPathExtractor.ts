@@ -253,6 +253,7 @@ export type FieldExpr =
         readonly isProvenNonCellScalar: boolean
         readonly transpose?: boolean
         readonly arithmetic?: readonly string[]
+        readonly relational?: readonly string[]
         readonly integerRange?: { readonly start: number, readonly step: number, readonly end: number }
         readonly matrixShape?: { readonly rows: number, readonly columns: number }
         readonly range: Range
@@ -2471,6 +2472,9 @@ function parseExpression (
     let sawProvenNonCellOp = false
     const arithmetic: string[] = []
     let arithmeticOnly = true
+    const relationalOps: string[] = []
+    let relationalOnly = true
+    let sawRelationalOp = false
     while (i < trimmed.endOffset) {
         const ch = ctx.text[i]
         if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
@@ -2526,8 +2530,34 @@ function parseExpression (
             if (ch === '{') {
                 sawNonScalarOp = true
             }
-            subExprs.push(parseExpression(i, closeOff, ctx, depth + 1))
-            i = closeOff
+            let elemExpr = parseExpression(i, closeOff, ctx, depth + 1)
+            let nextOff = closeOff
+            if (ch !== '{') {
+                while (nextOff < trimmed.endOffset) {
+                    const tc = ctx.text[nextOff]
+                    if (tc === '.' && ctx.text[nextOff + 1] === '\'') {
+                        nextOff += 2
+                    } else if (tc === '\'' && isTransposeQuote(ctx.text, nextOff)) {
+                        nextOff += 1
+                    } else {
+                        break
+                    }
+                    const innerShape = elemExpr.kind === 'composite' ? elemExpr.matrixShape : undefined
+                    elemExpr = {
+                        kind: 'composite',
+                        subExprs: [elemExpr],
+                        isProvenNonCellScalar: elemExpr.kind === 'composite'
+                            ? elemExpr.isProvenNonCellScalar
+                            : (elemExpr.kind === 'literal' && elemExpr.scalarType === 'numeric_or_logical'),
+                        transpose: true,
+                        matrixShape: innerShape != null ? { rows: innerShape.columns, columns: innerShape.rows } : undefined,
+                        range: ctx.sourceIndex.rangeFromOffsets(i, nextOff),
+                        rawText: ctx.text.slice(i, nextOff).trim()
+                    }
+                }
+            }
+            subExprs.push(elemExpr)
+            i = nextOff
             continue
         }
         if ((ch >= '0' && ch <= '9') || ch === '.') {
@@ -2540,7 +2570,12 @@ function parseExpression (
         const op = ARITHMETIC_OPERATORS.get(ch === '.' ? ctx.text.slice(i, i + 2) : ch)
         if (op != null) {
             arithmetic.push(op)
-            if (ch === '-' || ch === '+') arithmetic.push(ch === '-' ? 'uminus' : 'uplus')
+            relationalOps.push(op)
+            if (ch === '-' || ch === '+') {
+                const unary = ch === '-' ? 'uminus' : 'uplus'
+                arithmetic.push(unary)
+                relationalOps.push(unary)
+            }
             sawProvenNonCellOp = true
             i += ch === '.' ? 2 : 1
             continue
@@ -2548,6 +2583,7 @@ function parseExpression (
         if (ch === '\\' || (ch === '.' && ctx.text[i + 1] === '\\')) {
             sawProvenNonCellOp = true
             arithmeticOnly = false
+            relationalOnly = false
             i += ch === '.' ? 2 : 1
             continue
         }
@@ -2559,12 +2595,23 @@ function parseExpression (
         ) {
             sawProvenNonCellOp = true
             arithmeticOnly = false
+            sawRelationalOp = true
+            relationalOps.push(ch === '=' ? 'eq' : ch === '~' ? 'ne' : ch === '<' ? 'le' : 'ge')
             i += 2
             continue
         }
-        if (ch === '<' || ch === '>' || ch === '~' || ch === ':' || ch === '&' || ch === '|') {
+        if (ch === '<' || ch === '>') {
             sawProvenNonCellOp = true
             arithmeticOnly = false
+            sawRelationalOp = true
+            relationalOps.push(ch === '<' ? 'lt' : 'gt')
+            i += 1
+            continue
+        }
+        if (ch === '~' || ch === ':' || ch === '&' || ch === '|') {
+            sawProvenNonCellOp = true
+            arithmeticOnly = false
+            relationalOnly = false
             i += 1
             continue
         }
@@ -2587,6 +2634,7 @@ function parseExpression (
             }
         }
         arithmeticOnly = false
+        relationalOnly = false
         i += 1
     }
 
@@ -2595,6 +2643,7 @@ function parseExpression (
         subExprs,
         isProvenNonCellScalar: !sawNonScalarOp && sawProvenNonCellOp,
         arithmetic: arithmeticOnly && arithmetic.length > 0 && !sawNonScalarOp ? arithmetic : undefined,
+        relational: relationalOnly && sawRelationalOp && !sawNonScalarOp ? relationalOps : undefined,
         range,
         rawText
     }

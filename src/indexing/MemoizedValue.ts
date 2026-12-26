@@ -79,18 +79,52 @@ export class MemoizedValue {
         const readers = new Set<Scope>()
         let open = false
         for (const caller of this.calls.boundScopes.values()) {
-            if (caller.hasSelfWorkspaceMutation) {
-                open = true
-                break
-            }
             const inspect = (expr: FieldExpr): boolean => {
                 if (expr.kind === 'call') {
                     const lowerCallee = expr.calleeName.toLowerCase()
                     if (
-                        (lowerCallee === 'feval' || lowerCallee === 'cellfun' || lowerCallee === 'arrayfun' || lowerCallee === 'structfun') &&
+                        (lowerCallee === 'eval' || lowerCallee === 'evalin') &&
                         !this.calls.isBuiltinShadowedInWorkspace(caller, lowerCallee)
                     ) {
                         open = true
+                    } else if (
+                        lowerCallee === 'evalc' &&
+                        !this.calls.isBuiltinShadowedInWorkspace(caller, 'evalc') &&
+                        !this.calls.isCleanCapturedEvalc(caller, expr)
+                    ) {
+                        open = true
+                    } else if (
+                        lowerCallee === 'run' &&
+                        !this.calls.isBuiltinShadowedInWorkspace(caller, 'run') &&
+                        !this.calls.isResolvedIndexedRunCall(caller, expr)
+                    ) {
+                        open = true
+                    } else if (
+                        (lowerCallee === 'feval' || lowerCallee === 'builtin' || lowerCallee === 'cellfun' || lowerCallee === 'arrayfun' || lowerCallee === 'structfun') &&
+                        !this.calls.isBuiltinShadowedInWorkspace(caller, lowerCallee)
+                    ) {
+                        const first = expr.args[0]
+                        if (lowerCallee !== 'feval' && lowerCallee !== 'builtin' && first?.kind === 'anonymous_func') {
+                            // Body of inline anonymous callback is visited by someFieldExprChild below.
+                        } else if (first?.kind === 'literal' && (first.stringValue != null || first.handleName != null)) {
+                            const targetName = first.stringValue ?? first.handleName ?? ''
+                            const lowerTarget = targetName.toLowerCase()
+                            const resolvedTarget = this.calls.getBound(caller, targetName)
+                            if (
+                                resolvedTarget === scope ||
+                                resolvedTarget === writer ||
+                                resolvedTarget === 'ambiguous' ||
+                                resolvedTarget === 'unavailable' ||
+                                ['feval', 'builtin', 'eval', 'evalc', 'evalin', 'assignin', 'run', 'cellfun', 'arrayfun', 'structfun'].includes(lowerTarget)
+                            ) {
+                                open = true
+                            }
+                        } else {
+                            open = true
+                        }
+                    }
+                    if (expr.capturedCall != null) {
+                        inspect(expr.capturedCall)
                     }
                     const action = actions(caller, expr)
                     if (action == null) open = true

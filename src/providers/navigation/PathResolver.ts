@@ -54,6 +54,10 @@ class PathResolver {
         return this.cacheEpoch
     }
 
+    async getMatlabRoot (): Promise<string | null> {
+        return (await this.pathSynchronizer?.getMatlabRoot?.()) ?? null
+    }
+
     /**
      * Resolves an identifier in the context of contextFileUri, returning a structured
      * result distinguishing 'resolved', 'not_found', and 'error'.

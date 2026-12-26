@@ -111,6 +111,7 @@ function findPos (source: string, needle: string, occurrence = 0): Position {
 
 function makeWorkspace (options: {
     pathMap?: Record<string, string>
+    matlabRoot?: string
     externalMetadata?: Record<string, { name: string, isSealed?: boolean, transitiveSuperclasses?: string[] }>
     eagerInstantiateNodeLimit?: number
     maxWorkspaceGraphNodes?: number
@@ -133,6 +134,7 @@ function makeWorkspace (options: {
 
     const pathResolver = {
         getCacheEpoch: () => 1,
+        getMatlabRoot: async (): Promise<string | null> => options.matlabRoot ?? null,
         resolvePath: async (expr: string): Promise<PathResolutionResult> => {
             const target = pathMap[expr]
             if (target == null) {
@@ -9646,6 +9648,354 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
             const uri3 = ws3.addFile('/repo/escapedHandle.m', m4Src)
             const shape3 = await ws3.queryShape(uri3, findPos(m4Src, 's.a', 0))
             assert.ok('b' in (shape3.fields.a?.children ?? {}) || shape3.coverageCauses.length > 0, 'escaped @foo handle must not suppress sub.b read via closed-world isPrimitiveField')
+        }
+    })
+
+    it('treats bare builtins resolved inside matlabroot as unshadowed while keeping external and imported overrides shadowed', async () => {
+        const src = [
+            'function out = demo(x)',
+            'if ~isnumeric(x)',
+            "    error('bad');",
+            'end',
+            'g = complex(zeros(2, 2));',
+            'g(:, 1) = x;',
+            "out = struct('a', x, 'g', permute(g, [2, 1]));",
+            'allowed = {\'a\', \'g\'};',
+            'extra = setdiff(fieldnames(out), allowed);',
+            'if ~isempty(extra)',
+            "    error('extra');",
+            'end',
+            'end'
+        ].join('\n')
+
+        const pkgShadow = 'function y = setdiff(a, b)\ny = a;\nend\n'
+
+        // 1. POSIX matlabroot: shipped toolbox builtins are NOT shadowed even when +pkg/setdiff.m triggers bare probing
+        {
+            const ws = makeWorkspace({
+                matlabRoot: '/opt/matlab/R2026b',
+                pathMap: {
+                    setdiff: '/opt/matlab/R2026b/toolbox/matlab/ops/setdiff.m'
+                }
+            })
+            ws.addFile('/repo/+pkg/setdiff.m', pkgShadow, 'pkg')
+            const uri = ws.addFile('/repo/demo.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.deepStrictEqual(shape.coverageCauses, [], 'shipped POSIX matlabroot builtins must not be treated as shadowed')
+        }
+
+        // 2. Windows matlabroot: backslash canonicalFileKey prefix match must work identically
+        {
+            const ws = makeWorkspace({
+                matlabRoot: 'C:\\Program Files\\MATLAB\\R2026b',
+                pathMap: {
+                    setdiff: 'C:\\Program Files\\MATLAB\\R2026b\\toolbox\\matlab\\ops\\setdiff.m'
+                }
+            })
+            ws.addFile('C:\\repo\\+pkg\\setdiff.m', pkgShadow, 'pkg')
+            const uri = ws.addFile('C:\\repo\\demo.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.deepStrictEqual(shape.coverageCauses, [], 'shipped Windows matlabroot builtins must not be treated as shadowed')
+        }
+
+        // 3. External third-party toolbox (including prefix-collision directory name) MUST remain shadowed
+        {
+            const ws = makeWorkspace({
+                matlabRoot: '/opt/matlab/R2026b',
+                pathMap: {
+                    setdiff: '/opt/matlab/R2026b_custom/setdiff.m'
+                }
+            })
+            ws.addFile('/repo/+pkg/setdiff.m', pkgShadow, 'pkg')
+            const uri = ws.addFile('/repo/demo.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'external non-matlabroot override must still shadow setdiff')
+        }
+
+        // 4. Imported external override inside matlabroot path still shadows via import tier
+        {
+            const importedSrc = [
+                'function out = demoImport(x)',
+                'import ext.setdiff',
+                "out = struct('a', 1);",
+                "extra = setdiff(fieldnames(out), {'a'});",
+                'if ~isempty(extra)',
+                "    error('extra');",
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace({
+                matlabRoot: '/opt/matlab/R2026b',
+                pathMap: {
+                    'ext.setdiff': '/opt/matlab/R2026b/toolbox/ext/+ext/setdiff.m'
+                }
+            })
+            const uri = ws.addFile('/repo/demoImport.m', importedSrc)
+            const shape = await ws.queryShape(uri, findPos(importedSrc, 'out = struct', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'explicitly imported override must remain shadowed even under matlabroot')
+        }
+    })
+
+    it('preserves precision across branch-local arithmetic refinement, loop convergence, bracket concats, transpose arithmetic, multi-dim scalar cells, and frame-aware helper specialization', async () => {
+        // 1. Branch-local arithmetic refinement (`k1Db` copy + join) and definite primitive local (`k1Lin`)
+        //    plus lazy frame-aware `isDefiniteNonScalarStruct` allowing helper specialization
+        {
+            const src = [
+                'function out = top(kDesiredDb)',
+                "cfg = struct('delay', 2.0);",
+                'out = caller(cfg, kDesiredDb);',
+                'end',
+                'function out = caller(cfg, kDesiredDb)',
+                'tbl = makeTable(0.0, 5.0, kDesiredDb);',
+                "v = optionalField(cfg, 'delay', tbl.defaultDelay);",
+                "out = struct('delay', v, 'k1', tbl.k1Db, 'kLin', tbl.kFactorLin);",
+                'end',
+                'function tbl = makeTable(delaysSec, defaultDelay, kDesiredDb)',
+                'kLinVec = zeros(1, 2);',
+                'kDefaultLin = 1 / (2 * 0.5);',
+                'if isempty(kDesiredDb)',
+                '    k1Db = NaN;',
+                '    k1Lin = kDefaultLin;',
+                'else',
+                '    kLinVec(1) = 10^(kDesiredDb / 10);',
+                '    k1Db = kDesiredDb;',
+                '    k1Lin = 10^(kDesiredDb / 10);',
+                'end',
+                "tbl = struct('delays', delaysSec, 'defaultDelay', defaultDelay, 'kFactorLin', k1Lin, 'k1Db', k1Db, 'kVec', kLinVec);",
+                'end',
+                'function val = optionalField(source, fieldName, defaultVal)',
+                'if isfield(source, fieldName) && ~isempty(source.(fieldName))',
+                '    val = source.(fieldName);',
+                'else',
+                '    val = defaultVal;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace({ eagerInstantiateNodeLimit: 0 })
+            const uri = ws.addFile('/repo/tablesFlow.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.deepStrictEqual(shape.coverageCauses, [], 'lazy frame-aware scalar struct + branch-local arithmetic refinement must keep helper specialization complete')
+        }
+
+        // 2. Arithmetic inside a loop converges without loop_carried_taint and does not refine across 0-iteration exit
+        {
+            const src = [
+                'function out = loopArith(n, x)',
+                "s = struct('a', 1);",
+                'acc = 0;',
+                'for i = 1:n',
+                '    acc = acc + (x + 1);',
+                'end',
+                "out = struct('v', s.a, 'x', x);",
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/loopArith.m', src)
+            const usage = await ws.query(uri, findPos(src, "a', 1", 0))
+            assert.deepStrictEqual(usage.coverageCauses, [], 'untouched struct must not pick up loop_carried_taint from arithmetic inside loop')
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.ok(shape.coverageCauses.length > 0, '0-iteration-possible loop must NOT refine x as proven non-cell after the loop')
+        }
+
+        // 3. Validated numeric bracket concats (`[val, val]`, `[val(1), val(2)]`), relational ops,
+        //    multi-dim scalar cell indexing (`cases{k, 1}`), and postfix transpose inside arithmetic (`(0:3).' * 2`)
+        {
+            const src = [
+                'function out = numericPatterns(val, n)',
+                'if ~isnumeric(val)',
+                "    error('bad');",
+                'end',
+                'if isscalar(val)',
+                '    b = [val, val];',
+                'else',
+                '    b = [val(1), val(2)];',
+                'end',
+                'ok = b(1) <= b(2);',
+                'cases = {uint8(1), int8(2); uint16(3), uint8(4)};',
+                'out = struct();',
+                'for k = 1:size(cases, 1)',
+                "    rec = struct('a', cases{k, 1}, 'b', cases{k, 2}, 'bounds', b, 'ok', ok);",
+                '    out.delay = rec.a;',
+                'end',
+                "symIdx = out.delay / 2 + (0:3).' * 2 + 1;",
+                'out.n = numel(symIdx);',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/numericPatterns.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.deepStrictEqual(shape.coverageCauses, [], 'validated bracket concats, relational ops, 2D scalar cell indexing, and (0:3).\' arithmetic must stay complete')
+        }
+
+        // 4. Soundness guard: try-block arithmetic and short-circuit arithmetic still preserve potential cell/struct inputs
+        {
+            const src = [
+                'function out = unsoundGuards(flag, x)',
+                'if flag && (x + 1 > 0)',
+                '    y = 1;',
+                'end',
+                'try',
+                '    z = x + 1;',
+                'catch',
+                "    out = struct('a', x);",
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/unsoundGuards.m', src)
+            const shape = await ws.queryShape(uri, findPos(src, 'out = struct', 0))
+            assert.ok(shape.coverageCauses.length > 0, 'short-circuit and try-block arithmetic must not prove x non-cell in catch')
+        }
+
+        // 5. Soundness guard: bare paren write on complex(zeros) stays numeric, while `a = []; a(1:2) = {1, 2}` stays non-scalar
+        {
+            const src = [
+                'function [good, bad] = numericWrite(v)',
+                'g = complex(zeros(2, 2));',
+                'g(:, 1) = v;',
+                "good = struct('g', g);",
+                'a = [];',
+                'a(1:2) = {1, 2};',
+                "bad = struct('a', a);",
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/numericWrite.m', src)
+            const goodShape = await ws.queryShape(uri, findPos(src, 'good = struct', 0))
+            assert.deepStrictEqual(goodShape.coverageCauses, [], 'paren write into complex(zeros) stays numeric and scalar')
+            const badShape = await ws.queryShape(uri, findPos(src, 'bad = struct', 0))
+            assert.ok(badShape.coverageCauses.length > 0, 'empty [] converted to cell by paren write must not prove scalar struct')
+        }
+
+        // 6. MemoizedValue stays active alongside inline arrayfun/cellfun lambdas and clean captured evalc,
+        //    while dynamic cellfun(fn, ...) still disables memoization soundly
+        {
+            const helperSrc = [
+                'function out = helper()',
+                "out = struct('v', 1);",
+                'end'
+            ].join('\n')
+            const memoStore = [
+                'function varargout = store(action, varargin)',
+                'persistent dict',
+                'if isempty(dict), dict = struct(); end',
+                'switch action',
+                "case 'put'",
+                '    ns = char(varargin{1});',
+                '    key = varargin{2};',
+                '    data = varargin{3};',
+                '    if ~isfield(dict, ns), dict.(ns) = fresh(); end',
+                '    bucket = dict.(ns);',
+                '    at = locate(bucket.names, key);',
+                '    if at > 0',
+                '        bucket.items{at} = data;',
+                '    else',
+                '        bucket.names{end+1} = key;',
+                '        bucket.items{end+1} = data;',
+                '    end',
+                '    dict.(ns) = bucket;',
+                "case 'get'",
+                '    ns = char(varargin{1});',
+                '    key = varargin{2};',
+                '    bucket = dict.(ns);',
+                '    at = locate(bucket.names, key);',
+                '    if at > 0',
+                '        data = bucket.items{at};',
+                '        varargout = {true, data};',
+                '    else',
+                '        varargout = {false, []};',
+                '    end',
+                'end',
+                'end',
+                'function b = fresh()',
+                "b = struct('names', {{}}, 'items', {{}});",
+                'end',
+                'function ix = locate(keys, query)',
+                'ix = 0;',
+                'for i = numel(keys):-1:1',
+                '    if same(keys{i}, query)',
+                '        ix = i;',
+                '        return',
+                '    end',
+                'end',
+                'end',
+                'function ok = same(left, right)',
+                'count = numel(left);',
+                'if count ~= numel(right)',
+                '    ok = false;',
+                '    return',
+                'end',
+                'for j = 1:count',
+                '    a = left{j};',
+                '    b = right{j};',
+                '    if ~strcmp(class(a),class(b)) || ~isequal(size(a),size(b)) || ...',
+                '            isreal(a) ~= isreal(b) || ~isequaln(a,b)',
+                '        ok = false;',
+                '        return',
+                '    end',
+                'end',
+                'ok = true;',
+                'end'
+            ].join('\n')
+            const baseSrc = [
+                'function s = sample(k, vals, fn)',
+                'nums = arrayfun(@(x) x + 1, vals);',
+                "evalc('pkg.helper()');",
+                's = struct();',
+                's.waveform = build(k);',
+                's.count = numel(nums);',
+                'end',
+                'function result = build(k)',
+                'key = {k};',
+                "[hit, cached] = store('get', 'wave', key);",
+                'if hit',
+                '    result = cached;',
+                '    return',
+                'end',
+                "result = struct('rate', 1);",
+                "store('put', 'wave', key, result);",
+                'end',
+                memoStore
+            ].join('\n')
+            const wsClean = makeWorkspace({ pathMap: { 'pkg.helper': '/repo/+pkg/helper.m' } })
+            wsClean.addFile('/repo/+pkg/helper.m', helperSrc, 'pkg')
+            const uriClean = wsClean.addFile('/repo/sample.m', baseSrc)
+            const shapeClean = await wsClean.queryShape(uriClean, findPos(baseSrc, 's.waveform', 0))
+            assert.strictEqual(
+                shapeClean.fields.waveform.status,
+                'complete',
+                'inline arrayfun lambda and clean captured evalc must keep MemoizedValue guarded hit narrowing active'
+            )
+
+            const dynSrc = baseSrc.replace('nums = arrayfun(@(x) x + 1, vals);', 'nums = cellfun(fn, vals);')
+            const wsDyn = makeWorkspace({ pathMap: { 'pkg.helper': '/repo/+pkg/helper.m' } })
+            wsDyn.addFile('/repo/+pkg/helper.m', helperSrc, 'pkg')
+            const uriDyn = wsDyn.addFile('/repo/sample.m', dynSrc)
+            const shapeDyn = await wsDyn.queryShape(uriDyn, findPos(dynSrc, 's.waveform', 0))
+            assert.strictEqual(
+                shapeDyn.fields.waveform.status,
+                'partial',
+                'dynamic cellfun(fn, vals) must still conservatively open MemoizedValue'
+            )
+        }
+
+        // 7. iterationLocals stays intact for loops when an unrelated eval(dyn) is outside the loop
+        {
+            const src = [
+                'function out = loopAfterEval(dyn, n)',
+                'eval(dyn);',
+                "out = struct('a', 1);",
+                'for k = 1:n',
+                '    tmp = struct();',
+                '    tmp.v = k;',
+                '    y = tmp.v;',
+                'end',
+                'end'
+            ].join('\n')
+            const ws = makeWorkspace()
+            const uri = ws.addFile('/repo/loopAfterEval.m', src)
+            const usage = await ws.query(uri, findPos(src, 'v = k', 0))
+            assert.ok(usage.readers.length === 1, 'iteration-local struct read inside clean loop must resolve even when eval(dyn) precedes loop')
         }
     })
 })
