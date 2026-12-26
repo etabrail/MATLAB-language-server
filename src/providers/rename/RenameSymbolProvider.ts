@@ -25,6 +25,7 @@ import { RequestType, findSelectedIdentifierComponent, reportTelemetry } from '.
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import DocumentIndexer from '../../indexing/DocumentIndexer'
 import Indexer from '../../indexing/Indexer'
+import type PackagedCodeReader from '../../indexing/PackagedCode'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from '../navigation/PathResolver'
@@ -91,6 +92,7 @@ export interface RenameCrossFileDependencies {
     readonly workspaceIndexer: WorkspaceIndexer
     readonly pathSynchronizer: PathSynchronizer
     readonly renameEnvProvider: RenameEnvironmentProvider
+    readonly packagedCode: Pick<PackagedCodeReader, 'findMentions'>
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
     readonly workspaceIndexTimeoutMs?: number
 }
@@ -376,7 +378,9 @@ class RenameSymbolProvider {
             const first = renameProjection.blockers[0]
             const message = first.role === 'string_dispatch'
                 ? `Literal string-dispatch reference (${first.expression}) cannot be safely renamed automatically.`
-                : `Resolved script execution (${first.expression}) references this file by path and cannot be safely renamed automatically.`
+                : first.role === 'run_script'
+                    ? `Resolved script execution (${first.expression}) references this file by path and cannot be safely renamed automatically.`
+                    : `"${path.basename(tryGetNormalizedFsPath(first.location.uri) ?? first.location.uri)}" uses this symbol, and apps and live scripts cannot be edited automatically.`
             return rejectRename('rejected', 'blocking_references', message, [], renameProjection.blockers)
         }
 

@@ -72,6 +72,151 @@ export interface IndexFoldersOptions extends IndexFilesOptions {
     ignoreMatcher?: WorkspaceIgnoreMatcher
 }
 
+/**
+ * Discovers all eligible code files under folderUris using Node.js filesystem traversal,
+ * applying the shared ignore matcher, skipping symlinks and deduplicating overlapping
+ * roots canonically.
+ *
+ * @param isCodeFile Decides by path which files to discover
+ * @returns `linkedFiles` are the URIs of the symbolic links to code files, which `skippedSymlinks` also reports
+ */
+export async function discoverCodeFiles (
+    folderUris: readonly string[],
+    ignoreMatcher: WorkspaceIgnoreMatcher,
+    isCodeFile: (fsPath: string) => boolean,
+    options?: { rejectRootSymlinks?: boolean }
+): Promise<{ files: DiscoveredFile[], linkedFiles: string[], errors: string[], skippedSymlinks: string[] }> {
+    const discoveredByKey = new Map<string, DiscoveredFile>()
+    const visitedDirKeys = new Set<string>()
+    const linkedFiles: string[] = []
+    const errors: string[] = []
+    const skippedSymlinks: string[] = []
+    const rejectRootSymlinks = options?.rejectRootSymlinks === true
+
+    const walkDirectory = async (dirFsPath: string): Promise<void> => {
+        const dirKey = canonicalFileKey(dirFsPath)
+        if (visitedDirKeys.has(dirKey)) {
+            return
+        }
+        visitedDirKeys.add(dirKey)
+
+        let dirEntries
+        try {
+            dirEntries = await fs.readdir(dirFsPath, { withFileTypes: true })
+        } catch (err) {
+            const msg = `Failed to read directory ${dirFsPath}: ${String(err)}`
+            Logger.warn(msg)
+            errors.push(msg)
+            return
+        }
+
+        for (const entry of dirEntries) {
+            const entryPath = joinNormalizedPath(dirFsPath, entry.name)
+            // Skip symlinks to prevent loops and out-of-workspace traversal, but fail closed
+            // whenever a symlink could hide a code file or directory (including negated descendants),
+            // and escalate hard stat errors (EACCES/ELOOP/EIO) as discovery errors.
+            if (entry.isSymbolicLink()) {
+                let targetStat: Awaited<ReturnType<typeof fs.stat>> | null = null
+                let hardStatErr: unknown = null
+                try {
+                    targetStat = await fs.stat(entryPath)
+                } catch (err: unknown) {
+                    const code = (err as NodeJS.ErrnoException)?.code
+                    if (code === 'ENOENT' || code === 'ENOTDIR') {
+                        targetStat = null
+                    } else {
+                        hardStatErr = err
+                    }
+                }
+                if (hardStatErr != null) {
+                    const msg = `Failed to inspect symbolic link target ${entryPath}: ${String(hardStatErr)}`
+                    Logger.warn(msg)
+                    errors.push(msg)
+                    continue
+                }
+                let couldAffectMatlabCode = false
+                if (targetStat == null) {
+                    if (
+                        (isCodeFile(entryPath) && !ignoreMatcher.isFileIgnored(entryPath)) ||
+                        ignoreMatcher.shouldDescendDirectory(entryPath)
+                    ) {
+                        couldAffectMatlabCode = true
+                    }
+                } else if (targetStat.isDirectory()) {
+                    // Even when a directory symlink's name ends in `.m`, a later negation rule
+                    // could re-include descendants inside it.
+                    if (ignoreMatcher.shouldDescendDirectory(entryPath)) {
+                        couldAffectMatlabCode = true
+                    }
+                } else if (isCodeFile(entryPath) && !ignoreMatcher.isFileIgnored(entryPath)) {
+                    couldAffectMatlabCode = true
+                    linkedFiles.push(toCanonicalFileUri(entryPath))
+                }
+                if (couldAffectMatlabCode) {
+                    const msg = `Skipped symbolic link ${entryPath} during MATLAB workspace discovery`
+                    Logger.warn(msg)
+                    skippedSymlinks.push(msg)
+                }
+                continue
+            }
+
+            if (entry.isDirectory()) {
+                if (!ignoreMatcher.shouldDescendDirectory(entryPath)) {
+                    continue
+                }
+                await walkDirectory(entryPath)
+            } else if (entry.isFile()) {
+                if (!isCodeFile(entryPath)) {
+                    continue
+                }
+                if (ignoreMatcher.isFileIgnored(entryPath)) {
+                    continue
+                }
+
+                const normalizedPath = normalizeFileSystemPath(entryPath)
+                const key = canonicalFileKey(normalizedPath)
+                if (!discoveredByKey.has(key)) {
+                    discoveredByKey.set(key, {
+                        fsPath: normalizedPath,
+                        canonicalKey: key,
+                        uri: toCanonicalFileUri(normalizedPath)
+                    })
+                }
+            }
+        }
+    }
+
+    for (const folderUri of folderUris) {
+        const folderFsPath = tryGetNormalizedFsPath(folderUri)
+        if (folderFsPath == null) {
+            continue
+        }
+        if (rejectRootSymlinks) {
+            try {
+                const rootLstat = await fs.lstat(folderFsPath)
+                if (rootLstat.isSymbolicLink()) {
+                    const msg = `Skipped symbolic link directory ${folderFsPath} during MATLAB workspace discovery`
+                    Logger.warn(msg)
+                    skippedSymlinks.push(msg)
+                    continue
+                }
+            } catch (err: unknown) {
+                const msg = `Failed to inspect directory ${folderFsPath}: ${String(err)}`
+                Logger.warn(msg)
+                errors.push(msg)
+                continue
+            }
+        }
+        await walkDirectory(folderFsPath)
+    }
+
+    const files = Array.from(discoveredByKey.values()).sort((a, b) =>
+        a.canonicalKey < b.canonicalKey ? -1 : a.canonicalKey > b.canonicalKey ? 1 : 0
+    )
+
+    return { files, linkedFiles, errors, skippedSymlinks }
+}
+
 export default class Indexer {
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
@@ -151,143 +296,13 @@ export default class Indexer {
         await this.indexDocumentWithResult(textDocument, writeToken)
     }
 
-    /**
-     * Discovers all eligible .m files under folderUris using Node.js filesystem traversal,
-     * applying the shared ignore matcher, skipping symlinks, using the shared FileNameUtils.isMFile
-     * predicate, and deduplicating overlapping roots canonically.
-     */
+    /** Discovers all eligible .m files under folderUris (see `discoverCodeFiles`). */
     async discoverMFiles (
         folderUris: string[],
         ignoreMatcher: WorkspaceIgnoreMatcher,
         options?: { rejectRootSymlinks?: boolean }
     ): Promise<{ files: DiscoveredFile[], errors: string[], skippedSymlinks: string[] }> {
-        const discoveredByKey = new Map<string, DiscoveredFile>()
-        const visitedDirKeys = new Set<string>()
-        const errors: string[] = []
-        const skippedSymlinks: string[] = []
-        const rejectRootSymlinks = options?.rejectRootSymlinks === true
-
-        const walkDirectory = async (dirFsPath: string): Promise<void> => {
-            const dirKey = canonicalFileKey(dirFsPath)
-            if (visitedDirKeys.has(dirKey)) {
-                return
-            }
-            visitedDirKeys.add(dirKey)
-
-            let dirEntries
-            try {
-                dirEntries = await fs.readdir(dirFsPath, { withFileTypes: true })
-            } catch (err) {
-                const msg = `Failed to read directory ${dirFsPath}: ${String(err)}`
-                Logger.warn(msg)
-                errors.push(msg)
-                return
-            }
-
-            for (const entry of dirEntries) {
-                const entryPath = joinNormalizedPath(dirFsPath, entry.name)
-                // Skip symlinks to prevent loops and out-of-workspace traversal, but fail closed
-                // whenever a symlink could hide a .m file or directory (including negated descendants),
-                // and escalate hard stat errors (EACCES/ELOOP/EIO) as discovery errors.
-                if (entry.isSymbolicLink()) {
-                    let targetStat: Awaited<ReturnType<typeof fs.stat>> | null = null
-                    let hardStatErr: unknown = null
-                    try {
-                        targetStat = await fs.stat(entryPath)
-                    } catch (err: unknown) {
-                        const code = (err as NodeJS.ErrnoException)?.code
-                        if (code === 'ENOENT' || code === 'ENOTDIR') {
-                            targetStat = null
-                        } else {
-                            hardStatErr = err
-                        }
-                    }
-                    if (hardStatErr != null) {
-                        const msg = `Failed to inspect symbolic link target ${entryPath}: ${String(hardStatErr)}`
-                        Logger.warn(msg)
-                        errors.push(msg)
-                        continue
-                    }
-                    let couldAffectMatlabCode = false
-                    if (targetStat == null) {
-                        if (
-                            (FileNameUtils.isMFile(entryPath) && !ignoreMatcher.isFileIgnored(entryPath)) ||
-                            ignoreMatcher.shouldDescendDirectory(entryPath)
-                        ) {
-                            couldAffectMatlabCode = true
-                        }
-                    } else if (targetStat.isDirectory()) {
-                        // Even when a directory symlink's name ends in `.m`, a later negation rule
-                        // could re-include descendants inside it.
-                        if (ignoreMatcher.shouldDescendDirectory(entryPath)) {
-                            couldAffectMatlabCode = true
-                        }
-                    } else if (FileNameUtils.isMFile(entryPath) && !ignoreMatcher.isFileIgnored(entryPath)) {
-                        couldAffectMatlabCode = true
-                    }
-                    if (couldAffectMatlabCode) {
-                        const msg = `Skipped symbolic link ${entryPath} during MATLAB workspace discovery`
-                        Logger.warn(msg)
-                        skippedSymlinks.push(msg)
-                    }
-                    continue
-                }
-
-                if (entry.isDirectory()) {
-                    if (!ignoreMatcher.shouldDescendDirectory(entryPath)) {
-                        continue
-                    }
-                    await walkDirectory(entryPath)
-                } else if (entry.isFile()) {
-                    if (!FileNameUtils.isMFile(entryPath)) {
-                        continue
-                    }
-                    if (ignoreMatcher.isFileIgnored(entryPath)) {
-                        continue
-                    }
-
-                    const normalizedPath = normalizeFileSystemPath(entryPath)
-                    const key = canonicalFileKey(normalizedPath)
-                    if (!discoveredByKey.has(key)) {
-                        discoveredByKey.set(key, {
-                            fsPath: normalizedPath,
-                            canonicalKey: key,
-                            uri: toCanonicalFileUri(normalizedPath)
-                        })
-                    }
-                }
-            }
-        }
-
-        for (const folderUri of folderUris) {
-            const folderFsPath = tryGetNormalizedFsPath(folderUri)
-            if (folderFsPath == null) {
-                continue
-            }
-            if (rejectRootSymlinks) {
-                try {
-                    const rootLstat = await fs.lstat(folderFsPath)
-                    if (rootLstat.isSymbolicLink()) {
-                        const msg = `Skipped symbolic link directory ${folderFsPath} during MATLAB workspace discovery`
-                        Logger.warn(msg)
-                        skippedSymlinks.push(msg)
-                        continue
-                    }
-                } catch (err: unknown) {
-                    const msg = `Failed to inspect directory ${folderFsPath}: ${String(err)}`
-                    Logger.warn(msg)
-                    errors.push(msg)
-                    continue
-                }
-            }
-            await walkDirectory(folderFsPath)
-        }
-
-        const files = Array.from(discoveredByKey.values()).sort((a, b) =>
-            a.canonicalKey < b.canonicalKey ? -1 : a.canonicalKey > b.canonicalKey ? 1 : 0
-        )
-
-        return { files, errors, skippedSymlinks }
+        return await discoverCodeFiles(folderUris, ignoreMatcher, FileNameUtils.isMFile, options)
     }
 
     /**

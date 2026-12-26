@@ -2,6 +2,7 @@
 
 import { Location, Range } from 'vscode-languageserver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
+import { isPackagedCodeFile } from '../utils/FileNameUtils'
 
 export type ReferenceRole = 'declaration' | 'identifier' | 'import' | 'metaclass' | 'string_dispatch' | 'run_script'
 
@@ -19,10 +20,9 @@ type ReferenceOccurrenceRoles =
 export type ConfirmedReferenceOccurrence = KeyedReference & ReferenceOccurrenceRoles
 export type RecordedReferenceOccurrence = { readonly location: Location } & Exclude<ReferenceOccurrenceRoles, { role: 'declaration' }>
 export type KeyedRecordedReferenceOccurrence = Exclude<ConfirmedReferenceOccurrence, { role: 'declaration' }>
-export type RenameBlockingOccurrence = Extract<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }>
 export type RenameEditableOccurrence = Exclude<ConfirmedReferenceOccurrence, { role: 'string_dispatch' | 'run_script' }>
 export type RenameReferenceProjection =
-    | { readonly kind: 'blocked', readonly blockers: readonly RenameBlockingOccurrence[] }
+    | { readonly kind: 'blocked', readonly blockers: readonly KeyedRecordedReferenceOccurrence[] }
     | { readonly kind: 'editable', readonly occurrences: readonly RenameEditableOccurrence[] }
 
 export interface ReferenceOccurrenceProjectionOptions {
@@ -135,9 +135,10 @@ export class ReferenceOccurrences {
         return this.filter(options).sort(compareKeyedReferences).map(item => item.location)
     }
 
+    /** Only identifiers in plain source files can be edited. */
     toRenameProjection (): RenameReferenceProjection {
-        const blockers = this.items.filter(
-            (item): item is RenameBlockingOccurrence => item.role === 'string_dispatch' || item.role === 'run_script'
+        const blockers = this.items.filter((item): item is KeyedRecordedReferenceOccurrence =>
+            item.role === 'string_dispatch' || item.role === 'run_script' || isPackagedCodeFile(item.location.uri)
         )
         if (blockers.length > 0) {
             return { kind: 'blocked', blockers }

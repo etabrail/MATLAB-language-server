@@ -47,6 +47,7 @@ import FoldingSupportProvider from './providers/folding/FoldingSupportProvider'
 import ClientConnection from './ClientConnection'
 import PathResolver from './providers/navigation/PathResolver'
 import Indexer from './indexing/Indexer'
+import PackagedCodeReader from './indexing/PackagedCode'
 import RenameSymbolProvider from './providers/rename/RenameSymbolProvider'
 import HighlightSymbolProvider from './providers/highlighting/HighlightSymbolProvider'
 import HoverProvider from './providers/hover/HoverProvider'
@@ -234,7 +235,8 @@ export async function startServer (): Promise<void> {
         workspaceIndexer,
         pathSynchronizer,
         externalMetadataProvider: externalClassMetadataProvider,
-        renameEnvProvider: renameEnvironmentService
+        renameEnvProvider: renameEnvironmentService,
+        packagedCode: new PackagedCodeReader(matlabLifecycleManager, mvm)
     }
     const fieldPathProvider = new FieldPathProvider({
         ...analysisDeps,

@@ -14,6 +14,7 @@ import {
     NavigationReadTracker,
     NavigationSessionDependencies
 } from '../indexing/MatlabNavigationSession'
+import type PackagedCodeReader from '../indexing/PackagedCode'
 import { RequestType } from '../indexing/SymbolSearchService'
 import type { ExpectedAbsentRenamePath } from './MatlabRenameValidator'
 import { isWorkspaceAnalysisSnapshotUnchanged } from '../indexing/WorkspaceAnalysisSnapshot'
@@ -30,7 +31,9 @@ import { RenameCollisionInfo } from './MatlabRenameValidator'
 import type { ExpectedDirectoryTree } from './MutationResourceInventory'
 
 type RequiredServices = 'workspaceIndexer' | 'pathSynchronizer' | 'renameEnvProvider'
-export type MutationDependencies = NavigationSessionDependencies & Required<Pick<NavigationSessionDependencies, RequiredServices>>
+export type MutationDependencies = NavigationSessionDependencies & Required<Pick<NavigationSessionDependencies, RequiredServices>> & {
+    readonly packagedCode: Pick<PackagedCodeReader, 'findMentions'>
+}
 
 export type RefusalCode = 'partial' | 'unsupported' | 'rejected'
 
@@ -180,7 +183,8 @@ export async function analyzeMutation (
         inheritNestedImports: environment.isR2019bOrLater
     }, {
         includeContentHashes: selection != null,
-        preparedWorkspace: workspace
+        preparedWorkspace: workspace,
+        packagedCode: deps.packagedCode
     })
     selection?.guard.throwIfCancelled()
     if (attempt.kind === 'invalidated') throw new ConsistencyInvalidatedError(attempt.reason)

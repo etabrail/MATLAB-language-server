@@ -17,6 +17,7 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { assertPlanned, assertRefused } from '../helpers/mutationTestSupport'
+import { PackagedCodeFixture } from '../helpers/packagedCodeSupport'
 import MutationPlanningSession, { PublishedMutation, RenameRefusal } from '../../src/refactoring/MutationPlanningSession'
 import { buildCommittedSource } from '../../src/indexing/CommittedSource'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
@@ -138,6 +139,7 @@ interface RenameTestHarness {
     readonly envInfo: { value: RenameEnvironmentInfo }
     readonly probeHandler: { fn: (req: SymbolCollisionProbeRequest) => SymbolCollisionProbeResult }
     readonly mutationPlanManager: MutationPlanManager
+    readonly packagedCode: PackagedCodeFixture
     readonly workspaceIndexer: WorkspaceIndexer
     readonly pathResolver: {
         resolvePath: (name: string) => Promise<PathResolutionResult>
@@ -330,6 +332,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         getMatlabConnection: async () => ({})
     } as unknown as MatlabLifecycleManager
 
+    const packagedCode = new PackagedCodeFixture(rootDir)
     const mutationPlanManager = new MutationPlanManager({
         fileInfoIndex,
         documentManager,
@@ -352,7 +355,8 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
             workspaceIndexer,
             pathSynchronizer,
             renameEnvProvider,
-            externalMetadataProvider
+            externalMetadataProvider,
+            packagedCode: packagedCode.reader
         }
     )
 
@@ -432,7 +436,8 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         {
             matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer,
             pathResolver: pathResolver as unknown as PathResolver,
-            workspaceIndexer, pathSynchronizer, externalMetadataProvider, renameEnvProvider
+            workspaceIndexer, pathSynchronizer, externalMetadataProvider, renameEnvProvider,
+            packagedCode: packagedCode.reader
         },
         renameProvider,
         { planSafeDelete: async () => assert.fail('Expected rename') },
@@ -474,6 +479,7 @@ async function createRenameHarness (): Promise<RenameTestHarness> {
         envInfo,
         probeHandler,
         mutationPlanManager,
+        packagedCode,
         workspaceIndexer,
         pathResolver,
         session,
@@ -574,6 +580,50 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
         })
     }
+
+    it('refuses to rename a function which an app uses', async () => {
+        const h = await createRenameHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+            await h.openDoc(fooUri)
+            const appUri = await h.packagedCode.add('viewer.mlapp', {
+                code: 'foo();\n',
+                codeInfo: makeCodeInfo({
+                    globalScope: {
+                        variableDefinitions: [],
+                        variableReferences: [],
+                        functionOrUnboundReferences: [makeRef(0, 0, 'foo')],
+                        globals: [],
+                        functionScopes: []
+                    }
+                })
+            })
+
+            const result = await h.planRename(fooUri, 'foo', 'bar')
+            assertRefused(result, 'rejected')
+            assert.strictEqual(result.reasonCode, 'blocking_references')
+            assert.deepStrictEqual(result.blockingSites, [
+                { uri: appUri, range: Range.create(0, 0, 0, 3), role: 'identifier' }
+            ])
+            await assert.rejects(
+                async () => await h.renameProvider.handleRenameRequest(
+                    { textDocument: { uri: fooUri }, position: Position.create(0, 10), newName: 'bar' }, h.documentManager
+                ),
+                /viewer\.mlapp/
+            )
+        } finally {
+            await h.cleanup()
+        }
+    })
 
     it('refuses to plan a rename on a blank line between functions', async () => {
         const h = await createRenameHarness()

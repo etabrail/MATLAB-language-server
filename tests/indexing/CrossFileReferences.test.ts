@@ -19,6 +19,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
+import { PackagedCodeMentions } from '../../src/indexing/PackagedCode'
 import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
@@ -3701,6 +3702,7 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
                 workspaceIndexer: h.workspaceIndexer,
                 pathSynchronizer: h.pathSynchronizer,
                 pathResolver: h.pathResolver,
+                packagedCode: { findMentions: async () => new PackagedCodeMentions(new FileInfoIndex(), new Set(), [], []) },
                 renameEnvProvider: {
                     getEnvironmentInfo: async () => ({
                         namelengthmax: 63,

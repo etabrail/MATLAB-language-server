@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Only matched v35 clients are accepted; v34 is rejected.
 
 ### Fixed
+- Kept protocol v56 unchanged while `rename` and `matlab/planMutation` check the code of App Designer apps (`.mlapp`) and live scripts (`.mlx`). A function, class or static method which such a file uses is refused with `blocking_references`, and its uses are listed in `blockingSites`. Files which cannot be read are listed in `failedFiles` with `references_incomplete`. The server never edits these files, and reference searches do not include them.
 - Awaited a bounded MATLAB process-tree shutdown (`disconnectFromMatlabAndWait` / `shutdownAndWait`, with Windows `taskkill /T /F` escalation and mid-boot startup cancellation) during LSP `shutdown`, preventing orphaned MATLAB child processes and post-exit directory locks.
 - Kept protocol v55 unchanged while isolating non-`.m` files (`.mlx`, `.mlapp`) from file-scoped `matlab/querySymbols` indexing, `DocumentIndexer` close re-indexing, and mutation-plan `closedFileHashes` so inspecting Live Scripts or App Designer files cannot poison `rename_symbol` or `safe_delete_symbol`, and surfaced `unverifiedFiles` diagnostics on `plan_unverified`.
 - Kept protocol v55 unchanged while resolving MATLAB C++ built-in functions (`exist(name, 'builtin') == 5`) as verified `external` (`origin: "builtin"`) targets in `matlab/definitionWithStatus` at call and handle sites, enabling hover/help enrichment for built-ins.

@@ -41,6 +41,7 @@ import MutationPlanningSession from '../../src/refactoring/MutationPlanningSessi
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
+import { PackagedCodeMentions } from '../../src/indexing/PackagedCode'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import WorkspaceIgnoreMatcher from '../../src/utils/WorkspaceIgnoreMatcher'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
@@ -942,7 +943,8 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
         pathSynchronizer,
         pathResolver,
         externalMetadataProvider,
-        renameEnvProvider
+        renameEnvProvider,
+        packagedCode: { findMentions: async () => new PackagedCodeMentions(new FileInfoIndex(), new Set(), [], []) }
     }
     const mutationPlanManager = new MutationPlanManager({ ...deps, documentManager: liveDocumentManager })
     const testImpactProvider = new TestImpactProvider(deps)

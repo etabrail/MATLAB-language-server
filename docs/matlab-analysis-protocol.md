@@ -586,6 +586,16 @@ The `scan` field describes reference analysis independently of the decision.
 | `partial` | Reference analysis was incomplete. Retain confirmed blocking sites, collisions, and unresolved candidates together. | A conditional import leaves possible callers unresolved. Safe delete still reports confirmed direct and literal calls. For a variable it returns `unsupported` with `variable_delete` even if some uses remain unresolved. |
 | `complete` | The reference scan finished. Other checks can still prevent the operation. | Blocking references cause `rejected`. A later plan verification failure causes `partial` with `plan_unverified`. |
 
+#### Apps and live scripts
+
+For a function, class or static method that is visible outside its file, the server also scans the code of the App Designer apps (`.mlapp`) and live scripts (`.mlx`) in the workspace folders. It reads the files from disk for each request, applies the workspace ignore rules and never edits them.
+
+- A use is a blocking site for both operations. Its `range` refers to the code which MATLAB extracts from the file, without the formatted text of a live script.
+- A file whose code cannot be read or parsed is listed in `failedFiles`, and one which exceeds the analysis size limit in `skippedFiles`. The scan is then `partial`.
+- Names which are assembled at runtime are not detected.
+
+`matlab/referencesWithStatus` does not include these files.
+
 #### Refusal evidence
 
 Return all applicable arrays, even when empty. Each record has only the fields specified below. The server keeps raw discovery errors, MATLAB path probe output and internal explanations out of the response. Serena rejects unknown codes, extra fields and free-text `reason` or `message` fields.

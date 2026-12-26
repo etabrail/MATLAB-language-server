@@ -20,6 +20,14 @@ export function isMFile (uriOrFsPath: string, platform: NodeJS.Platform = proces
 }
 
 /**
+ * Checks if the given URI or filesystem path is an App Designer app (.mlapp) or a live script (.mlx),
+ * whose code is stored inside a zip package.
+ */
+export function isPackagedCodeFile (uriOrFsPath: string): boolean {
+    return /\.(?:mlapp|mlx)$/i.test(uriOrFsPath)
+}
+
+/**
  * Gets the file path from the given URI, optionally coercing the extension to '.m'.
  *
  * @param uri The URI of the file

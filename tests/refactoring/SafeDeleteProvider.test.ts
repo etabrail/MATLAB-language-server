@@ -19,6 +19,7 @@ import {
 } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { assertPlanned, assertRefused } from '../helpers/mutationTestSupport'
+import { PackagedCodeFixture } from '../helpers/packagedCodeSupport'
 import MutationPlanningSession, { PublishedMutation, SafeDeleteRefusal } from '../../src/refactoring/MutationPlanningSession'
 import { buildCommittedSource } from '../../src/indexing/CommittedSource'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
@@ -128,6 +129,7 @@ interface DiskTestHarness {
     readonly resolveMap: Map<string, PathResolutionResult>
     readonly externalMetaMap: Map<string, any>
     readonly mutationPlanManager: MutationPlanManager
+    readonly packagedCode: PackagedCodeFixture
     readonly planSafeDelete: (uri: string, selection: string | [number, number], cancellationToken?: CancellationToken) => Promise<PublishedMutation | SafeDeleteRefusal>
     readonly envInfo: { value: RenameEnvironmentInfo | null }
     readonly pathSynchronizer: PathSynchronizer
@@ -327,6 +329,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         probeSymbolCollisions: async () => []
     }
 
+    const packagedCode = new PackagedCodeFixture(rootDir)
     const mutationPlanManager = new MutationPlanManager({
         fileInfoIndex,
         documentManager,
@@ -404,7 +407,8 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
     const session = new MutationPlanningSession(
         {
             matlabLifecycleManager, fileInfoIndex, indexer, documentIndexer, pathResolver,
-            workspaceIndexer, pathSynchronizer, externalMetadataProvider, renameEnvProvider
+            workspaceIndexer, pathSynchronizer, externalMetadataProvider, renameEnvProvider,
+            packagedCode: packagedCode.reader
         },
         { planRename: async () => assert.fail('Expected safe delete') },
         safeDeleteProvider,
@@ -444,6 +448,7 @@ async function createDiskHarness (): Promise<DiskTestHarness> {
         resolveMap,
         externalMetaMap,
         mutationPlanManager,
+        packagedCode,
         planSafeDelete,
         envInfo,
         pathSynchronizer,
@@ -507,6 +512,22 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
         sinon.restore()
         ClientConnection._clearConnection()
     })
+
+    /** A live script which calls `name`, assigns the variable `helper` and has no other references. */
+    function liveScriptCalling (name: string): { code: string, codeInfo: CodeInfo } {
+        return {
+            code: `helper = 1;\nresult = ${name}(helper);\n`,
+            codeInfo: makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [makeRef(0, 0, 'helper'), makeRef(1, 0, 'result')],
+                    variableReferences: [makeRef(1, 10 + name.length, 'helper')],
+                    functionOrUnboundReferences: [makeRef(1, 9, name)],
+                    globals: [],
+                    functionScopes: []
+                }
+            })
+        }
+    }
 
     it('counts an independent property read but excludes reads in the getter removed with it', async () => {
         const h = await createDiskHarness()
@@ -605,6 +626,78 @@ describe('Wave 5 SafeDeleteProvider, MatlabContractGuards, & MutationPlanManager
                 { uri: callerUri, range: Range.create(1, 4, 1, 7), role: 'identifier' },
                 { uri: callerUri, range: Range.create(1, 18, 1, 21), role: 'string_dispatch', expression: "feval('foo')" }
             ])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('refuses to delete a function which only a live script uses', async () => {
+        const h = await createDiskHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+            const liveUri = await h.packagedCode.add('analysis.mlx', liveScriptCalling('foo'))
+
+            const result = await h.planSafeDelete(fooUri, 'foo')
+            assertRefused(result, 'rejected')
+            assert.strictEqual(result.reasonCode, 'blocking_references')
+            assert.strictEqual(result.scan, 'complete')
+            assert.deepStrictEqual(result.blockingSites, [
+                { uri: liveUri, range: Range.create(1, 9, 1, 12), role: 'identifier' }
+            ])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('deletes a function whose name a live script uses only for a variable', async () => {
+        const h = await createDiskHarness()
+        try {
+            const helperUri = await h.addDiskFile('helper.m', 'function helper()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('helper', [0, 9, 0, 15], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('helper', { status: 'resolved', uri: helperUri, canonicalKey: canonicalFileKey(helperUri), fsPath: path.join(h.rootDir, 'helper.m') })
+            await h.packagedCode.add('analysis.mlx', liveScriptCalling('disp'))
+
+            assertPlanned(await h.planSafeDelete(helperUri, 'helper'))
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('refuses to delete a function while an app cannot be read', async () => {
+        const h = await createDiskHarness()
+        try {
+            const fooUri = await h.addDiskFile('foo.m', 'function foo()\nend\n', makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3])]
+                }
+            }))
+            h.resolveMap.set('foo', { status: 'resolved', uri: fooUri, canonicalKey: canonicalFileKey(fooUri), fsPath: path.join(h.rootDir, 'foo.m') })
+            const appUri = await h.packagedCode.add('viewer.mlapp')
+
+            const result = await h.planSafeDelete(fooUri, 'foo')
+            assertRefused(result, 'partial')
+            assert.strictEqual(result.reasonCode, 'references_incomplete')
+            assert.deepStrictEqual(result.failedFiles, [appUri])
         } finally {
             await h.cleanup()
         }

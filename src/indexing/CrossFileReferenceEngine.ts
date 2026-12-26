@@ -38,6 +38,7 @@ import {
 } from './ReferenceOccurrences'
 import WorkspaceIndexer, { WorkspaceIndexDiagnosticState, WorkspaceIndexState, WorkspaceIndexStatusView } from './WorkspaceIndexer'
 import Indexer from './Indexer'
+import type PackagedCodeReader from './PackagedCode'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs, Settings } from '../lifecycle/ConfigurationManager'
 import PathResolver from '../providers/navigation/PathResolver'
@@ -188,6 +189,8 @@ export interface SingleReferenceAttemptOptions {
     readonly preparedConfig?: Settings
     /** Optional pre-synchronized MATLAB path epoch for multi-hop callers sharing one attempt. */
     readonly preparedPathEpoch?: number
+    /** Extends the search of the workspace to the code of apps and live scripts. */
+    readonly packagedCode?: Pick<PackagedCodeReader, 'findMentions'>
 }
 
 export interface ReferenceCoverage {
@@ -7522,7 +7525,7 @@ export async function runSingleCrossFileReferencesAttempt (
     uri: string,
     position: Position,
     deps: CrossFileReferencesDependencies,
-    { includeContentHashes, preparedWorkspace, preparedConfig, preparedPathEpoch }: SingleReferenceAttemptOptions = {
+    { includeContentHashes, preparedWorkspace, preparedConfig, preparedPathEpoch, packagedCode }: SingleReferenceAttemptOptions = {
         includeContentHashes: false
     }
 ): Promise<SingleReferenceAttemptOutcome> {
@@ -7878,16 +7881,28 @@ export async function runSingleCrossFileReferencesAttempt (
         )
     }
 
-    const skippedFiles = [...eligible.skippedFiles]
+    const packaged = await packagedCode?.findMentions(
+        deps.workspaceIndexer.getWorkspaceFolderUris(),
+        target.kind === 'static_method' ? target.memberName : target.name
+    )
+    const skippedFiles = [...eligible.skippedFiles, ...(packaged?.skippedFiles ?? [])]
     const skippedKeySet = new Set(skippedFiles.map(uri => canonicalFileKey(uri)))
-    const scan = await verifyAndScanEntries(effectiveEligibleKeys, target, deps, skippedKeySet, staticInheritance)
+    const scan = packaged == null || packaged.fileKeys.size === 0
+        ? await verifyAndScanEntries(effectiveEligibleKeys, target, deps, skippedKeySet, staticInheritance)
+        : await verifyAndScanEntries(
+            new Set([...effectiveEligibleKeys, ...packaged.fileKeys]),
+            target,
+            { ...deps, trackedView: packaged.createView(deps.fileInfoIndex, deps.trackedView) },
+            skippedKeySet,
+            staticInheritance
+        )
 
     if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {
         return { kind: 'invalidated', reason: 'Workspace or open documents changed during cross-file reference scan.' }
     }
 
     const mergedFailedByKey = new Map(eligible.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
-    for (const uri of scan.extraFailedFiles) {
+    for (const uri of [...scan.extraFailedFiles, ...(packaged?.failedFiles ?? [])]) {
         const key = canonicalFileKey(uri)
         if (!skippedKeySet.has(key)) {
             mergedFailedByKey.set(key, toCanonicalFileUri(uri))
