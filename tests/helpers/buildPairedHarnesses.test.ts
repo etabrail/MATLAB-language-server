@@ -14,7 +14,10 @@ const { buildPairedHarnesses } = require('../../build/buildPairedHarnesses.cjs')
     ) => Promise<Record<string, { outfile: string, metafile?: { inputs: Record<string, unknown> } }>>
 }
 
-describe('buildPairedHarnesses', () => {
+describe('buildPairedHarnesses', function () {
+    // Each test builds all bundles, which exceeds the default limit on slow machines
+    this.timeout(30000)
+
     it('builds three focused CommonJS harness bundles without unit-test dependencies', async () => {
         const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'matlab-paired-harnesses-'))
         try {
