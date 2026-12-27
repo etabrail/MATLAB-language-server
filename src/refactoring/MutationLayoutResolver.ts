@@ -13,7 +13,7 @@ import FileInfoIndex, {
     ScopedNamedRange
 } from '../indexing/FileInfoIndex'
 import { ClassHierarchyIndex, getWorkspaceMethodAttributes } from '../indexing/ClassHierarchyIndex'
-import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { isStaticMethodTarget, TargetDescriptor } from '../indexing/ReferenceTarget'
 import {
     classifyPropertyAttributes,
     findPropertyAccessors,

@@ -3,11 +3,8 @@
 import { Location, Position, TextDocuments, WorkspaceEdit } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import { buildClassHierarchyIndex, ClassHierarchyIndex } from '../indexing/ClassHierarchyIndex'
-import {
-    AnalyzedReferenceAttempt,
-    runSingleCrossFileReferencesAttempt,
-    UnresolvedCandidateInfo
-} from '../indexing/CrossFileReferenceEngine'
+import { AnalyzedReferenceAttempt, runSingleCrossFileReferencesAttempt } from '../indexing/CrossFileReferenceEngine'
+import type { UnresolvedCandidateInfo } from '../indexing/ReferenceSearchTypes'
 import {
     BoundAnalysisAttempt,
     ConsistencyInvalidatedError,

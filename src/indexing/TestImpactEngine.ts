@@ -13,10 +13,8 @@ import {
     buildClassHierarchyIndex,
     ClassHierarchyIndex
 } from './ClassHierarchyIndex'
-import {
-    CrossFileReferencesDependencies,
-    runSingleCrossFileReferencesAttempt
-} from './CrossFileReferenceEngine'
+import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
+import { runSingleCrossFileReferencesAttempt } from './CrossFileReferenceEngine'
 import {
     evaluateImplementations,
     ImplementationDependencies

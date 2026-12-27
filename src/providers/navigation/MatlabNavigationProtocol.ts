@@ -16,10 +16,7 @@ import {
 import type { StructShapeSiteMode } from '../../indexing/FieldPathEngine'
 import type { SymbolMatchMode, SymbolQueryParams, SymbolQueryScope, SymbolSelector } from '../../indexing/MatlabSymbolCatalog'
 import { SymbolPathSegment } from '../../indexing/MatlabSymbolTree'
-import type {
-    ReferenceCandidateDiagnostic,
-    ReferenceSymbolScope
-} from '../../indexing/CrossFileReferenceEngine'
+import type { ReferenceCandidateDiagnostic, ReferenceSymbolScope } from '../../indexing/ReferenceSearchTypes'
 import type { ReferenceRole } from '../../indexing/ReferenceOccurrences'
 import type { ImplementationDiagnostics, ImplementationLimitation } from '../../indexing/ImplementationEngine'
 import type { MatlabTestSelectionKind } from '../../indexing/MatlabTestSemantics'

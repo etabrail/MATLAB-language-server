@@ -25,10 +25,8 @@ import LifecycleNotificationHelper from '../../lifecycle/LifecycleNotificationHe
 import { ActionErrorConditions } from '../../logging/TelemetryUtils'
 import Logger from '../../logging/Logger'
 import { RequestType, reportTelemetry } from '../../indexing/SymbolSearchService'
-import {
-    findCrossFileReferences,
-    ReferencesWithStatusResult
-} from '../../indexing/CrossFileReferenceEngine'
+import { findCrossFileReferences } from '../../indexing/CrossFileReferenceEngine'
+import type { ReferencesWithStatusResult } from '../../indexing/ReferenceSearchTypes'
 import MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import Indexer from '../../indexing/Indexer'
 import DocumentIndexer from '../../indexing/DocumentIndexer'

@@ -29,7 +29,7 @@ import type PackagedCodeReader from '../../indexing/PackagedCode'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import PathResolver from '../navigation/PathResolver'
-import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../../lifecycle/ConfigurationManager'
+import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import ClientCapabilitiesManager from '../../lifecycle/ClientCapabilitiesManager'
 import {
     buildClassHierarchyIndex,
@@ -47,13 +47,9 @@ import {
     RenameDraft,
     RenameRefusal
 } from '../../refactoring/MutationAnalysis'
-import {
-    AnalyzedReferenceAttempt,
-    CrossFileReferencesDependencies,
-    partialReferenceReason,
-    resolveTargetDescriptor,
-    TargetDescriptor
-} from '../../indexing/CrossFileReferenceEngine'
+import { AnalyzedReferenceAttempt, partialReferenceReason } from '../../indexing/CrossFileReferenceEngine'
+import { resolveTargetDescriptor } from '../../indexing/ReferenceTargetResolver'
+import { TargetDescriptor } from '../../indexing/ReferenceTarget'
 import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
     hasUtf8Bom,
@@ -194,20 +190,14 @@ class RenameSymbolProvider {
         if (await deps.renameEnvProvider.getEnvironmentInfo() == null) {
             return null
         }
-        const refDeps: CrossFileReferencesDependencies = {
+        const target = await resolveTargetDescriptor(canonicalUri, analysisPosition, {
             fileInfoIndex: this.fileInfoIndex,
             documentManager,
-            documentIndexer: this.documentIndexer,
             workspaceIndexer: deps.workspaceIndexer,
-            pathSynchronizer: deps.pathSynchronizer,
             pathResolver: deps.pathResolver,
             indexer: deps.indexer,
-            requestType: RequestType.RenameSymbol,
-            externalMetadataProvider: deps.externalMetadataProvider,
-            workspaceIndexTimeoutMs: resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
-        }
-
-        const target = await resolveTargetDescriptor(canonicalUri, analysisPosition, refDeps)
+            requestType: RequestType.RenameSymbol
+        })
         if (target.kind === 'none' || target.kind === 'unsupported') {
             return null
         }

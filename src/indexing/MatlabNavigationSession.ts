@@ -24,10 +24,8 @@ import FileInfoIndex, {
     MatlabGlobalScopeInfo,
     TrackedFileInfoView
 } from './FileInfoIndex'
-import {
-    CrossFileReferencesDependencies,
-    runSingleCrossFileReferencesAttempt
-} from './CrossFileReferenceEngine'
+import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
+import { runSingleCrossFileReferencesAttempt } from './CrossFileReferenceEngine'
 import {
     captureWorkspaceAnalysisSnapshot,
     isWorkspaceAnalysisSnapshotUnchanged

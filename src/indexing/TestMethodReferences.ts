@@ -1,68 +1,28 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { Location, Position, Range } from 'vscode-languageserver'
+import { Location, Range } from 'vscode-languageserver'
+import { MatlabFunctionScopeInfo } from './FileInfoIndex'
+import { ReferenceOccurrenceCollector } from './ReferenceOccurrences'
+import { PathResolverLike, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import { canonicalFileKey } from '../utils/CanonicalUriUtils'
-import type {
-    ChainedReceiverInspection,
-    CrossFileReferencesDependencies,
-    LocalFunctionOrMethodBinding,
-    PreparedFile,
-    RunBindingSuppressionContext,
-    TestMethodTargetDescriptor,
-    UnresolvedCandidateInfo
-} from './CrossFileReferenceEngine'
-import { MatlabClassdefInfo, MatlabCodeInfo, MatlabFunctionScopeInfo } from './FileInfoIndex'
-import { resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     getDirectPresumedClassInstanceName,
     recoverClassRefMember,
     recoverDottedChainAt,
-    ScopedVisitContext,
-    SourceIndex,
     splitClassRefComponents
 } from './MatlabSourceRecovery'
-import { ReferenceOccurrenceCollector } from './ReferenceOccurrences'
 import { indexedTestSelection } from './ScopedExecution'
-
-export interface TestMethodScanHelpers {
-    readonly resolveLocalBinding: (
-        name: string,
-        firstArgIdName: string | undefined,
-        ctx: ScopedVisitContext,
-        codeInfo: MatlabCodeInfo
-    ) => LocalFunctionOrMethodBinding
-    readonly hasNestedWrite: (
-        parentScope: MatlabFunctionScopeInfo,
-        varName: string,
-        sourceIndex: SourceIndex | null
-    ) => boolean
-    readonly hasSingleWholeVarDef: (
-        scope: MatlabFunctionScopeInfo,
-        varName: string
-    ) => boolean
-    readonly isGuaranteedReceiver: (
-        scope: MatlabFunctionScopeInfo,
-        varName: string,
-        sourceIndex?: SourceIndex | null,
-        classdefInfo?: MatlabClassdefInfo
-    ) => boolean
-    readonly hasTrailingAt: (
-        source: SourceIndex | null,
-        afterPos: Position
-    ) => boolean
-    readonly inspectChainedAccess: (
-        sourceIndex: SourceIndex,
-        afterOffset: number,
-        targetMemberName: string
-    ) => ChainedReceiverInspection
-}
-
-function isPositionAfter (pos: Position, threshold: Position): boolean {
-    if (pos.line !== threshold.line) {
-        return pos.line > threshold.line
-    }
-    return pos.character > threshold.character
-}
+import { TestMethodTargetDescriptor } from './ReferenceTarget'
+import type { UnresolvedCandidateInfo } from './ReferenceSearchTypes'
+import type { PreparedFile } from './ReferenceFiles'
+import {
+    isUnmodifiedInstanceReceiver,
+    hasTrailingAtOperator,
+    findLocalFunctionOrMethodBinding,
+    RunBindingSuppressionContext,
+    isVarTaintedByRunOrEvalAt
+} from './ReferenceBindings'
+import { inspectChainedOrDynamicReceiverAccess } from './ReceiverExpressions'
 
 /** A test discovered by the framework need not have any source callers.
  * Check explicit calls across the workspace even for such entry points, reusing
@@ -70,26 +30,13 @@ function isPositionAfter (pos: Position, threshold: Position): boolean {
 export async function scanTestMethodFiles (
     target: TestMethodTargetDescriptor,
     preparedByKey: ReadonlyMap<string, PreparedFile>,
-    deps: CrossFileReferencesDependencies,
+    pathResolver: PathResolverLike,
     runSuppression: RunBindingSuppressionContext,
-    helpers: TestMethodScanHelpers,
     occurrences: ReferenceOccurrenceCollector,
     unresolvedCandidates: UnresolvedCandidateInfo[],
     extraFailedFiles: string[]
 ): Promise<void> {
     const name = target.name
-    const isSelfTaintedAt = (fileKey: string, scopeKey: string, varName: string, pos: Position): boolean => {
-        const scopeId = `${fileKey}|${scopeKey}`
-        const evalPositions = runSuppression.unresolvedRunOrEvalAfterByScope.get(scopeId)
-        if (evalPositions?.some(threshold => isPositionAfter(pos, threshold)) === true) {
-            return true
-        }
-        const injected = runSuppression.scriptInjectedVarsAfterRunByScope.get(scopeId)
-        if (injected?.some(item => item.varName === varName && isPositionAfter(pos, item.afterPos)) === true) {
-            return true
-        }
-        return false
-    }
 
     for (const prep of preparedByKey.values()) {
         const { key, uri, codeInfo, sourceIndex: source } = prep
@@ -135,9 +82,7 @@ export async function scanTestMethodFiles (
                 : null
             const self = receiver != null &&
                 scope instanceof MatlabFunctionScopeInfo &&
-                helpers.isGuaranteedReceiver(scope, receiver, source, classdefInfo) &&
-                helpers.hasSingleWholeVarDef(scope, receiver) &&
-                !helpers.hasNestedWrite(scope, receiver, source)
+                isUnmodifiedInstanceReceiver(scope, receiver, source, classdefInfo)
                 ? receiver
                 : null
 
@@ -152,7 +97,7 @@ export async function scanTestMethodFiles (
                             if (member.name !== name) continue
                             if (!isDef && root === self && i === 1 && !chain.hasChainedAccessAfterCallOrIndex &&
                                 !chain.hasDynamicMemberAccess && !chain.parseAmbiguous &&
-                                !isSelfTaintedAt(key, ctx.scopeKey, self, member.range.start)) {
+                                !isVarTaintedByRunOrEvalAt(key, ctx.scopeKey, self, member.range.start, runSuppression)) {
                                 occurrences.record({ role: 'identifier', location: Location.create(uri, member.range) })
                             } else uncertain(member.range, ref.name)
                         }
@@ -160,7 +105,7 @@ export async function scanTestMethodFiles (
                             uncertain(ref.range, ref.name)
                         } else if (chain.hasDynamicMemberAccess || chain.hasChainedAccessAfterCallOrIndex || chain.parseAmbiguous) {
                             const tailEndOffset = source.positionToOffset(chain.components[chain.components.length - 1].range.end)
-                            const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)
+                            const inspected = inspectChainedOrDynamicReceiverAccess(source, tailEndOffset, name)
                             if (isReceiver) {
                                 if (inspected.kind !== 'no_match' || chain.parseAmbiguous) uncertain(ref.range, ref.name)
                             } else if (inspected.kind === 'matched_member' || inspected.kind === 'ambiguous' || chain.parseAmbiguous) {
@@ -176,10 +121,10 @@ export async function scanTestMethodFiles (
                     const chain = recoverDottedChainAt(source, ref.components)
                     if (chain.components.length === 0) continue
                     if (chain.components.length === 1 && chain.components[0].name === name) {
-                        if (helpers.hasTrailingAt(source, chain.components[0].range.end)) {
+                        if (hasTrailingAtOperator(source, chain.components[0].range.end)) {
                             uncertain(chain.components[0].range, ref.name)
                         } else {
-                            const binding = helpers.resolveLocalBinding(name, ref.firstArgIdName, ctx, codeInfo)
+                            const binding = findLocalFunctionOrMethodBinding(name, ref.firstArgIdName, ctx, codeInfo)
                             const activeImports = ctx.importTable.getActiveImportsAt(ref.range.start)
                             if (binding?.kind === 'function' && !binding.fnInfo.isPublic) {
                                 // Shadowed by a nested or file-local subfunction (outranks class methods in MATLAB).
@@ -196,7 +141,7 @@ export async function scanTestMethodFiles (
                                 !chain.hasChainedAccessAfterCallOrIndex &&
                                 !chain.hasDynamicMemberAccess &&
                                 !chain.parseAmbiguous &&
-                                !isSelfTaintedAt(key, ctx.scopeKey, self, chain.components[0].range.start) &&
+                                !isVarTaintedByRunOrEvalAt(key, ctx.scopeKey, self, chain.components[0].range.start, runSuppression) &&
                                 !activeImports.isAmbiguous &&
                                 activeImports.wildcardPrefixes.length === 0
                             ) {
@@ -212,7 +157,7 @@ export async function scanTestMethodFiles (
                     }
                     if (chain.hasDynamicMemberAccess || chain.hasChainedAccessAfterCallOrIndex || chain.parseAmbiguous) {
                         const tailEndOffset = source.positionToOffset(chain.components[chain.components.length - 1].range.end)
-                        const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)
+                        const inspected = inspectChainedOrDynamicReceiverAccess(source, tailEndOffset, name)
                         if (inspected.kind === 'matched_member' || inspected.kind === 'ambiguous' || chain.parseAmbiguous) {
                             uncertain(inspected.kind === 'matched_member' && inspected.memberRange != null ? inspected.memberRange : ref.range, ref.name)
                         }
@@ -236,7 +181,7 @@ export async function scanTestMethodFiles (
                 } else if (recovered.hasDynamicMemberAccess || recovered.hasChainedAccessAfterCallOrIndex || recovered.parseAmbiguous) {
                     const lastComp = recovered.trailingComponents[recovered.trailingComponents.length - 1] ?? classRef
                     const tailEndOffset = source.positionToOffset(lastComp.range.end)
-                    const inspected = helpers.inspectChainedAccess(source, tailEndOffset, name)
+                    const inspected = inspectChainedOrDynamicReceiverAccess(source, tailEndOffset, name)
                     if (inspected.kind === 'matched_member' || inspected.kind === 'ambiguous' ||
                         recovered.parseAmbiguous || (isTargetClassRef && inspected.kind === 'dynamic')) {
                         uncertain(inspected.kind === 'matched_member' && inspected.memberRange != null ? inspected.memberRange : classRef.range, classRef.name)
@@ -256,7 +201,7 @@ export async function scanTestMethodFiles (
             }
             for (const literal of call.literalTargets) {
                 if (literal.testMethodName === name && literal.testMethodRange != null) {
-                    const resolved = await resolveExpressionFileOnly(literal.targetName, uri, call.scopeKey, deps.pathResolver)
+                    const resolved = await resolveExpressionFileOnly(literal.targetName, uri, call.scopeKey, pathResolver)
                     if (resolved.status !== 'resolved') uncertain(call.range, call.expression)
                     else if (resolved.canonicalKey === target.canonicalDefKey) {
                         occurrences.record({ role: 'string_dispatch', location: Location.create(uri, literal.testMethodRange), expression: call.expression })

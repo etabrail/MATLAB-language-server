@@ -16,7 +16,7 @@ import {
     getWorkspaceMethodAttributes,
     WorkspaceClassNode
 } from '../indexing/ClassHierarchyIndex'
-import { deriveClassDefFolder, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { deriveClassDefFolder, TargetDescriptor } from '../indexing/ReferenceTarget'
 import { parseFunctionHeader } from '../indexing/FieldPathExtractor'
 import { referenceLocationKey } from '../indexing/ReferenceOccurrences'
 import { RenameEdit, RenameEditSet } from './RenameEditSet'

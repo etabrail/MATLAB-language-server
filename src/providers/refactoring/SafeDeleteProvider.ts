@@ -22,7 +22,8 @@ import FileInfoIndex, {
 } from '../../indexing/FileInfoIndex'
 import WorkspaceIndexer from '../../indexing/WorkspaceIndexer'
 import { ClassHierarchyIndex } from '../../indexing/ClassHierarchyIndex'
-import { partialReferenceReason, TargetDescriptor } from '../../indexing/CrossFileReferenceEngine'
+import { partialReferenceReason } from '../../indexing/CrossFileReferenceEngine'
+import { TargetDescriptor } from '../../indexing/ReferenceTarget'
 import { KeyedRecordedReferenceOccurrence } from '../../indexing/ReferenceOccurrences'
 import {
     findOpenDocumentByUri,

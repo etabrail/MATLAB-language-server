@@ -2,7 +2,8 @@
 
 import { TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import { AnalyzedReferenceAttempt, UnresolvedCandidateInfo } from '../indexing/CrossFileReferenceEngine'
+import { AnalyzedReferenceAttempt } from '../indexing/CrossFileReferenceEngine'
+import type { UnresolvedCandidateInfo } from '../indexing/ReferenceSearchTypes'
 import FileInfoIndex from '../indexing/FileInfoIndex'
 import { findStringLiterals, SourceIndex } from '../indexing/MatlabSourceRecovery'
 import { canonicalFileKey } from '../utils/CanonicalUriUtils'

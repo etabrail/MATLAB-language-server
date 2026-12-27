@@ -29,15 +29,10 @@ import RenameSymbolProvider from '../../src/providers/rename/RenameSymbolProvide
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import MVM from '../../src/mvm/impl/MVM'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
-import {
-    CrossFileReferencesDependencies,
-    findCrossFileReferences,
-    findLocalReferencesAndDefinitions,
-    findLocalReferences,
-    ReferencesWithStatusResult,
-    RequestType
-} from '../../src/indexing/SymbolSearchService'
-import { inspectTargetLocally, runSingleCrossFileReferencesAttempt } from '../../src/indexing/CrossFileReferenceEngine'
+import { findLocalReferencesAndDefinitions, findLocalReferences, RequestType } from '../../src/indexing/SymbolSearchService'
+import type { CrossFileReferencesDependencies, ReferencesWithStatusResult } from '../../src/indexing/ReferenceSearchTypes'
+import { findCrossFileReferences, runSingleCrossFileReferencesAttempt } from '../../src/indexing/CrossFileReferenceEngine'
+import { inspectTargetLocally } from '../../src/indexing/ReferenceTargetResolver'
 import { ReferenceOccurrenceCollector, referenceLocationKey } from '../../src/indexing/ReferenceOccurrences'
 import { canonicalFileKey, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
 import ClientConnection from '../../src/ClientConnection'
@@ -1594,17 +1589,22 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         }
         const uri = h.addFile('file:///repo/Probe.m', raw, source)
 
-        // Safe call sites return the exact same target/results as declaration (with only safe sites vs full file).
+        // The declaration and both call forms must identify the same two uses.
         const fromDecl = await h.query(uri, 2, 12, false)
         const fromDot = await h.query(uri, 5, 5, false)
         const fromBare = await h.query(uri, 6, 3, false)
-        assert.deepStrictEqual(fromDot.locations, fromDecl.locations)
-        assert.deepStrictEqual(fromBare.locations, fromDecl.locations)
+        const uses = [
+            Location.create(uri, Range.create(5, 3, 5, 11)),
+            Location.create(uri, Range.create(6, 0, 6, 8))
+        ]
+        assert.deepStrictEqual(fromDecl.locations, uses)
+        assert.deepStrictEqual(fromDot.locations, uses)
+        assert.deepStrictEqual(fromBare.locations, uses)
         assert.strictEqual(fromDot.status, fromDecl.status)
         assert.strictEqual(fromBare.status, fromDecl.status)
 
         const fromDotWithDecl = await h.query(uri, 5, 5, true)
-        assert.ok(fromDotWithDecl.locations.some(loc => loc.range.start.line === 2 && loc.range.start.character === 9))
+        assert.deepStrictEqual(fromDotWithDecl.locations, [Location.create(uri, Range.create(2, 9, 2, 17)), ...uses])
 
         // Unsafe call sites (reassigned receiver, chained access after call, nested function) remain unsupported.
         const fromReassigned = await h.query(uri, 10, 5, false)

@@ -28,17 +28,6 @@ import {
     ScopeImportTable,
     SourceIndex
 } from './MatlabSourceRecovery'
-export {
-    CrossFileReferencesDependencies,
-    findCrossFileReferences,
-    ReferenceCompletenessStatus,
-    ReferenceSymbolScope,
-    ReferencesWithStatusResult,
-    resolveTargetDescriptor,
-    TargetDescriptor,
-    UnresolvedCandidateInfo
-} from './CrossFileReferenceEngine'
-export { findOpenDocumentByUri } from './MatlabSourceRecovery'
 
 export enum RequestType {
     Definition,
@@ -155,7 +144,7 @@ export function findLocalReferences (
 
 /**
  * Backward-compatible alias for {@link findLocalReferences}.
- * Cross-file reference requests should use {@link findCrossFileReferences}.
+ * Cross-file reference requests should use `findCrossFileReferences` in CrossFileReferenceEngine.
  */
 export function findReferences (
     uri: string, position: Position, fileInfoIndex: FileInfoIndex, documentManager: TextDocuments<TextDocument>,

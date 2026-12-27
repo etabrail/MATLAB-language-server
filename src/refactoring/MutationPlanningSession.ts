@@ -6,7 +6,7 @@ import MatlabNavigationSession, {
     BoundAnalysisAttempt,
     BoundAnalysisOptions
 } from '../indexing/MatlabNavigationSession'
-import type { ReferenceCandidateDiagnostic } from '../indexing/CrossFileReferenceEngine'
+import type { ReferenceCandidateDiagnostic } from '../indexing/ReferenceSearchTypes'
 import type { RecordedReferenceOccurrence } from '../indexing/ReferenceOccurrences'
 import type {
     RenameBindingKind,

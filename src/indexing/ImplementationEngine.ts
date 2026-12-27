@@ -37,7 +37,8 @@ import {
     MethodBlockAttributes,
     SourceIndex
 } from './MatlabSourceRecovery'
-import { isStaticMethodTarget, resolveTargetDescriptor } from './CrossFileReferenceEngine'
+import { isStaticMethodTarget } from './ReferenceTarget'
+import { resolveTargetDescriptor } from './ReferenceTargetResolver'
 import { keyReference } from './ReferenceOccurrences'
 import {
     classifyClassFolderRelation,
@@ -608,9 +609,7 @@ async function resolveImplementationTarget (
         fileInfoIndex: deps.fileInfoIndex,
         trackedView: deps.trackedView,
         documentManager: deps.documentManager,
-        documentIndexer: deps.documentIndexer,
         workspaceIndexer: deps.workspaceIndexer,
-        pathSynchronizer: deps.pathSynchronizer,
         pathResolver: deps.pathResolver,
         indexer: deps.indexer,
         requestType: RequestType.Definition

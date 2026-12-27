@@ -72,6 +72,29 @@ export function compareKeyedReferences (a: KeyedReference, b: KeyedReference): n
     return ra.end.character - rb.end.character
 }
 
+function collectDeduplicatedSortedReferences (locations: readonly Location[]): KeyedReference[] {
+    const seen = new Map<string, KeyedReference>()
+    for (const location of locations) {
+        const reference = keyReference(location)
+        if (!seen.has(reference.key)) {
+            seen.set(reference.key, reference)
+        }
+    }
+    return Array.from(seen.values()).sort(compareKeyedReferences)
+}
+
+export function sortedReferenceLocations (
+    locations: readonly Location[],
+    excludedDeclarations: readonly Location[] = []
+): Location[] {
+    const deduped = collectDeduplicatedSortedReferences(locations)
+    if (excludedDeclarations.length === 0) {
+        return deduped.map(reference => reference.location)
+    }
+    const excluded = new Set(excludedDeclarations.map(referenceLocationKey))
+    return deduped.filter(reference => !excluded.has(reference.key)).map(reference => reference.location)
+}
+
 const ROLE_SPECIFICITY: Record<RecordedReferenceOccurrence['role'], number> = {
     import: 3,
     metaclass: 3,

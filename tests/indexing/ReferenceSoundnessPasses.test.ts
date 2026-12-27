@@ -8,12 +8,12 @@ import sinon from 'sinon'
 import { Location, Position, Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
-import {
+import type {
     CrossFileReferencesDependencies,
-    findCrossFileReferences,
     ReferencesWithStatusResult,
     UnresolvedCandidateInfo
-} from '../../src/indexing/CrossFileReferenceEngine'
+} from '../../src/indexing/ReferenceSearchTypes'
+import { findCrossFileReferences } from '../../src/indexing/CrossFileReferenceEngine'
 import { RequestType } from '../../src/indexing/SymbolSearchService'
 import { analyzeFileDynamicDispatch, verifyAddpathMutation } from '../../src/indexing/DynamicDispatchAnalyzer'
 import { EMPTY_SCOPE_IMPORT_TABLE, parseScopeImports, SourceIndex } from '../../src/indexing/MatlabSourceRecovery'

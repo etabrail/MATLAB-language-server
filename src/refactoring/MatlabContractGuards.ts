@@ -21,7 +21,7 @@ import {
     MATLAB_FUNCTION_TEST_HOOK_NAMES,
     MATLAB_TEST_BASE_CLASSES
 } from '../indexing/MatlabTestSemantics'
-import { isStaticMethodTarget, TargetDescriptor } from '../indexing/CrossFileReferenceEngine'
+import { isStaticMethodTarget, TargetDescriptor } from '../indexing/ReferenceTarget'
 
 export {
     FunctionBasedTestDetection,
