@@ -1,17 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import type { Range } from 'vscode-languageserver'
-import {
-    AssignLhsTarget,
-    deriveStructLiteralShape,
-    FieldCallExpr,
-    FieldExpr,
-    FieldStmt,
-    isProvenNonCellValueExpr,
-    reanalyzeFieldScope,
-    ScopeFieldIR
-} from './FieldPathExtractor'
-import type { FieldCallTarget } from './FieldCallAnalysis'
+import type { AssignLhsTarget, FieldCallExpr, FieldCallTarget, FieldExpr, FieldStmt, ScopeFieldIR } from './FieldIR'
+import { deriveStructLiteralShape, isProvenNonCellValueExpr, reanalyzeFieldScope } from './FieldPathExtractor'
 
 export interface FieldCallSelectionBinding {
     readonly get: (callerScope: ScopeFieldIR, calleeName: string) => FieldCallTarget | undefined

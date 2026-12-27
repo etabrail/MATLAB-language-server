@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import type { AssignLhsTarget, FieldExpr, FieldStmt } from './FieldPathExtractor'
+import type { AssignLhsTarget, FieldExpr, FieldStmt } from './FieldIR'
 
 export type FieldExprEvaluation = 'eager' | 'deferred'
 

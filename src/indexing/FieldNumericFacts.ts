@@ -2,7 +2,13 @@
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild } from './FieldControlFlow'
-import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isProvenNonCellValueExpr, isTrackableLocalVar } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt } from './FieldIR'
+import {
+    collectLhsRootVar,
+    collectWrittenVarsInStmts,
+    isProvenNonCellValueExpr,
+    isTrackableLocalVar
+} from './FieldPathExtractor'
 import { mayExpandAsCslArg } from './FieldSelectorDomains'
 
 interface Summary {

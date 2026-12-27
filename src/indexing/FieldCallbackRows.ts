@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt } from './FieldIR'
+import { collectWrittenVarsInStmts } from './FieldPathExtractor'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
 
 /** Resolve a row callback only when every invocation passes the same row

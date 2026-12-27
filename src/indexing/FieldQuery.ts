@@ -3,7 +3,7 @@
 import type { Position } from 'vscode-languageserver'
 import Logger from '../logging/Logger'
 import type { FieldCandidates } from './FieldCandidates'
-import type { FileFieldPathIR } from './FieldPathExtractor'
+import type { FileFieldPathIR } from './FieldIR'
 import { isPositionWithinRange } from '../utils/PositionUtils'
 import {
     UnsupportedFieldAnalysis,

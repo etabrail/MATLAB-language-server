@@ -2,7 +2,7 @@
 
 import assert from 'assert'
 import { executeFieldLoop, isEmptyNumericLiteralExpr } from '../../src/indexing/FieldLoopExecution'
-import { FieldStmt } from '../../src/indexing/FieldPathExtractor'
+import type { FieldStmt } from '../../src/indexing/FieldIR'
 
 const range = {
     start: { line: 0, character: 0 },

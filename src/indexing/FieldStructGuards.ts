@@ -1,7 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
-import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isTrackableLocalVar } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt } from './FieldIR'
+import { collectWrittenVarsInStmts, isTrackableLocalVar } from './FieldPathExtractor'
 
 type Scope = BoundScopeFieldIR
 type Call = Extract<FieldExpr, { kind: 'call' }>

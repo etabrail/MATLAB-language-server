@@ -18,18 +18,13 @@ import { FieldNameLoops } from './FieldNameLoops'
 import { callbackTable, onlyCallbackRows } from './FieldCallbackRows'
 import { FieldOccurrenceSyntaxKind, FieldPathOccurrence } from './FieldOccurrences'
 import { MatlabClassdefInfo, MatlabFunctionScopeInfo } from './FileInfoIndex'
+import type { AssignLhsTarget, BoundScopeFieldIR, FieldExpr, FieldStmt, KeyLiteralItem, KeyTargetSpec } from './FieldIR'
 import {
-    AssignLhsTarget,
-    BoundScopeFieldIR,
     collectWrittenVarsInStmts,
     deriveStructLiteralShape,
-    FieldExpr,
-    FieldStmt,
     isTrackableLocalVar,
     isProvenNonCellValueExpr,
     isValidMatlabFieldName,
-    KeyLiteralItem,
-    KeyTargetSpec,
     parseStaticRowStringArrayLiterals
 } from './FieldPathExtractor'
 import {

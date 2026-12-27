@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
-import { BoundScopeFieldIR, FieldCallExpr, FieldExpr } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldCallExpr, FieldExpr } from './FieldIR'
 
 export interface CellEntries {
     readonly scope: BoundScopeFieldIR

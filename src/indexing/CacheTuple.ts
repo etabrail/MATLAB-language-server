@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { FieldExpr } from './FieldPathExtractor'
+import type { FieldExpr } from './FieldIR'
 
 // A null component can match any value in that position. An unknown
 // tuple can also match any arity. The outer cell uses linear indexing.

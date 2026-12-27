@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import type { FieldBlockExecutionResult } from './FieldControlFlow'
-import type { FieldStmt } from './FieldPathExtractor'
+import type { FieldStmt } from './FieldIR'
 
 /** Mutable execution state and destination-specific environments for one block. */
 export class FieldBlockExecution<TEnv> {

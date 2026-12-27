@@ -5,18 +5,21 @@ import PathResolver from '../providers/navigation/PathResolver'
 import { namedHandleAt } from './NamedHandle'
 import { FieldCallSelection } from './FieldCallSelection'
 import { CooperativeCancellation, raceWithCancellation } from './FieldCancellation'
-import {
+import type {
     AssignLhsTarget,
     BoundScopeFieldIR,
-    classifyBoundPersistentVars,
-    collectLhsRootVar,
-    collectWrittenVarsInStmts,
+    FieldCallTarget,
     FieldExpr,
     FieldStmt,
     FileFieldPathIR,
-    isTrackableLocalVar,
-    isValidMatlabFieldName,
     ScopeFieldIR
+} from './FieldIR'
+import {
+    classifyBoundPersistentVars,
+    collectLhsRootVar,
+    collectWrittenVarsInStmts,
+    isTrackableLocalVar,
+    isValidMatlabFieldName
 } from './FieldPathExtractor'
 import {
     alwaysThrowsOutcome,
@@ -34,8 +37,7 @@ import { analyzeForLoopIteration } from './FieldLoopExecution'
 import { SCOPE_TAINT_BUILTINS } from './StaticReceiverTypeResolver'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
-export type FieldCallTarget = ScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
-export type BoundFieldCallTarget = BoundScopeFieldIR | 'external' | 'ambiguous' | 'unavailable'
+export type BoundFieldCallTarget = FieldCallTarget<BoundScopeFieldIR>
 export type EvalWorkspaceTarget = 'self' | 'caller_or_dynamic' | 'base'
 type BoundCallEffect = 'guaranteed_throw' | 'possible_throw' | 'normal_return'
 

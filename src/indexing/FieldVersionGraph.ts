@@ -2,7 +2,7 @@
 
 import { Range } from 'vscode-languageserver'
 import { FieldPathOccurrence } from './FieldOccurrences'
-import { BoundScopeFieldIR, FieldExpr } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr } from './FieldIR'
 import { FieldStaticValue } from './FieldControlFlow'
 import { CooperativeCancellation, GraphNodeBudgetExceededError } from './FieldCancellation'
 import { FieldPathUnresolvedKind } from './FieldCandidates'

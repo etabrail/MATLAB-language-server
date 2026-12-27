@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt } from './FieldIR'
+import { collectWrittenVarsInStmts } from './FieldPathExtractor'
 import { FieldKeyFacts } from './FieldKeyFacts'
 import { CacheTuple, overlaps } from './CacheTuple'
 import { FieldCallAnalysis } from './FieldCallAnalysis'

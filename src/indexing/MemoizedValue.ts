@@ -3,7 +3,8 @@
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
 import { FieldKeyFacts } from './FieldKeyFacts'
-import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldCallExpr, FieldExpr, FieldStmt, isTrackableLocalVar } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldCallExpr, FieldExpr, FieldStmt } from './FieldIR'
+import { collectLhsRootVar, collectWrittenVarsInStmts, isTrackableLocalVar } from './FieldPathExtractor'
 
 type Scope = BoundScopeFieldIR
 type Assignment = Extract<FieldStmt, { kind: 'assign' }>

@@ -2,7 +2,8 @@
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
-import { BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, FieldStmt, isTrackableLocalVar } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt } from './FieldIR'
+import { collectWrittenVarsInStmts, isTrackableLocalVar } from './FieldPathExtractor'
 
 type Read = Extract<FieldExpr, { kind: 'dynamic_field' }>
 type List = Extract<FieldExpr, { kind: 'fieldnames' }>

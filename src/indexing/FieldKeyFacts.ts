@@ -4,7 +4,13 @@ import { FieldSelectorDomains, mayExpandAsCslArg } from './FieldSelectorDomains'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { CacheTupleFacts } from './CacheTuple'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
-import { BoundScopeFieldIR, collectVarMentionsInStmts, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar, isValidMatlabFieldName } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt, FileFieldPathIR } from './FieldIR'
+import {
+    collectVarMentionsInStmts,
+    collectWrittenVarsInStmts,
+    isTrackableLocalVar,
+    isValidMatlabFieldName
+} from './FieldPathExtractor'
 
 type Names = readonly string[]
 

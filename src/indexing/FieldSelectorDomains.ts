@@ -1,9 +1,13 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
+import type { BoundScopeFieldIR, FieldExpr, KeyLiteralItem } from './FieldIR'
 import {
-    BoundScopeFieldIR, collectWrittenVarsInStmts, FieldExpr, isTrackableLocalVar,
-    isValidMatlabFieldName, KeyLiteralItem, parseStaticRowStringArrayLiterals, parseStringArrayOrCellstrLiterals
+    collectWrittenVarsInStmts,
+    isTrackableLocalVar,
+    isValidMatlabFieldName,
+    parseStaticRowStringArrayLiterals,
+    parseStringArrayOrCellstrLiterals
 } from './FieldPathExtractor'
 
 type Call = Extract<FieldExpr, { kind: 'call' }>

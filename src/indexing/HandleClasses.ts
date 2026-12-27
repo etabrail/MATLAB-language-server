@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import type { MatlabClassdefInfo } from './FileInfoIndex'
-import type { FileFieldPathIR } from './FieldPathExtractor'
+import type { FileFieldPathIR } from './FieldIR'
 
 const KNOWN_HANDLE_BASES = new Set([
     'handle',

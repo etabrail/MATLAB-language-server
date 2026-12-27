@@ -1,13 +1,10 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt, KeyLiteralItem } from './FieldIR'
 import {
-    BoundScopeFieldIR,
     collectWrittenVarsInStmts,
-    FieldExpr,
-    FieldStmt,
     isTrackableLocalVar,
-    KeyLiteralItem,
     parseStaticRowStringArrayLiterals,
     collectVarMentionsInStmts,
     findSafeLoopKeyAlias,

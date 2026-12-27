@@ -1,11 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import {
-    FieldExpr,
-    FieldStmt,
-    KeyLiteralItem,
-    parseStaticRowStringArrayLiterals
-} from './FieldPathExtractor'
+import type { FieldExpr, FieldStmt, KeyLiteralItem } from './FieldIR'
+import { parseStaticRowStringArrayLiterals } from './FieldPathExtractor'
 import {
     alwaysThrowsOutcome,
     FieldBlockExecutionResult,

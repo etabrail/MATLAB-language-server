@@ -2,7 +2,8 @@
 
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import { someFieldExprChild, someFieldStmtChild } from './FieldControlFlow'
-import { BoundScopeFieldIR, collectLhsRootVar, collectWrittenVarsInStmts, FieldExpr, FieldStmt, FileFieldPathIR, isTrackableLocalVar } from './FieldPathExtractor'
+import type { BoundScopeFieldIR, FieldExpr, FieldStmt, FileFieldPathIR } from './FieldIR'
+import { collectLhsRootVar, collectWrittenVarsInStmts, isTrackableLocalVar } from './FieldPathExtractor'
 import { classifyMethodAttributes, classifyPropertyAttributes } from './MatlabSourceRecovery'
 import { eachStatement, MemoizedValue, requestMember } from './MemoizedValue'
 import { exactSearch, PersistentCellFlow, Transfer } from './PersistentCellFlow'

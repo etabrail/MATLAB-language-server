@@ -22,7 +22,7 @@ import {
     FieldPathUsageAnalysis,
     findFieldPathUsages
 } from '../../src/indexing/FieldPathEngine'
-import { FieldStmt } from '../../src/indexing/FieldPathExtractor'
+import type { FieldStmt } from '../../src/indexing/FieldIR'
 import { CellLayout, readCellSlots } from '../../src/indexing/FieldVersionGraph'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import { collectOwnedScopes, isTransposeQuote, SourceIndex } from '../../src/indexing/MatlabSourceRecovery'
