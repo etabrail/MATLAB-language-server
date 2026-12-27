@@ -646,6 +646,72 @@ describe('TestImpactEngine & protocol validation', () => {
         }
     })
 
+    it('retains shared roots and seed diagnostics after exhausting the distinct node budget', async () => {
+        const h = createHarness([{
+            relPath: 'outer.m',
+            source: 'function outer()\n    helper();\nend\nfunction helper()\nend\n'
+        }])
+        try {
+            const helper = { kind: 'namePath', matchMode: 'exact', segments: [{ name: 'helper' }] } as const
+            const res = await h.provider.handleResolveTestImpactRequest({
+                sources: [h.sourceRecordFor('outer.m')],
+                seeds: [
+                    { kind: 'name', sourceId: 0, selector: helper },
+                    { kind: 'file', sourceId: 0 },
+                    { kind: 'name', sourceId: 0, selector: helper },
+                    { kind: 'name', sourceId: 0, selector: { ...helper, segments: [{ name: 'missing' }] } }
+                ],
+                maxDepth: 1,
+                maxNodes: 1
+            }, h.documentManager)
+            assert.strictEqual(res.outcome, 'analyzed')
+            assertExactEntityClosure(res)
+            assert.strictEqual(res.visitedSymbolCount, 1)
+            const [named, file, alias, missing] = res.seedResults
+            assert.strictEqual(named.rootIds.length, 1)
+            assert.deepStrictEqual(file.rootIds, named.rootIds)
+            assert.deepStrictEqual(alias.rootIds, named.rootIds)
+            assert.deepStrictEqual(missing.rootIds, [])
+            assert.deepStrictEqual(res.gaps.filter(g => g.seedIndex != null), [
+                { stage: 'budget', code: 'max_nodes_reached', seedIndex: 1 },
+                { stage: 'seed', code: 'unresolved_seed', seedIndex: 3 }
+            ])
+        } finally {
+            h.cleanup()
+        }
+    })
+
+    it('keeps method selections at the depth limit when the suite was already expanded', async () => {
+        const h = createHarness([
+            { relPath: 'helper.m', source: 'function helper()\nend\n' },
+            {
+                relPath: 'BaseTest.m',
+                source: 'classdef BaseTest < matlab.unittest.TestCase\n    methods (Test)\n        function testHelper(tc)\n            helper();\n        end\n    end\nend\n'
+            },
+            { relPath: 'ChildTest.m', source: 'classdef ChildTest < BaseTest\nend\n' }
+        ])
+        try {
+            const res = await h.provider.handleResolveTestImpactRequest({
+                sources: [h.sourceRecordFor('BaseTest.m'), h.sourceRecordFor('helper.m')],
+                seeds: [
+                    { kind: 'name', sourceId: 0, selector: { kind: 'namePath', matchMode: 'exact', segments: [{ name: 'BaseTest' }] } },
+                    { kind: 'file', sourceId: 1 }
+                ],
+                maxDepth: 1,
+                maxNodes: 4
+            }, h.documentManager)
+            assert.strictEqual(res.outcome, 'analyzed')
+            assertExactEntityClosure(res)
+            const entities = entityById(res)
+            assert.deepStrictEqual(res.selections.map(s => entities.get(s.chainIds[s.chainIds.length - 1])?.namePath), [
+                'BaseTest', 'BaseTest/testHelper', 'ChildTest'
+            ])
+            assert.deepStrictEqual(res.gaps, [])
+        } finally {
+            h.cleanup()
+        }
+    })
+
     it('retains abstract TestCase with runnable=false and propagates to concrete descendant with runnable=true', async () => {
         const h = createHarness([
             {

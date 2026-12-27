@@ -222,6 +222,10 @@ Every response is a closed discriminated union on `outcome` with no `null` value
   - `limitations[]`: Distinct lexically sorted array over `"workspace_discovery" | "release_unavailable" | "unverified_implementation" | "indexing_failed" | "indexing_timeout"`.
   - `failedFiles[]`, `skippedFiles[]`: Disjoint sorted unique canonical absolute `file://` URIs.
 
+The node limit counts distinct symbols. If several seeds select the same symbol, each seed retains its root ID even after the traversal reaches the limit. A seed receives a node-limit gap only if the limit excludes at least one of its roots.
+
+For a `function_test` selection, `suiteId` identifies the file. The last entry in `chainIds` can identify a setup or teardown function. Run the whole file for this selection.
+
 #### Multi-seed consistency and project admission
 
 All submitted `sources[]` are bound upfront in a single multi-source guard. Changing any submitted seed ends the request with `ContentModified` (`-32801`), taking priority over simultaneous dependency invalidation. A dependency change permits at most one retry. Serena keeps `matlab/resolveTestImpact` excluded from `retryOnContentModified`, validates all submitted seed revisions before and after admission, omits excluded roots and selections with path-free coverage gaps, and synthesizes static path-free gap explanations whenever a gap is unanchored or its anchor fails project admission.

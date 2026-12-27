@@ -19,7 +19,6 @@ interface Visit {
     readonly node: ImpactNode
     readonly depth: number
     readonly parent?: Visit
-    readonly fromSubclasses: boolean
 }
 
 function selectionChain (visit: Visit): ImpactNode[] {
@@ -46,16 +45,14 @@ export class TestImpactTraversal {
     }
 
     seed (resolver: TestImpactSeeds): void {
-        let capped = false
         for (const [seedIndex, seed] of this.params.seeds.entries()) {
             this.guard.throwIfCancelled()
-            if (!capped) {
-                for (const root of resolver.resolve(seed, seedIndex)) {
-                    const node = this.enqueue(root)
-                    if (node == null) {
-                        capped = true
-                        break
-                    }
+            let capped = false
+            for (const root of resolver.resolve(seed, seedIndex)) {
+                const node = this.enqueue(root)
+                if (node == null) {
+                    capped = true
+                } else {
                     this.report.addRoot(seedIndex, node)
                 }
             }
@@ -63,18 +60,18 @@ export class TestImpactTraversal {
         }
     }
 
-    private enqueue (node: ImpactNode, parent?: Visit, fromSubclasses = false): ImpactNode | null {
+    private enqueue (node: ImpactNode, parent?: Visit): ImpactNode | null {
         const existing = this.visited.get(node.key)
         if (existing != null) return existing
         if (this.size >= this.params.maxNodes) return null
         this.visited.set(node.key, node)
-        this.queue.push({ node, parent, depth: parent == null ? 0 : parent.depth + 1, fromSubclasses })
+        this.queue.push({ node, parent, depth: parent == null ? 0 : parent.depth + 1 })
         return node
     }
 
-    private expand (parent: Visit, candidates: ImpactNode[], fromSubclasses = false): void {
+    private expand (parent: Visit, candidates: ImpactNode[]): void {
         for (const node of candidates.sort(compareImpactNodes)) {
-            if (this.enqueue(node, parent, fromSubclasses) == null) {
+            if (this.enqueue(node, parent) == null) {
                 this.report.addGap({ stage: 'budget', code: 'max_nodes_reached', entity: parent.node })
                 break
             }
@@ -88,20 +85,25 @@ export class TestImpactTraversal {
     }
 
     async trace (graph: TestImpactGraph): Promise<void> {
+        const expandedSuites = new Set<string>()
         for (const visit of this.queue) {
             this.guard.throwIfCancelled()
             const { node } = visit
             const match = graph.classify(node)
             if (match != null) {
                 this.report.select({ ...match, chain: selectionChain(visit) })
-                if (visit.fromSubclasses || match.sealed == null || match.sealed === true) continue
                 const suite = match.suiteNode
+                if (match.sealed == null || match.sealed === true || expandedSuites.has(suite.key)) continue
                 if (match.sealed === 'unknown') {
                     this.report.addGap({ stage: 'classification', code: 'unknown_class_attribute', entity: suite })
                 }
                 if (this.canExpand(visit, suite)) {
                     this.guard.throwIfCancelled()
-                    this.expand(visit, await graph.implementations(suite, node), true)
+                    // Class lookup returns every descendant. The first visit has the shortest chain.
+                    const descendants = await graph.implementations(suite, node)
+                    expandedSuites.add(suite.key)
+                    for (const descendant of descendants) expandedSuites.add(descendant.key)
+                    this.expand(visit, descendants)
                 }
                 continue
             }
