@@ -21,7 +21,7 @@ import {
     DefinitionCandidateInfo,
     DefinitionWithStatusResult,
     PreparedDefinitionSession
-} from '../providers/navigation/DefinitionProvider'
+} from '../providers/navigation/DefinitionResults'
 import {
     createBuiltinExternalTarget,
     ExternalTarget

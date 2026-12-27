@@ -27,6 +27,7 @@ import { MatlabConnection } from '../../../src/lifecycle/MatlabCommunicationMana
 import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../../src/notifications/NotificationService'
+import { DefinitionSessions } from '../../../src/providers/navigation/DefinitionSessions'
 import DefinitionProvider from '../../../src/providers/navigation/DefinitionProvider'
 import { createFileExternalTarget } from '../../../src/providers/navigation/ExternalTarget'
 import { NavigationReadTracker } from '../../../src/indexing/MatlabNavigationSession'
@@ -165,7 +166,7 @@ function makeTestHarness (options: {
         }
     }
 
-    const provider = new DefinitionProvider({
+    const sessions = new DefinitionSessions({
         matlabLifecycleManager,
         fileInfoIndex,
         indexer,
@@ -195,7 +196,8 @@ function makeTestHarness (options: {
         indexer,
         pathResolver,
         checkBuiltinsStub,
-        provider,
+        provider: new DefinitionProvider(matlabLifecycleManager, sessions),
+        sessions,
         registerFile
     }
 }
@@ -2297,7 +2299,7 @@ describe('DefinitionProvider (Wave 7)', () => {
                 resolvePath: sinon.stub().resolves({ status: 'not_found' })
             } as unknown as PathResolver
 
-            const defProvider = new DefinitionProvider({
+            const sessions = new DefinitionSessions({
                 matlabLifecycleManager,
                 fileInfoIndex,
                 indexer: realIndexer,
@@ -2306,6 +2308,8 @@ describe('DefinitionProvider (Wave 7)', () => {
                 workspaceIndexer: realWorkspaceIndexer,
                 pathSynchronizer
             })
+
+            const defProvider = new DefinitionProvider(matlabLifecycleManager, sessions)
 
             // 1. Prototype `work(obj)` MUST resolve to the dirty open buffer (line 3, NOT disk line 0)
             //    WITHOUT blocking on `pendingScan`!
@@ -4038,13 +4042,22 @@ describe('DefinitionProvider (Wave 7)', () => {
 
             // Session with skipBuiltinFallback=true -> skips built-in check on bare `sin(x)`
             const doc = h.documentManager.get(callerUri) ?? null
-            const session = await h.provider.prepareTargetSession(callerUri, doc, h.documentManager, {
+            const session = await h.sessions.prepareTargetSession(callerUri, doc, h.documentManager, {
                 skipBuiltinFallback: true
             })
             const skippedRes = await session.resolveAtPosition(Position.create(3, 5))
             assert.strictEqual(skippedRes.status, 'not_found')
 
             assert.strictEqual(h.checkBuiltinsStub.callCount, 0)
+
+            // An interactive lookup can use MATLAB without changing the prepared batch lookup.
+            const interactive = await h.sessions.prepareTargetSession(callerUri, doc, h.documentManager)
+            const position = Position.create(3, 5)
+            const byName = await interactive.resolveNameInScope('sin', position)
+            assert.strictEqual(byName.status, 'external')
+            assert.deepStrictEqual(await interactive.resolveAtPosition(position), byName)
+            assert.deepStrictEqual(await session.resolveNameInScope('sin', position), skippedRes)
+            assert.deepStrictEqual(await session.resolveAtPosition(position), skippedRes)
         })
 
         it('does not apply built-in function fallback to classReferences type annotations or dotted prefixes while still resolving bare call/handle syntax', async () => {

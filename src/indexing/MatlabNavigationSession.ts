@@ -56,7 +56,8 @@ import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs } from '../lifecyc
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
-import DefinitionProvider, { DefinitionDependencies } from '../providers/navigation/DefinitionProvider'
+import type { DefinitionDependencies } from '../providers/navigation/DefinitionResults'
+import { DefinitionSessions } from '../providers/navigation/DefinitionSessions'
 import {
     EMPTY_IMPLEMENTATION_DIAGNOSTICS,
     evaluateImplementations,
@@ -1311,7 +1312,7 @@ type BoundAnalysis<T> = (attempt: BoundAnalysisAttempt) => Promise<T>
 export default class MatlabNavigationSession {
     constructor (
         private readonly deps: NavigationSessionDependencies,
-        private readonly definitionProvider?: DefinitionProvider
+        private readonly definitions: Pick<DefinitionSessions, 'prepareTargetSession'> = new DefinitionSessions(deps)
     ) {}
 
     /** Keep one target revision while retrying changes to its dependencies. */
@@ -1370,13 +1371,7 @@ export default class MatlabNavigationSession {
         const { canonicalUri, openDoc, syncedClassFolders } = await guard.prepare()
         const { tracker } = await guard.track()
 
-        if (this.definitionProvider == null) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'DefinitionProvider is not configured on MatlabNavigationSession.'
-            )
-        }
-        const session = await this.definitionProvider.prepareTargetSession(
+        const session = await this.definitions.prepareTargetSession(
             canonicalUri,
             openDoc,
             documentManager,
@@ -1987,13 +1982,6 @@ export default class MatlabNavigationSession {
     ): Promise<OutgoingResult> {
         options?.onAttempt?.()
 
-        if (this.definitionProvider == null) {
-            throw new ResponseError(
-                ErrorCodes.InternalError,
-                'DefinitionProvider is not configured on MatlabNavigationSession.'
-            )
-        }
-
         const { canonicalUri, openDoc: initialOpenDoc, syncedClassFolders } = await guard.prepare()
         const { tracker, entry: pinnedEntry } = await guard.track()
 
@@ -2134,7 +2122,7 @@ export default class MatlabNavigationSession {
             throw new UnverifiedResultError(`Selected caller in "${physicalUri}" lacks committed parse evidence.`)
         }
 
-        const session = await this.definitionProvider.prepareTargetSession(
+        const session = await this.definitions.prepareTargetSession(
             physicalUri,
             physicalOpenDoc,
             documentManager,

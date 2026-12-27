@@ -20,7 +20,8 @@ import {
     MvmExternalHelpProvider,
     MvmHelpClient
 } from '../../../src/providers/hover/MvmExternalHelpProvider'
-import DefinitionProvider, { DefinitionWithStatusResult } from '../../../src/providers/navigation/DefinitionProvider'
+import type { DefinitionWithStatusResult } from '../../../src/providers/navigation/DefinitionResults'
+import DefinitionProvider from '../../../src/providers/navigation/DefinitionProvider'
 import NavigationSupportProvider from '../../../src/providers/navigation/NavigationSupportProvider'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 
@@ -116,17 +117,14 @@ describe('HoverProvider & MvmExternalHelpProvider (Wave 8b & 8c)', () => {
         assert.strictEqual(resPending, null)
         assert.ok((navStub.resolveDefinitionForHover as sinon.SinonStub).notCalled)
 
-        const realDefProvider = new DefinitionProvider({
-            matlabLifecycleManager: pendingLm,
-            fileInfoIndex,
-            documentIndexer: {} as never,
-            pathResolver: {} as never
-        })
+        const prepareTargetSession = sinon.stub()
+        const realDefProvider = new DefinitionProvider(pendingLm, { prepareTargetSession })
         const defPending = await realDefProvider.resolveDefinitionForHover(
             { textDocument: { uri: CALLER_URI }, position: Position.create(0, 9) },
             documentManager
         )
         assert.strictEqual(defPending, null)
+        assert.ok(prepareTargetSession.notCalled)
 
         // 3. Connected socket, MVM not ready -> returns null immediately
         isConnected = true

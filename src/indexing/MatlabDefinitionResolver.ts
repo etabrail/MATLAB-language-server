@@ -25,19 +25,12 @@ import {
 import {
     DefinitionCandidateInfo,
     DefinitionWithStatusResult
-} from '../providers/navigation/DefinitionProvider'
+} from '../providers/navigation/DefinitionResults'
 import {
     canonicalFileKey,
     toCanonicalFileUri
 } from '../utils/CanonicalUriUtils'
 import { areRangesEqual } from '../utils/RangeUtils'
-
-export interface PrepareDefinitionSessionOptions {
-    readonly trackedView?: TrackedFileInfoView
-    readonly skipInitialTargetPreparation?: boolean
-    readonly preSyncedClassFolders?: readonly string[]
-    readonly skipBuiltinFallback?: boolean
-}
 
 export interface SemanticDefinitionSite {
     readonly kind: 'symbol' | 'binding' | 'file'

@@ -28,7 +28,7 @@ import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import NotificationService from '../../src/notifications/NotificationService'
-import DefinitionProvider from '../../src/providers/navigation/DefinitionProvider'
+import { DefinitionSessions } from '../../src/providers/navigation/DefinitionSessions'
 import {
     AnalyzedCalls,
     DefinitionV6Params,
@@ -78,6 +78,7 @@ interface SessionHarness {
     externalMetadataMap: Map<string, ExternalClassMetadataResult>
     eligibleKeys: Set<string>
     session: MatlabNavigationSession
+    definitions: DefinitionSessions
     bumpMutationEpoch: () => void
     setPathEpoch: (next: number) => void
     invalidateResolverCache: () => void
@@ -365,7 +366,7 @@ function createHarness (
         }
     }
 
-    const definitionProvider = new DefinitionProvider({
+    const definitions = new DefinitionSessions({
         matlabLifecycleManager,
         fileInfoIndex,
         indexer,
@@ -403,7 +404,7 @@ function createHarness (
                 throw new Error(`Disk file not found in harness: ${fsPath}`)
             }
         },
-        definitionProvider
+        definitions
     )
 
     return {
@@ -416,6 +417,7 @@ function createHarness (
         externalMetadataMap,
         eligibleKeys,
         session,
+        definitions,
         bumpMutationEpoch: () => { workspaceMutationEpoch += 1 },
         setPathEpoch: (next: number) => { pathEpoch = next },
         invalidateResolverCache: () => { resolverCacheEpoch += 1 },
@@ -1678,10 +1680,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         h.seedClosed(calleeUri, calleeSrc)
         h.pathMap.set('callee', calleeUri)
 
-        // Evict callee's committed entry right AFTER DefinitionProvider.resolveAtPosition returns on attempt 1
+        // Evict callee's committed entry right AFTER resolveAtPosition returns on attempt 1
         // so buildDefinitionFromOutcome observes missingSourceUris after a mid-attempt mutation,
         // then restore callee before attempt 2. Must retry (not fail immediately with RequestFailed).
-        const defProvider = (h.session as unknown as { definitionProvider: DefinitionProvider }).definitionProvider
+        const defProvider = h.definitions
         const origPrepare = defProvider.prepareTargetSession.bind(defProvider)
         let attemptCount = 0
         sinon.stub(defProvider, 'prepareTargetSession').callsFake(async (...args) => {

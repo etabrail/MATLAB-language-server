@@ -48,10 +48,13 @@ import {
     shiftSymbolInformationsForBom
 } from '../../utils/PositionUtils'
 import { DocumentUri } from 'vscode-languageserver-types'
-import DefinitionProvider, { DefinitionWithStatusResult } from './DefinitionProvider'
+import type { DefinitionWithStatusResult } from './DefinitionResults'
+import DefinitionProvider from './DefinitionProvider'
+import { DefinitionSessions } from './DefinitionSessions'
 import {
     DefinitionV6Result,
     OutgoingResult,
+    parseDefinitionV6Params,
     parseOutgoingParams,
     parseReferencesParams,
     ReferencesResult
@@ -86,8 +89,9 @@ class NavigationSupportProvider {
             externalMetadataProvider: externalClassMetadataProvider,
             renameEnvProvider
         }
-        this.definitionProvider = new DefinitionProvider(navDeps)
-        this.navigationSession = new MatlabNavigationSession(navDeps, this.definitionProvider)
+        const definitions = new DefinitionSessions(navDeps)
+        this.definitionProvider = new DefinitionProvider(matlabLifecycleManager, definitions)
+        this.navigationSession = new MatlabNavigationSession(navDeps, definitions)
     }
 
     /**
@@ -110,7 +114,7 @@ class NavigationSupportProvider {
         documentManager: TextDocuments<TextDocument>,
         options?: BoundAnalysisOptions
     ): Promise<DefinitionV6Result> {
-        return await this.definitionProvider.handleDefinitionWithStatusRequest(params, documentManager, options)
+        return await this.navigationSession.resolveDefinitionV6(parseDefinitionV6Params(params), documentManager, options)
     }
 
     /**
