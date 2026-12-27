@@ -615,6 +615,32 @@ describe('TestImpactEngine & protocol validation', () => {
                 sel.chainIds.map(id => entities.get(id)?.namePath),
                 ['helper', 'wrapper', 'WrapperTest/testWrapper']
             )
+
+            // A direct seed takes precedence over a longer path through the first seed.
+            const shared = await h.provider.handleResolveTestImpactRequest({
+                sources: [h.sourceRecordFor('helper.m'), h.sourceRecordFor('wrapper.m')],
+                seeds: [
+                    { kind: 'file', sourceId: 0 },
+                    { kind: 'file', sourceId: 1 },
+                    { kind: 'name', sourceId: 1, selector: { kind: 'namePath', segments: [{ name: 'wrapper' }], matchMode: 'exact' } }
+                ],
+                maxDepth: 1,
+                maxNodes: 3
+            }, h.documentManager)
+            assert.strictEqual(shared.outcome, 'analyzed')
+            assertExactEntityClosure(shared)
+            // The method is reachable. Its suite is open to subclasses beyond the depth limit.
+            assert.deepStrictEqual(shared.gaps, [
+                { stage: 'budget', code: 'max_depth_reached', entityId: shared.selections[0].suiteId }
+            ])
+            assert.strictEqual(shared.visitedSymbolCount, 3)
+            assert.strictEqual(shared.analyzedNonTestCount, 2)
+            assert.deepStrictEqual(shared.seedResults[1].rootIds, shared.seedResults[2].rootIds)
+            assert.strictEqual(shared.selections.length, 1)
+            const chain = shared.selections[0].chainIds
+            assert.strictEqual(chain[0], shared.seedResults[1].rootIds[0])
+            const sharedEntities = entityById(shared)
+            assert.deepStrictEqual(chain.map(id => sharedEntities.get(id)?.namePath), ['wrapper', 'WrapperTest/testWrapper'])
         } finally {
             h.cleanup()
         }

@@ -280,31 +280,26 @@ export interface TestImpactGapBase {
     readonly code: TestImpactGapCode
 }
 
-export type TestImpactGap =
-    | TestImpactGapBase
-    | (TestImpactGapBase & { readonly seedIndex: number })
-    | (TestImpactGapBase & { readonly entityId: string })
-    | (TestImpactGapBase & { readonly uri: string })
+export type TestImpactGap = TestImpactGapBase & (
+    | { readonly seedIndex?: never, readonly entityId?: never, readonly uri?: never }
+    | { readonly seedIndex: number, readonly entityId?: never, readonly uri?: never }
+    | { readonly seedIndex?: never, readonly entityId: string, readonly uri?: never }
+    | { readonly seedIndex?: never, readonly entityId?: never, readonly uri: string }
+)
 
 export interface TestImpactSeedResult {
     readonly seedIndex: number
     readonly rootIds: readonly string[]
 }
 
-export type TestImpactSelection =
-    | {
-        readonly suiteId: string
-        readonly kind: 'unittest_method'
-        readonly procedure: string
-        readonly runnable: boolean
-        readonly chainIds: readonly string[]
-    }
-    | {
-        readonly suiteId: string
-        readonly kind: Exclude<MatlabTestSelectionKind, 'unittest_method'>
-        readonly runnable: boolean
-        readonly chainIds: readonly string[]
-    }
+export type TestImpactSelection = {
+    readonly suiteId: string
+    readonly runnable: boolean
+    readonly chainIds: readonly string[]
+} & (
+    | { readonly kind: 'unittest_method', readonly procedure: string }
+    | { readonly kind: Exclude<MatlabTestSelectionKind, 'unittest_method'>, readonly procedure?: never }
+)
 
 export type TestImpactResult =
     | {

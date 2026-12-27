@@ -1,239 +1,32 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import {
-    ErrorCodes,
-    LSPErrorCodes,
-    Range,
-    ResponseError,
-    SymbolKind,
-    TextDocuments
-} from 'vscode-languageserver'
+import { ErrorCodes, LSPErrorCodes, ResponseError, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import {
-    buildClassHierarchyIndex,
-    ClassHierarchyIndex
-} from './ClassHierarchyIndex'
-import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
-import { runSingleCrossFileReferencesAttempt } from './CrossFileReferenceEngine'
-import {
-    evaluateImplementations,
-    ImplementationDependencies
-} from './ImplementationEngine'
-import {
-    buildEntityFromFlattenedNode,
-    comparePositions,
-    materializeExactSymbolEntityForLocation
-} from './MatlabDefinitionResolver'
+import { buildClassHierarchyIndex } from './ClassHierarchyIndex'
 import {
     BoundAnalysisOptions,
     ConsistencyInvalidatedError,
-    createPhysicalOwnerResolver,
     MultiBoundSourceGuard,
-    NavigationReadTracker,
-    NavigationSessionDependencies,
-    PhysicalOwnerResolution
+    NavigationSessionDependencies
 } from './MatlabNavigationSession'
-import MatlabSymbolCatalog, { CatalogSymbolRecord } from './MatlabSymbolCatalog'
-import {
-    classifyMatlabFileKind,
-    classifyTestDeclaration,
-    isTestNamedScript,
-    MatlabTestSelectionKind
-} from './MatlabTestSemantics'
-import { NavigationFileBuilder } from './NavigationFileBuilder'
-import { RequestType } from './SymbolSearchService'
+import MatlabSymbolCatalog from './MatlabSymbolCatalog'
 import {
     captureWorkspaceAnalysisSnapshot,
     collectEligibleWorkspaceKeys,
-    isWorkspaceAnalysisSnapshotUnchanged,
-    WorkspaceAnalysisSnapshot
+    isWorkspaceAnalysisSnapshotUnchanged
 } from './WorkspaceAnalysisSnapshot'
 import { WorkspaceIndexState, WorkspaceIndexTimeoutError } from './WorkspaceIndexer'
 import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs, Settings } from '../lifecycle/ConfigurationManager'
 import LifecycleNotificationHelper from '../lifecycle/LifecycleNotificationHelper'
 import {
-    NavigationEntitySpec,
-    TestImpactGap,
-    TestImpactGapCode,
-    TestImpactGapStage,
     TestImpactLimitation,
     TestImpactParams,
-    TestImpactResult,
-    TestImpactSeedResult,
-    TestImpactSelection
+    TestImpactResult
 } from '../providers/navigation/MatlabNavigationProtocol'
-import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
-import { areRangesEqual } from '../utils/RangeUtils'
-
-const SEEDABLE_SYMBOL_KINDS: ReadonlySet<SymbolKind> = new Set([
-    SymbolKind.Class,
-    SymbolKind.Interface,
-    SymbolKind.Struct,
-    SymbolKind.Enum,
-    SymbolKind.EnumMember,
-    SymbolKind.Function,
-    SymbolKind.Method,
-    SymbolKind.Constructor,
-    SymbolKind.Property,
-    SymbolKind.Field,
-    SymbolKind.Constant,
-    SymbolKind.Variable
-])
-
-const DESCENDABLE_CONTAINER_KINDS: ReadonlySet<SymbolKind> = new Set([
-    SymbolKind.Class,
-    SymbolKind.Interface,
-    SymbolKind.Struct,
-    SymbolKind.Module,
-    SymbolKind.Namespace,
-    SymbolKind.Package,
-    SymbolKind.Enum
-])
-
-const EXPANDABLE_SUBTYPE_KINDS: ReadonlySet<SymbolKind> = new Set([
-    SymbolKind.Class,
-    SymbolKind.Interface,
-    SymbolKind.Method,
-    SymbolKind.Property
-])
-
-interface ImpactNode {
-    readonly key: string
-    readonly uri: string
-    readonly fileKey: string
-    readonly entity: NavigationEntitySpec
-}
-
-interface PendingSelection {
-    readonly suiteNode: ImpactNode
-    readonly kind: MatlabTestSelectionKind
-    readonly procedure?: string
-    readonly runnable: boolean
-    readonly chain: readonly ImpactNode[]
-}
-
-interface PendingGap {
-    readonly stage: TestImpactGapStage
-    readonly code: TestImpactGapCode
-    readonly seedIndex?: number
-    readonly entity?: ImpactNode
-    readonly uri?: string
-}
-
-interface QueueEntry {
-    readonly node: ImpactNode
-    readonly depth: number
-    readonly chain: readonly ImpactNode[]
-    readonly fromTransitiveSubclassExpansion: boolean
-}
-
-function compareStrings (a: string, b: string): number {
-    return a < b ? -1 : (a > b ? 1 : 0)
-}
-
-function makeNodeKey (entity: NavigationEntitySpec): string {
-    const fileKey = canonicalFileKey(entity.uri)
-    const sel = entity.selectionRange
-    return `${entity.entityKind}|${fileKey}|${entity.symbolKind}|${entity.namePath}|${sel.start.line}:${sel.start.character}-${sel.end.line}:${sel.end.character}`
-}
-
-function makeImpactNode (entity: NavigationEntitySpec): ImpactNode {
-    const uri = toCanonicalFileUri(entity.uri)
-    return {
-        key: makeNodeKey(entity),
-        uri,
-        fileKey: canonicalFileKey(uri),
-        entity
-    }
-}
-
-function compareImpactNodes (a: ImpactNode, b: ImpactNode): number {
-    if (a.uri !== b.uri) return compareStrings(a.uri, b.uri)
-    const posCmp = comparePositions(a.entity.selectionRange.start, b.entity.selectionRange.start)
-    if (posCmp !== 0) return posCmp
-    if (a.entity.namePath !== b.entity.namePath) return compareStrings(a.entity.namePath, b.entity.namePath)
-    return a.entity.symbolKind - b.entity.symbolKind
-}
-
-function snapshotsMatch (outer: WorkspaceAnalysisSnapshot, inner: WorkspaceAnalysisSnapshot): boolean {
-    if (
-        outer.workspaceEpoch !== inner.workspaceEpoch ||
-        outer.mutationEpoch !== inner.mutationEpoch ||
-        outer.indexContentRevision !== inner.indexContentRevision ||
-        outer.pathEpoch !== inner.pathEpoch ||
-        outer.resolverCacheEpoch !== inner.resolverCacheEpoch ||
-        outer.openFiles.size !== inner.openFiles.size
-    ) {
-        return false
-    }
-    for (const [key, rec] of outer.openFiles.entries()) {
-        const other = inner.openFiles.get(key)
-        if (other == null || other.version !== rec.version || other.generation !== rec.generation) {
-            return false
-        }
-    }
-    return true
-}
-
-function makeEmptySeedResults (seedCount: number): TestImpactSeedResult[] {
-    const out: TestImpactSeedResult[] = []
-    for (let seedIndex = 0; seedIndex < seedCount; seedIndex++) {
-        out.push({ seedIndex, rootIds: [] })
-    }
-    return out
-}
-
-function materializeCatalogRecord (
-    record: CatalogSymbolRecord,
-    uri: string,
-    tracker: NavigationReadTracker
-): ImpactNode | null {
-    const canonicalUri = toCanonicalFileUri(uri)
-    const physical = tracker.getPhysicalFile(canonicalUri)
-    if (physical == null) {
-        return null
-    }
-    const matched = physical.symbols.find(flat =>
-        flat.leaf.symbol.kind === record.kind &&
-        areRangesEqual(flat.leaf.symbol.selectionRange, record.selectionRange) &&
-        flat.namePath === record.namePath
-    ) ?? physical.symbols.find(flat =>
-        flat.leaf.symbol.kind === record.kind &&
-        areRangesEqual(flat.leaf.symbol.selectionRange, record.selectionRange)
-    )
-    if (matched == null) {
-        return null
-    }
-    return makeImpactNode(buildEntityFromFlattenedNode(canonicalUri, matched))
-}
-
-function materializeClassNode (
-    classDefUri: string,
-    tracker: NavigationReadTracker
-): ImpactNode | null {
-    const canonicalUri = toCanonicalFileUri(classDefUri)
-    const physical = tracker.getPhysicalFile(canonicalUri)
-    if (physical == null) {
-        return null
-    }
-    const cls = physical.symbols.find(flat => flat.leaf.symbol.kind === SymbolKind.Class)
-    if (cls == null) {
-        return null
-    }
-    return makeImpactNode(buildEntityFromFlattenedNode(canonicalUri, cls))
-}
-
-function materializeFileNode (
-    uri: string,
-    tracker: NavigationReadTracker
-): ImpactNode | null {
-    const canonicalUri = toCanonicalFileUri(uri)
-    const physical = tracker.getPhysicalFile(canonicalUri)
-    if (physical == null) {
-        return null
-    }
-    return makeImpactNode(physical.fileEntity)
-}
+import { TestImpactReport } from './TestImpactReport'
+import { TestImpactSeeds } from './TestImpactSeeds'
+import { TestImpactGraph } from './TestImpactGraph'
+import { TestImpactTraversal } from './TestImpactTraversal'
 
 /**
  * Single-request MATLAB static test-impact engine running bounded reverse caller and
@@ -305,7 +98,6 @@ async function runSingleTestImpactAttempt (
         await deps.renameEnvProvider.getEnvironmentInfo() == null
 
     const preparedSeeds = await guard.prepareAllSources()
-    const preparedBySourceId = new Map(preparedSeeds.map(p => [p.sourceId, p]))
 
     // Flush open documents BEFORE ensureWorkspaceIndexed so workspace reconciliation sees
     // current open versions without triggering spurious partial/ConsistencyInvalidatedError churn.
@@ -315,6 +107,7 @@ async function runSingleTestImpactAttempt (
         await deps.documentIndexer.ensureAllOpenDocumentsParsed(documentManager.all())
     }
 
+    const report = new TestImpactReport(params.seeds.length)
     const timeoutMs = resolveWorkspaceIndexTimeoutMs(deps.workspaceIndexTimeoutMs, config.workspaceIndexTimeoutMs)
     let wsState: WorkspaceIndexState
     try {
@@ -326,52 +119,15 @@ async function runSingleTestImpactAttempt (
         const limitation: TestImpactLimitation = err instanceof WorkspaceIndexTimeoutError
             ? 'indexing_timeout'
             : 'indexing_failed'
-        return {
-            outcome: 'analyzed',
-            files: [],
-            seedResults: makeEmptySeedResults(params.seeds.length),
-            selections: [],
-            visitedSymbolCount: 0,
-            analyzedNonTestCount: 0,
-            gaps: [],
-            limitations: [limitation],
-            failedFiles: [],
-            skippedFiles: []
-        }
+        return report.indexingFailure(limitation)
     }
 
     if (wsState.state === 'idle') {
         return { outcome: 'unsupported', code: 'indexing_disabled' }
     }
     if (wsState.state === 'failed') {
-        const failedByKey = new Map<string, string>()
-        for (const u of wsState.failedFiles) {
-            const canonical = toCanonicalFileUri(u)
-            const key = canonicalFileKey(canonical)
-            if (!failedByKey.has(key)) {
-                failedByKey.set(key, canonical)
-            }
-        }
-        const skippedByKey = new Map<string, string>()
-        for (const u of wsState.skippedFiles) {
-            const canonical = toCanonicalFileUri(u)
-            const key = canonicalFileKey(canonical)
-            if (!failedByKey.has(key) && !skippedByKey.has(key)) {
-                skippedByKey.set(key, canonical)
-            }
-        }
-        return {
-            outcome: 'analyzed',
-            files: [],
-            seedResults: makeEmptySeedResults(params.seeds.length),
-            selections: [],
-            visitedSymbolCount: 0,
-            analyzedNonTestCount: 0,
-            gaps: [],
-            limitations: ['indexing_failed'],
-            failedFiles: Array.from(failedByKey.values()).sort(compareStrings),
-            skippedFiles: Array.from(skippedByKey.values()).sort(compareStrings)
-        }
+        report.recordFiles(wsState)
+        return report.indexingFailure('indexing_failed')
     }
 
     // Re-check any open documents edited while ensureWorkspaceIndexed was in flight
@@ -413,36 +169,9 @@ async function runSingleTestImpactAttempt (
         }
     })
 
-    const failedFilesByKey = new Map<string, string>()
-    const skippedFilesByKey = new Map<string, string>()
-    const recordFailedFile = (uri: string): void => {
-        const canonical = toCanonicalFileUri(uri)
-        const key = canonicalFileKey(canonical)
-        if (!failedFilesByKey.has(key)) {
-            failedFilesByKey.set(key, canonical)
-        }
-        skippedFilesByKey.delete(key)
-    }
-    const recordSkippedFile = (uri: string): void => {
-        const canonical = toCanonicalFileUri(uri)
-        const key = canonicalFileKey(canonical)
-        if (!failedFilesByKey.has(key) && !skippedFilesByKey.has(key)) {
-            skippedFilesByKey.set(key, canonical)
-        }
-    }
-    for (const u of eligible.failedFiles) {
-        recordFailedFile(u)
-    }
-    for (const u of eligible.skippedFiles) {
-        recordSkippedFile(u)
-    }
-    const limitationsSet = new Set<TestImpactLimitation>()
-    if (eligible.discoveryError != null) {
-        limitationsSet.add('workspace_discovery')
-    }
-    if (missingReleaseEnv) {
-        limitationsSet.add('release_unavailable')
-    }
+    report.recordFiles(eligible)
+    if (eligible.discoveryError != null) report.limit('workspace_discovery')
+    if (missingReleaseEnv) report.limit('release_unavailable')
 
     // Include ok seed keys so seed catalog queries can inspect bound files even if not yet discovered.
     const catalogKeys = new Set<string>(eligible.keysToIndex)
@@ -453,287 +182,16 @@ async function runSingleTestImpactAttempt (
     }
     const catalog = MatlabSymbolCatalog.build({
         eligibleKeys: catalogKeys,
-        failedFiles: Array.from(failedFilesByKey.values()),
-        skippedFiles: Array.from(skippedFilesByKey.values()),
+        ...report.fileDiagnostics,
         fileInfoIndex: deps.fileInfoIndex,
         trackedView: tracker
     })
 
-    let cachedHierarchy: ClassHierarchyIndex | null = null
-    const getHierarchy = async (): Promise<ClassHierarchyIndex> => {
-        if (cachedHierarchy == null) {
-            cachedHierarchy = await buildClassHierarchyIndex(
-                {
-                    fileInfoIndex: deps.fileInfoIndex,
-                    trackedView: tracker,
-                    documentManager,
-                    pathResolver: deps.pathResolver,
-                    externalMetadataProvider: deps.externalMetadataProvider
-                },
-                snapshot,
-                catalogKeys
-            )
-        }
-        return cachedHierarchy
-    }
-
-    const pendingGaps: PendingGap[] = []
-    const seenGapKeys = new Set<string>()
-    const addGap = (gap: PendingGap): void => {
-        const anchorKey = gap.seedIndex != null
-            ? `seed:${gap.seedIndex}`
-            : (gap.entity != null ? `ent:${gap.entity.key}` : (gap.uri != null ? `uri:${canonicalFileKey(gap.uri)}` : 'none'))
-        const dedupKey = `${gap.stage}|${gap.code}|${anchorKey}`
-        if (!seenGapKeys.has(dedupKey)) {
-            seenGapKeys.add(dedupKey)
-            pendingGaps.push(gap)
-        }
-    }
-
-    const seedRootNodesBySeedIndex: ImpactNode[][] = params.seeds.map(() => [])
-    const visitedNodes = new Map<string, ImpactNode>()
-    const queue: QueueEntry[] = []
-    let hitSeedNodeCap = false
-
-    // 1. Resolve all seeds and enqueue distinct roots up to maxNodes before expanding any.
-    for (let seedIndex = 0; seedIndex < params.seeds.length; seedIndex++) {
-        guard.throwIfCancelled()
-        const seed = params.seeds[seedIndex]
-        const prepared = preparedBySourceId.get(seed.sourceId)
-        if (prepared == null) {
-            continue
-        }
-
-        if (hitSeedNodeCap) {
-            addGap({
-                stage: 'budget',
-                code: 'max_nodes_reached',
-                seedIndex
-            })
-            continue
-        }
-
-        if (prepared.status === 'failed') {
-            recordFailedFile(prepared.canonicalUri)
-            addGap({
-                stage: 'seed',
-                code: 'seed_failed',
-                seedIndex
-            })
-            continue
-        }
-
-        if (prepared.status === 'skippedSizeLimit') {
-            recordSkippedFile(prepared.canonicalUri)
-            addGap({
-                stage: 'seed',
-                code: 'seed_skipped_size_limit',
-                seedIndex
-            })
-            continue
-        }
-
-        const resolvedRoots: ImpactNode[] = []
-        const seenSeedRootKeys = new Set<string>()
-        const pushSeedRoot = (node: ImpactNode | null): void => {
-            if (node != null && !seenSeedRootKeys.has(node.key)) {
-                seenSeedRootKeys.add(node.key)
-                resolvedRoots.push(node)
-            }
-        }
-
-        if (seed.kind === 'name') {
-            const queryRes = catalog.query({
-                scopeKind: 'file',
-                view: 'physical',
-                selector: seed.selector,
-                depth: 0,
-                rootFileKey: prepared.fileKey
-            })
-            const recordById = new Map<string, { record: CatalogSymbolRecord, uri: string }>()
-            for (const fileGroup of queryRes.files) {
-                for (const sym of fileGroup.symbols) {
-                    recordById.set(sym.id, { record: sym, uri: fileGroup.revision.uri })
-                }
-            }
-            for (const rootId of queryRes.matchedRootIds) {
-                const found = recordById.get(rootId)
-                if (found != null) {
-                    pushSeedRoot(materializeCatalogRecord(found.record, found.uri, tracker))
-                }
-            }
-            if (resolvedRoots.length === 0) {
-                addGap({
-                    stage: 'seed',
-                    code: 'unresolved_seed',
-                    seedIndex
-                })
-                continue
-            }
-        } else {
-            const entry = tracker.getEntry(prepared.canonicalUri)
-            const physical = tracker.getPhysicalFile(prepared.canonicalUri)
-            const fileKind = entry != null ? classifyMatlabFileKind(entry, physical?.sourceIndex ?? null) : 'empty'
-
-            const queryRes = catalog.query({
-                scopeKind: 'file',
-                view: 'logical',
-                selector: { kind: 'all', topLevelOnly: true },
-                depth: 2,
-                rootFileKey: prepared.fileKey
-            })
-
-            const recordById = new Map<string, { record: CatalogSymbolRecord, uri: string }>()
-            for (const fileGroup of queryRes.files) {
-                for (const sym of fileGroup.symbols) {
-                    recordById.set(sym.id, { record: sym, uri: fileGroup.revision.uri })
-                }
-            }
-
-            // Descend containers up to depth 2 collecting seedable symbol kinds.
-            const walkQueue: string[] = [...queryRes.matchedRootIds]
-            const walkedIds = new Set<string>()
-            while (walkQueue.length > 0) {
-                const curId = walkQueue.shift() as string
-                if (walkedIds.has(curId)) continue
-                walkedIds.add(curId)
-                const found = recordById.get(curId)
-                if (found == null) continue
-                if (SEEDABLE_SYMBOL_KINDS.has(found.record.kind)) {
-                    pushSeedRoot(materializeCatalogRecord(found.record, found.uri, tracker))
-                }
-                if (DESCENDABLE_CONTAINER_KINDS.has(found.record.kind) && found.record.childIds != null) {
-                    for (const childId of found.record.childIds) {
-                        if (!walkedIds.has(childId)) {
-                            walkQueue.push(childId)
-                        }
-                    }
-                }
-            }
-
-            if (fileKind === 'script') {
-                if (isTestNamedScript(prepared.canonicalUri)) {
-                    const fileNode = materializeFileNode(prepared.canonicalUri, tracker)
-                    if (fileNode != null && !seenSeedRootKeys.has(fileNode.key)) {
-                        seenSeedRootKeys.add(fileNode.key)
-                        resolvedRoots.unshift(fileNode)
-                    }
-                } else {
-                    addGap({
-                        stage: 'seed',
-                        code: 'unsupported_script',
-                        seedIndex
-                    })
-                }
-                if (resolvedRoots.length === 0) {
-                    continue
-                }
-            } else if (resolvedRoots.length === 0) {
-                addGap({
-                    stage: 'seed',
-                    code: 'no_symbols_in_file',
-                    seedIndex
-                })
-                continue
-            }
-        }
-
-        for (const root of resolvedRoots) {
-            const existing = visitedNodes.get(root.key)
-            if (existing != null) {
-                seedRootNodesBySeedIndex[seedIndex].push(existing)
-                continue
-            }
-            if (visitedNodes.size >= params.maxNodes) {
-                addGap({
-                    stage: 'budget',
-                    code: 'max_nodes_reached',
-                    seedIndex
-                })
-                hitSeedNodeCap = true
-                break
-            }
-            visitedNodes.set(root.key, root)
-            seedRootNodesBySeedIndex[seedIndex].push(root)
-            queue.push({
-                node: root,
-                depth: 0,
-                chain: [root],
-                fromTransitiveSubclassExpansion: false
-            })
-        }
-    }
-
-    // 2. Bounded reverse BFS
-    const selectionsByKey = new Map<string, PendingSelection>()
-    const recordSelection = (selection: PendingSelection): void => {
-        const key = `${selection.suiteNode.key}|${selection.kind}|${selection.procedure ?? ''}|${String(selection.runnable)}`
-        const existing = selectionsByKey.get(key)
-        if (existing == null || selection.chain.length < existing.chain.length) {
-            selectionsByKey.set(key, selection)
-        }
-    }
-
-    const ownerResolversByKey = new Map<string, (range: Range) => PhysicalOwnerResolution>()
-    const getOwnerResolver = (uri: string): ((range: Range) => PhysicalOwnerResolution) => {
-        const canonicalUri = toCanonicalFileUri(uri)
-        const key = canonicalFileKey(canonicalUri)
-        let resolver = ownerResolversByKey.get(key)
-        if (resolver == null) {
-            const entry = tracker.getEntry(canonicalUri)
-            if (entry == null) {
-                resolver = () => ({ kind: 'unresolved', issue: 'source_unavailable' })
-            } else {
-                resolver = createPhysicalOwnerResolver(canonicalUri, entry, tracker.getPhysicalFile(canonicalUri))
-            }
-            ownerResolversByKey.set(key, resolver)
-        }
-        return resolver
-    }
-
-    const enqueueCandidates = (
-        candidates: readonly ImpactNode[],
-        parentNode: ImpactNode,
-        parentChain: readonly ImpactNode[],
-        nextDepth: number,
-        fromTransitiveSubclassExpansion: boolean
-    ): void => {
-        const sorted = [...candidates].sort(compareImpactNodes)
-        for (const cand of sorted) {
-            if (cand.key === parentNode.key) {
-                continue
-            }
-            if (visitedNodes.has(cand.key)) {
-                continue
-            }
-            if (visitedNodes.size >= params.maxNodes) {
-                addGap({
-                    stage: 'budget',
-                    code: 'max_nodes_reached',
-                    entity: parentNode
-                })
-                return
-            }
-            visitedNodes.set(cand.key, cand)
-            queue.push({
-                node: cand,
-                depth: nextDepth,
-                chain: [...parentChain, cand],
-                fromTransitiveSubclassExpansion
-            })
-        }
-    }
-
-    const expandImplementationsForNode = async (
-        targetNode: ImpactNode,
-        originNode: ImpactNode,
-        chain: readonly ImpactNode[],
-        depth: number,
-        subclassesOnly: boolean
-    ): Promise<void> => {
-        guard.throwIfCancelled()
-        const hierarchy = await getHierarchy()
-        const implDeps: ImplementationDependencies = {
+    const traversal = new TestImpactTraversal(params, guard, report)
+    traversal.seed(new TestImpactSeeds(preparedSeeds, catalog, tracker, report))
+    guard.throwIfCancelled()
+    if (traversal.size > 0) {
+        const services = {
             fileInfoIndex: deps.fileInfoIndex,
             trackedView: tracker,
             documentManager,
@@ -743,400 +201,20 @@ async function runSingleTestImpactAttempt (
             pathResolver: deps.pathResolver,
             indexer: deps.indexer,
             externalMetadataProvider: deps.externalMetadataProvider,
-            classHierarchyIndex: hierarchy,
-            workspaceIndexTimeoutMs: timeoutMs,
-            releaseUnavailable: missingReleaseEnv
+            workspaceIndexTimeoutMs: timeoutMs
         }
-        const evalOutcome = await evaluateImplementations(
-            targetNode.uri,
-            targetNode.entity.selectionRange.start,
-            wsState,
-            config,
-            pathEpoch,
+        const classHierarchyIndex = await buildClassHierarchyIndex(services, snapshot, catalogKeys)
+        const graph = new TestImpactGraph({
+            ...services,
+            classHierarchyIndex,
+            releaseUnavailable: missingReleaseEnv,
             snapshot,
-            implDeps
-        )
-
-        for (const f of evalOutcome.diagnostics.failedFiles) {
-            recordFailedFile(f)
-        }
-        for (const s of evalOutcome.diagnostics.skippedFiles) {
-            recordSkippedFile(s)
-        }
-        for (const unresolved of evalOutcome.diagnostics.unresolvedSuperclasses) {
-            addGap({
-                stage: 'implementations',
-                code: 'unresolved_superclass',
-                uri: toCanonicalFileUri(unresolved.subclassUri)
-            })
-        }
-        for (const cycle of evalOutcome.diagnostics.cycles) {
-            if (cycle.uris.length === 0) {
-                addGap({
-                    stage: 'implementations',
-                    code: 'hierarchy_cycle'
-                })
-            } else {
-                for (const rawCycleUri of cycle.uris) {
-                    addGap({
-                        stage: 'implementations',
-                        code: 'hierarchy_cycle',
-                        uri: toCanonicalFileUri(rawCycleUri)
-                    })
-                }
-            }
-        }
-
-        if (evalOutcome.outcome === 'unsupported') {
-            if (evalOutcome.disposition !== 'inapplicable') {
-                addGap({
-                    stage: 'implementations',
-                    code: 'unsupported_implementation',
-                    entity: originNode
-                })
-            }
-            return
-        }
-
-        for (const lim of evalOutcome.limitations) {
-            limitationsSet.add(lim)
-        }
-        if (evalOutcome.unverifiedReasons.length > 0) {
-            addGap({
-                stage: 'implementations',
-                code: 'unverified_implementation',
-                entity: originNode
-            })
-        }
-
-        const materialized: ImpactNode[] = []
-        for (const site of evalOutcome.sites) {
-            const siteUri = toCanonicalFileUri(site.location.uri)
-            const siteEntity = materializeExactSymbolEntityForLocation(
-                site.location,
-                tracker.getPhysicalFile(siteUri),
-                { expectedKinds: site.expectedKinds, allowSection: false }
-            )
-            if (siteEntity == null || siteEntity.entityKind !== 'symbol') {
-                limitationsSet.add('unverified_implementation')
-                addGap({
-                    stage: 'implementations',
-                    code: 'unverified_implementation',
-                    uri: siteUri
-                })
-                continue
-            }
-            materialized.push(makeImpactNode(siteEntity))
-        }
-
-        enqueueCandidates(materialized, originNode, chain, depth + 1, subclassesOnly)
+            workspace: wsState,
+            config
+        }, report)
+        await traversal.trace(graph)
     }
 
-    let analyzedNonTestCount = 0
-
-    for (let qIdx = 0; qIdx < queue.length; qIdx++) {
-        guard.throwIfCancelled()
-        const { node, depth, chain, fromTransitiveSubclassExpansion } = queue[qIdx]
-        const entry = tracker.getEntry(node.uri)
-        const physical = tracker.getPhysicalFile(node.uri)
-        const hierarchy = await getHierarchy()
-
-        if (entry != null) {
-            const classification = classifyTestDeclaration({
-                entry,
-                sourceIndex: physical?.sourceIndex ?? null,
-                symbolKind: node.entity.symbolKind,
-                selectionPosition: node.entity.selectionRange.start,
-                symbolName: node.entity.name,
-                hierarchy
-            })
-
-            for (const cGap of classification.gaps) {
-                if (cGap.uri != null) {
-                    addGap({
-                        stage: 'classification',
-                        code: cGap.code,
-                        uri: toCanonicalFileUri(cGap.uri)
-                    })
-                } else {
-                    addGap({
-                        stage: 'classification',
-                        code: cGap.code,
-                        entity: node
-                    })
-                }
-            }
-
-            if (classification.match != null) {
-                const match = classification.match
-                const suiteNode = match.suiteClassNode != null
-                    ? (materializeClassNode(match.suiteClassNode.defUri, tracker) ?? node)
-                    : (materializeFileNode(match.suiteUri, tracker) ?? node)
-
-                recordSelection({
-                    suiteNode,
-                    kind: match.kind,
-                    ...(match.procedure != null ? { procedure: match.procedure } : {}),
-                    runnable: match.runnable,
-                    chain
-                })
-
-                if (
-                    (match.kind === 'unittest_class' || match.kind === 'unittest_method') &&
-                    match.suiteClassNode != null &&
-                    !fromTransitiveSubclassExpansion
-                ) {
-                    const sealedAttr = match.suiteClassNode.attributes.isEffectivelySealed
-                    if (sealedAttr === 'unknown') {
-                        addGap({
-                            stage: 'classification',
-                            code: 'unknown_class_attribute',
-                            entity: suiteNode
-                        })
-                    }
-                    if (sealedAttr !== true) {
-                        if (depth >= params.maxDepth) {
-                            addGap({
-                                stage: 'budget',
-                                code: 'max_depth_reached',
-                                entity: suiteNode
-                            })
-                        } else {
-                            await expandImplementationsForNode(suiteNode, node, chain, depth, true)
-                        }
-                    }
-                }
-                continue
-            }
-        }
-
-        // Never query references at (0, 0) on non-test scripts or %% sections, nor on unsupported Event declarations.
-        if (
-            node.entity.entityKind === 'file' ||
-            node.entity.entityKind === 'section' ||
-            node.entity.symbolKind === SymbolKind.File ||
-            node.entity.symbolKind === SymbolKind.Module
-        ) {
-            addGap({
-                stage: 'references',
-                code: 'unsupported_symbol',
-                entity: node
-            })
-            continue
-        }
-
-        if (node.entity.symbolKind === SymbolKind.Event) {
-            addGap({
-                stage: 'references',
-                code: 'unsupported_symbol',
-                entity: node
-            })
-            continue
-        }
-
-        if (depth >= params.maxDepth) {
-            addGap({
-                stage: 'budget',
-                code: 'max_depth_reached',
-                entity: node
-            })
-            continue
-        }
-
-        // 2a. Reverse references
-        const refDeps: CrossFileReferencesDependencies = {
-            fileInfoIndex: deps.fileInfoIndex,
-            documentManager,
-            documentIndexer: deps.documentIndexer,
-            workspaceIndexer,
-            pathSynchronizer,
-            pathResolver: deps.pathResolver,
-            indexer: deps.indexer,
-            requestType: RequestType.References,
-            externalMetadataProvider: deps.externalMetadataProvider,
-            classHierarchyIndex: hierarchy,
-            workspaceIndexTimeoutMs: timeoutMs,
-            trackedView: tracker
-        }
-
-        const refOutcome = await runSingleCrossFileReferencesAttempt(
-            node.uri,
-            node.entity.selectionRange.start,
-            refDeps,
-            {
-                includeContentHashes: false,
-                preparedWorkspace: wsState,
-                preparedConfig: config,
-                preparedPathEpoch: pathEpoch
-            }
-        )
-
-        if (refOutcome.kind === 'invalidated') {
-            throw new ConsistencyInvalidatedError(refOutcome.reason)
-        }
-        if (!snapshotsMatch(snapshot, refOutcome.snapshot)) {
-            throw new ConsistencyInvalidatedError('Workspace snapshot drifted during cross-file reference lookup.')
-        }
-
-        if (refOutcome.kind === 'noPositionTarget') {
-            addGap({
-                stage: 'references',
-                code: 'unsupported_symbol',
-                entity: node
-            })
-        } else if (refOutcome.kind === 'unsupported') {
-            addGap({
-                stage: 'references',
-                code: 'unsupported_symbol',
-                entity: node
-            })
-        } else {
-            analyzedNonTestCount += 1
-            const { coverage, occurrences } = refOutcome
-            if (coverage.discoveryError != null) {
-                limitationsSet.add('workspace_discovery')
-            }
-            for (const f of coverage.failedFiles ?? []) {
-                recordFailedFile(f)
-            }
-            for (const s of coverage.skippedFiles ?? []) {
-                recordSkippedFile(s)
-            }
-            for (const cand of coverage.unresolvedCandidates ?? []) {
-                addGap({
-                    stage: 'references',
-                    code: 'unresolved_candidate',
-                    uri: toCanonicalFileUri(cand.uri)
-                })
-            }
-
-            const retained = occurrences.filter({ includeDeclaration: false, includeImports: false })
-            const callerNodes: ImpactNode[] = []
-            for (const occ of retained) {
-                const occUri = toCanonicalFileUri(occ.location.uri)
-                const owner = getOwnerResolver(occUri)(occ.location.range)
-                if (owner.kind === 'unresolved') {
-                    addGap({
-                        stage: 'references',
-                        code: 'unresolved_owner',
-                        uri: occUri
-                    })
-                    continue
-                }
-                callerNodes.push(makeImpactNode(owner.entity))
-            }
-            enqueueCandidates(callerNodes, node, chain, depth + 1, false)
-        }
-
-        // 2b. Implementations / subclasses for classes, interfaces, and methods
-        if (EXPANDABLE_SUBTYPE_KINDS.has(node.entity.symbolKind)) {
-            await expandImplementationsForNode(node, node, chain, depth, false)
-        }
-    }
-
-    // 3. Finalize into NavigationFileBuilder with exact 1-to-1 entity closure
     guard.throwIfCancelled()
-    const builder = new NavigationFileBuilder()
-    const registeredIdsByNodeKey = new Map<string, string>()
-
-    const registerNode = (node: ImpactNode): string => {
-        const cached = registeredIdsByNodeKey.get(node.key)
-        if (cached != null) {
-            return cached
-        }
-        const entry = tracker.getEntry(node.uri)
-        const source = builder.pinSource(node.uri, entry)
-        const id = source != null ? builder.addEntity(node.entity, source) : null
-        if (id == null) {
-            throw new ConsistencyInvalidatedError(`Committed source evidence missing while finalizing "${node.uri}".`)
-        }
-        registeredIdsByNodeKey.set(node.key, id)
-        return id
-    }
-
-    const seedResults: TestImpactSeedResult[] = seedRootNodesBySeedIndex.map((roots, seedIndex) => {
-        const ids: string[] = []
-        const seenIds = new Set<string>()
-        for (const root of roots) {
-            const id = registerNode(root)
-            if (!seenIds.has(id)) {
-                seenIds.add(id)
-                ids.push(id)
-            }
-        }
-        return { seedIndex, rootIds: ids }
-    })
-
-    const sortedSelections = Array.from(selectionsByKey.values()).sort((a, b) => {
-        const distCmp = (a.chain.length - 1) - (b.chain.length - 1)
-        if (distCmp !== 0) return distCmp
-        if (a.suiteNode.uri !== b.suiteNode.uri) return compareStrings(a.suiteNode.uri, b.suiteNode.uri)
-        const procCmp = compareStrings(a.procedure ?? '', b.procedure ?? '')
-        if (procCmp !== 0) return procCmp
-        return compareStrings(a.kind, b.kind)
-    })
-
-    const selections: TestImpactSelection[] = sortedSelections.map(sel => {
-        const suiteId = registerNode(sel.suiteNode)
-        const chainIds = sel.chain.map(n => registerNode(n))
-        if (sel.kind === 'unittest_method') {
-            return {
-                suiteId,
-                kind: 'unittest_method',
-                procedure: sel.procedure ?? sel.chain[sel.chain.length - 1].entity.name,
-                runnable: sel.runnable,
-                chainIds
-            }
-        }
-        return {
-            suiteId,
-            kind: sel.kind,
-            runnable: sel.runnable,
-            chainIds
-        }
-    })
-
-    const gaps: TestImpactGap[] = pendingGaps.map(gap => {
-        if (gap.seedIndex != null) {
-            return {
-                stage: gap.stage,
-                code: gap.code,
-                seedIndex: gap.seedIndex
-            }
-        }
-        if (gap.entity != null) {
-            return {
-                stage: gap.stage,
-                code: gap.code,
-                entityId: registerNode(gap.entity)
-            }
-        }
-        if (gap.uri != null) {
-            return {
-                stage: gap.stage,
-                code: gap.code,
-                uri: toCanonicalFileUri(gap.uri)
-            }
-        }
-        return {
-            stage: gap.stage,
-            code: gap.code
-        }
-    })
-
-    const failedFiles = Array.from(failedFilesByKey.values()).sort(compareStrings)
-    const skippedFiles = Array.from(skippedFilesByKey.values()).sort(compareStrings)
-
-    return {
-        outcome: 'analyzed',
-        files: builder.buildFiles(),
-        seedResults,
-        selections,
-        visitedSymbolCount: visitedNodes.size,
-        analyzedNonTestCount,
-        gaps,
-        limitations: Array.from(limitationsSet).sort(compareStrings),
-        failedFiles,
-        skippedFiles
-    }
+    return report.finish(tracker, traversal.size)
 }
