@@ -23,6 +23,7 @@ import Indexer, { computeRawByteSha256 } from '../../src/indexing/Indexer'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import WorkspaceIndexer, { WorkspaceIndexTimeoutError } from '../../src/indexing/WorkspaceIndexer'
 import { canonicalFileKey } from '../../src/utils/CanonicalUriUtils'
+import getMockConnection from '../mocks/Connection.mock'
 import getMockMvm from '../mocks/Mvm.mock'
 
 function createRawCodeInfo (fnName: string): any {
@@ -127,14 +128,7 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         currentSettings = createSettings()
 
         const mockConnection: any = {
-            console: {
-                connection: {},
-                error: sinon.stub(),
-                warn: sinon.stub(),
-                info: sinon.stub(),
-                log: sinon.stub()
-            },
-            sendNotification: sinon.stub(),
+            ...getMockConnection(),
             onDidChangeConfiguration: (cb: any) => { configChangedCb = cb },
             workspace: {
                 getWorkspaceFolders: sinon.stub().callsFake(async () => workspaceFolders),
@@ -548,14 +542,7 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
     it('handles ConfigurationManager ignoredPaths reset and undefined values cleanly without throwing', async () => {
         sinon.restore()
         const mockConnection: any = {
-            console: {
-                connection: {},
-                error: sinon.stub(),
-                warn: sinon.stub(),
-                info: sinon.stub(),
-                log: sinon.stub()
-            },
-            sendNotification: sinon.stub(),
+            ...getMockConnection(),
             onDidChangeConfiguration: (cb: any) => { configChangedCb = cb },
             workspace: {
                 getWorkspaceFolders: sinon.stub().resolves([]),
@@ -1764,6 +1751,7 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
 
     it('normalizes configurable workspaceIndexTimeoutMs with explicit override precedence', async () => {
         const mockConnection: any = {
+            ...getMockConnection(),
             client: { register: sinon.stub().resolves() },
             onDidChangeConfiguration: sinon.stub(),
             workspace: { getConfiguration: sinon.stub() }
