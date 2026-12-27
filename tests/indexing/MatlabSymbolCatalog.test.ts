@@ -574,6 +574,19 @@ describe('MatlabSymbolCatalog', () => {
         // Superseded prototype helper in Widget.m is NOT emitted in logical view
         assert.ok(!allSymbols(res).some(s => s.name === 'helper' && fileKeyById.get(s.id) === canonicalFileKey(WIDGET_CLASS_URI)))
 
+        // A file query keeps the same logical members across physical files.
+        const scoped = catalog.query({
+            scopeKind: 'file',
+            rootFileKey: canonicalFileKey(WIDGET_CLASS_URI),
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath: 'pkg.Widget', matchMode: 'exact' },
+            depth: 1
+        })
+        assertProjectedViewInvariants(scoped, 1)
+        assert.deepStrictEqual(scoped.matchedRootIds, [srcWidget.id])
+        const expectedIds = new Set([srcWidget.id, ...srcWidget.childIds])
+        assert.deepStrictEqual(allSymbols(scoped), allSymbols(res).filter(sym => expectedIds.has(sym.id)))
+
         // Duplicate qualified names in src and alt must NOT cross-link or deduplicate
         const altWidget = res.matchedRootIds
             .map(id => byId.get(id)!)

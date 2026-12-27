@@ -133,11 +133,6 @@ interface InternalCatalogRecord {
     implementationId?: string
 }
 
-interface BfsQueueEntry {
-    readonly id: string
-    readonly remainingDepth: number
-}
-
 function compareStrings (a: string, b: string): number {
     if (a < b) {
         return -1
@@ -341,6 +336,7 @@ export function matchesNamedSelector (
 export default class MatlabSymbolCatalog {
     private readonly records: readonly InternalCatalogRecord[]
     private readonly recordById: ReadonlyMap<string, InternalCatalogRecord>
+    private readonly recordsByFile = new Map<string, InternalCatalogRecord[]>()
     private readonly failedFiles: readonly string[]
     private readonly skippedFiles: readonly string[]
 
@@ -352,6 +348,11 @@ export default class MatlabSymbolCatalog {
     ) {
         this.records = records
         this.recordById = recordById
+        for (const record of records) {
+            const group = this.recordsByFile.get(record.canonicalKey)
+            if (group == null) this.recordsByFile.set(record.canonicalKey, [record])
+            else group.push(record)
+        }
         this.failedFiles = failedFiles
         this.skippedFiles = skippedFiles
     }
@@ -550,10 +551,9 @@ export default class MatlabSymbolCatalog {
         const depth = Math.max(0, options.depth)
 
         const matchedRootIds: string[] = []
-        for (const rec of this.records) {
-            if (options.rootFileKey != null && rec.canonicalKey !== options.rootFileKey) {
-                continue
-            }
+        const maxRemainingDepth = new Map<InternalCatalogRecord, number>()
+        const candidates = options.rootFileKey == null ? this.records : this.recordsByFile.get(options.rootFileKey) ?? []
+        for (const rec of candidates) {
             if (
                 options.view === 'logical' &&
                 options.rootFileKey == null &&
@@ -575,31 +575,16 @@ export default class MatlabSymbolCatalog {
                 continue
             }
             matchedRootIds.push(rec.id)
+            maxRemainingDepth.set(rec, depth)
         }
 
-        // Expand matched roots up to `depth` hops along the single view-selected child relation via multi-source BFS.
-        const maxRemainingDepth = new Map<string, number>()
-        const bfsQueue: BfsQueueEntry[] = []
-        for (const rootId of matchedRootIds) {
-            if (this.recordById.has(rootId) && !maxRemainingDepth.has(rootId)) {
-                maxRemainingDepth.set(rootId, depth)
-                bfsQueue.push({ id: rootId, remainingDepth: depth })
-            }
-        }
-        for (let qIdx = 0; qIdx < bfsQueue.length; qIdx++) {
-            const { id, remainingDepth } = bfsQueue[qIdx]
-            if (remainingDepth <= 0) {
-                continue
-            }
-            const rec = this.recordById.get(id)
-            if (rec == null) {
-                continue
-            }
-            const nextDepth = remainingDepth - 1
+        // Map iteration visits appended children after all roots. The first visit has the most depth left.
+        for (const [rec, remainingDepth] of maxRemainingDepth) {
+            if (remainingDepth <= 0) continue
             for (const childId of this.selectedChildIds(rec, options.view)) {
-                if (!maxRemainingDepth.has(childId) && this.recordById.has(childId)) {
-                    maxRemainingDepth.set(childId, nextDepth)
-                    bfsQueue.push({ id: childId, remainingDepth: nextDepth })
+                const child = this.recordById.get(childId)
+                if (child != null && !maxRemainingDepth.has(child)) {
+                    maxRemainingDepth.set(child, remainingDepth - 1)
                 }
             }
         }
@@ -607,8 +592,12 @@ export default class MatlabSymbolCatalog {
         const emittedFiles: Array<{ revision: SymbolSourceRecord, symbols: CatalogSymbolRecord[] }> = []
         const groupIndexByKey = new Map<string, number>()
 
-        for (const rec of this.records) {
-            const remDepth = maxRemainingDepth.get(rec.id)
+        // A file query can reach external @Class members. Emit those records in catalog order.
+        const selected = options.rootFileKey == null
+            ? this.records
+            : Array.from(maxRemainingDepth.keys()).sort(compareRecords)
+        for (const rec of selected) {
+            const remDepth = maxRemainingDepth.get(rec)
             if (remDepth === undefined) {
                 continue
             }
