@@ -2244,6 +2244,55 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             }
         })
 
+        it('rechecks earlier wildcard imports for both renamed and untouched calls on each attempt', async () => {
+            const h = await createRenameHarness()
+            try {
+                const fnUri = await addPackageFunction(h, 'package', 'sampleFunction')
+                const caller = await addDemoCaller(h, [
+                    'function demo()',
+                    '    import other.*',
+                    '    import package.*',
+                    '    sampleFunction(1,2,3);',
+                    '    taken();',
+                    'end'
+                ], [
+                    ...importRefs(1, 4, 'other.*'),
+                    ...importRefs(2, 4, 'package.*'),
+                    makeRef(3, 4, 'sampleFunction'),
+                    makeRef(4, 4, 'taken')
+                ])
+                await h.openDoc(fnUri)
+
+                const other = path.join(h.rootDir, 'external', '+other', 'taken.m')
+                await h.addRawDiskFile('external/+other/taken.m', 'function taken()\nend\n')
+                h.probeHandler.fn = req => ({
+                    ...emptyProbe(req),
+                    entries: req.candidate === 'other.taken' ? [other] : []
+                })
+                const first = await h.planRename(fnUri, [0, 12], 'taken')
+                assertRefused(first, 'rejected')
+                assert.deepStrictEqual(first.collisions, [{
+                    kind: 'site_conflict',
+                    uri: caller,
+                    range: Range.create(3, 4, 3, 18),
+                    cause: 'step5_wildcard_import_capture',
+                    relatedUri: toCanonicalFileUri(other)
+                }])
+
+                h.probeHandler.fn = emptyProbe
+                const second = await h.planRename(fnUri, [0, 12], 'taken')
+                assertRefused(second, 'rejected')
+                assert.deepStrictEqual(second.collisions, [{
+                    kind: 'site_conflict',
+                    uri: caller,
+                    range: Range.create(4, 4, 4, 9),
+                    cause: 'step5_wildcard_reverse_capture'
+                }])
+            } finally {
+                await h.cleanup()
+            }
+        })
+
         it('selects one exact-import site conflict for mixed exact and wildcard imports in either order', async () => {
             for (const [first, second] of [
                 ['    import package.sampleFunction', '    import package.*'],

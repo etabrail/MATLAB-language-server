@@ -13,7 +13,7 @@ import type {
     RenameDestinationConflictCause,
     RenameResourceConflictCause,
     RenameSiteConflictCause
-} from './MatlabRenameValidator'
+} from './RenameValidation'
 import {
     createTargetSelectionError,
     encodeReferenceCandidates,

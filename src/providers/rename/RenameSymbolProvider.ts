@@ -66,11 +66,8 @@ import {
 } from '../../indexing/MatlabSourceRecovery'
 import { evaluateMatlabContractGuards } from '../../refactoring/MatlabContractGuards'
 import { RenameEnvironmentProvider } from '../../refactoring/MatlabRenameEnvironmentService'
-import {
-    PlannedResourceRename,
-    RenameCollisionInfo,
-    validateMatlabRename
-} from '../../refactoring/MatlabRenameValidator'
+import type { PlannedResourceRename, RenameCollisionInfo } from '../../refactoring/RenameValidation'
+import { validateMatlabRename } from '../../refactoring/MatlabRenameValidator'
 import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import MutationLayoutResolver from '../../refactoring/MutationLayoutResolver'
 import { RenameEditSet } from '../../refactoring/RenameEditSet'

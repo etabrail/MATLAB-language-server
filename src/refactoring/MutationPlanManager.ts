@@ -37,7 +37,7 @@ import {
     tryGetNormalizedFsPath
 } from '../utils/CanonicalUriUtils'
 import { BoundSymbolTarget, parseNonEmptyCanonicalFileUri } from '../providers/navigation/MatlabNavigationProtocol'
-import type { ExpectedAbsentRenamePath } from './MatlabRenameValidator'
+import type { ExpectedAbsentRenamePath } from './RenameValidation'
 import {
     captureRenamedDirectoryTree,
     ExpectedDirectoryTree,
