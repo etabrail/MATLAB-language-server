@@ -885,6 +885,30 @@ export function trimCodeSpan (text: string, start: number, end: number): TextSpa
     return { startOffset: s, endOffset: lastCodeEnd }
 }
 
+/** Finds the string and character vector literals outside comments. The spans include the quotes. */
+export function findStringLiterals (text: string): TextSpan[] {
+    const literals: TextSpan[] = []
+    let i = 0
+    while (i < text.length) {
+        const ch = text[i]
+        if (ch === '"' || (ch === '\'' && !isTransposeQuote(text, i))) {
+            const endOffset = ch === '"' ? skipDoubleQuotedString(text, i) : skipSingleQuotedCharVector(text, i)
+            literals.push({ startOffset: i, endOffset })
+            i = endOffset
+        } else if (text.startsWith('...', i)) {
+            i = skipLineComment(text, i + 3)
+        } else if (ch === '%') {
+            const lineStart = text.lastIndexOf('\n', i - 1) + 1
+            i = getBlockCommentMarkerOnLine(text, lineStart)?.kind === 'open'
+                ? skipBlockCommentFromLineStart(text, lineStart)
+                : skipLineComment(text, i)
+        } else {
+            i += 1
+        }
+    }
+    return literals
+}
+
 export function splitTopLevelSpans (
     text: string,
     innerStart: number,

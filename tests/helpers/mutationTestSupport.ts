@@ -10,6 +10,10 @@ export function assertPlanned (result: PlanningResult): asserts result is Publis
         keys.push('summary')
         assert.strictEqual(typeof result.summary, 'string')
     }
+    if ('unresolvedCandidates' in result) {
+        keys.push('unresolvedCandidates')
+        assert.ok((result.unresolvedCandidates?.length ?? 0) > 0)
+    }
     assert.deepStrictEqual(Object.keys(result).sort(), keys.sort())
     assert.ok((result.workspaceEdit.documentChanges?.length ?? 0) > 0)
     assert.ok(result.planToken.planId.length > 0)

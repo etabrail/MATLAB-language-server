@@ -554,10 +554,26 @@ The response has one of two closed forms.
 
 | Outcome | Fields |
 | --- | --- |
-| `planned` | Require `outcome`, `workspaceEdit` and `planToken`. Permit an optional string `summary`. |
+| `planned` | Require `outcome`, `workspaceEdit` and `planToken`. Permit an optional string `summary` and, for a rename, a nonempty `unresolvedCandidates` array. |
 | `refused` | Require `outcome`, `code`, `reasonCode`, `scan`, `failedFiles`, `skippedFiles`, `unresolvedCandidates`, `blockingSites`, and (rename only) `collisions`. |
 
 Only a planned response authorizes an edit. The edit contains only a nonempty `documentChanges` array. The token contains exactly `planId`, `editDigest` and `resources`. The server collects this evidence without registering the draft. After the final cancellation, source, dependency and revocation checks, the server publishes the plan synchronously. Only a successful publication may evict an older plan to make room. Standard LSP rename uses an unregistered edit.
+
+#### Places to check after a rename
+
+An incomplete reference scan does not prevent renaming a class or a function which is visible outside its file, if nothing indicates that the unresolved candidates involve the symbol. All of these conditions must hold:
+
+- The scan is incomplete only because of unresolved candidates. A file which failed to index or was skipped still causes a refusal.
+- The files of the candidates never mention the symbol's name, not even in a comment.
+- The workspace contains no second definition with the same qualified name, which a changed search path could select.
+- For a function, if a candidate is a dynamic call, no string in the workspace consists of the qualified name or contains a call of it.
+- For a class, no string in the workspace consists of the qualified name, contains a call of it, or continues it with a member or a test, such as `pkg.Class.create` or `TestClass/testSize`. This applies without a dynamic call too, because functions such as `isa` take the name as text. A file name such as `TestClass.m` is allowed.
+
+The response then lists the candidates in `unresolvedCandidates`, using the [unresolved reference candidate](#unresolved-reference-candidates) record. For a class, or if a candidate is a dynamic call, the array also contains each remaining string which includes the symbol's name, with `causeCode: "unverified_reference"`. The edit leaves all of these places unchanged. Their positions refer to the source before the edit.
+
+In all other cases an incomplete scan causes a `partial` refusal with `references_incomplete`. This includes local functions and class members, as well as every safe delete. Standard LSP rename always refuses after an incomplete scan, because its response cannot name the places.
+
+After a complete scan, renaming a class lists each string which includes its name in the same way, even if it consists of the qualified name. For every other symbol the array is absent.
 
 #### Resource inventory ownership
 

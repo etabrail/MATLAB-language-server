@@ -441,17 +441,17 @@ function evaluateClassGuards (
         }
     }
 
-    // Class-based unit tests: subclasses of matlab.unittest/perftest/uitest.TestCase are discovered dynamically.
-    const testBase = isTestClass(hierarchy, classKey)
-    if (testBase != null) {
-        return block(
-            'unsupported',
-            'class_based_unit_test_class',
-            `Class "${classNode.qualifiedName}" inherits from "${testBase}" and is discovered dynamically by MATLAB unit-test runners.`
-        )
-    }
-
     if (operation === 'delete') {
+        // Test runners find subclasses of matlab.unittest/perftest/uitest.TestCase by their base class, so they are in use without a reference.
+        const testBase = isTestClass(hierarchy, classKey)
+        if (testBase != null) {
+            return block(
+                'unsupported',
+                'class_based_unit_test_class',
+                `Class "${classNode.qualifiedName}" inherits from "${testBase}" and is discovered dynamically by MATLAB unit-test runners.`
+            )
+        }
+
         // Also check whether the class directly declares any Test*/TestParameter attributes even if not inheriting TestCase
         for (const methodName of classNode.classInfo.functionScopes.keys()) {
             const methodTestGuard = checkMethodTestAttributes(classNode, methodName)

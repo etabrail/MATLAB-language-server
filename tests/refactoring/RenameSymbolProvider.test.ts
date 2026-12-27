@@ -631,6 +631,219 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
+    /** A packaged function with a verified caller, and a dynamic call in a file which never names the function. */
+    async function addFunctionBesideDynamicCall (h: RenameTestHarness): Promise<{ computeUri: string, callerUri: string, dispatchUri: string }> {
+        const computeUri = await h.addDiskFile('+aa/compute.m', "function compute()\n    lookup('compute'); % 'compute'\nend\n", makeCodeInfo({
+            package: 'aa',
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [makeFn('compute', [0, 9, 0, 16], [0, 0, 2, 3], {
+                    functionOrUnboundReferences: [makeRef(1, 4, 'lookup')]
+                })]
+            }
+        }))
+        h.resolveMap.set('aa.compute', {
+            status: 'resolved', uri: computeUri, canonicalKey: canonicalFileKey(computeUri), fsPath: path.join(h.rootDir, '+aa', 'compute.m')
+        })
+        const callerUri = await h.addDiskFile('caller.m', 'function caller()\n    aa.compute();\nend\n', makeCodeInfo({
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [makeFn('caller', [0, 9, 0, 15], [0, 0, 2, 3], {
+                    functionOrUnboundReferences: [makeRef(1, 4, 'aa.compute')]
+                })]
+            }
+        }))
+        const dispatchUri = await addDispatcher(h, 'dispatch', '')
+        return { computeUri, callerUri, dispatchUri }
+    }
+
+    async function addDispatcher (h: RenameTestHarness, name: string, comment: string): Promise<string> {
+        return await h.addDiskFile(`${name}.m`, `function ${name}(task)\n    feval(task); ${comment}\nend\n`, makeCodeInfo({
+            globalScope: {
+                variableDefinitions: [makeRef(0, 10 + name.length, 'task')],
+                variableReferences: [makeRef(1, 10, 'task')],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [makeFn(name, [0, 9, 0, 9 + name.length], [0, 0, 2, 3], {
+                    inputArgs: ['task'],
+                    functionOrUnboundReferences: [makeRef(1, 4, 'feval')]
+                })]
+            }
+        }))
+    }
+
+    it('renames a function beside an unrelated dynamic call and lists the places to check', async () => {
+        const h = await createRenameHarness()
+        try {
+            const { computeUri, callerUri, dispatchUri } = await addFunctionBesideDynamicCall(h)
+
+            const result = await h.planRename(computeUri, 'compute', 'evaluate')
+            assertPlanned(result)
+            const textEdits = (result.workspaceEdit.documentChanges ?? []).filter((change): change is TextDocumentEdit => 'textDocument' in change)
+            assert.deepStrictEqual(textEdits.map(edit => [edit.textDocument.uri, edit.edits.length]).sort(), [[computeUri, 1], [callerUri, 1]].sort())
+            assert.deepStrictEqual(result.unresolvedCandidates, [
+                { uri: dispatchUri, range: Range.create(1, 4, 1, 15), expression: 'feval(task)', causeCode: 'dynamic_dispatch' },
+                { uri: computeUri, range: Range.create(1, 11, 1, 20), expression: "'compute'", causeCode: 'unverified_reference' }
+            ])
+
+            // a standard editor cannot show these places
+            await h.openDoc(computeUri)
+            await assert.rejects(
+                async () => await h.renameProvider.handleRenameRequest(
+                    { textDocument: { uri: computeUri }, position: Position.create(0, 10), newName: 'evaluate' }, h.documentManager
+                ),
+                /1 candidate reference\(s\) unresolved/
+            )
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    for (const [indication, addFile] of [
+        ['the file with a dynamic call names the function', async (h: RenameTestHarness) => {
+            await addDispatcher(h, 'runTasks', "% such as 'compute'")
+        }],
+        ['text in another file could invoke the function', async (h: RenameTestHarness) => {
+            await h.addDiskFile('tasks.m', "tasks = {'aa.compute'};\n", makeCodeInfo({}))
+        }],
+        ['a second definition could be selected', async (h: RenameTestHarness) => {
+            await h.addDiskFile('other/+aa/compute.m', 'function compute()\nend\n', makeCodeInfo({
+                package: 'aa',
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn('compute', [0, 9, 0, 16], [0, 0, 1, 3])]
+                }
+            }))
+        }]
+    ] as Array<[string, (h: RenameTestHarness) => Promise<void>]>) {
+        it(`refuses to rename a function beside a dynamic call if ${indication}`, async () => {
+            const h = await createRenameHarness()
+            try {
+                const { computeUri } = await addFunctionBesideDynamicCall(h)
+                await addFile(h)
+
+                const result = await h.planRename(computeUri, 'compute', 'evaluate')
+                assertRefused(result, 'partial')
+                assert.strictEqual(result.reasonCode, 'references_incomplete')
+            } finally {
+                await h.cleanup()
+            }
+        })
+    }
+
+    /** A packaged class with a verified caller, and a statement in a file which never names the class. */
+    async function addClassBesideStatement (h: RenameTestHarness, statement: string, otherSource: string): Promise<{ trayUri: string, callerUri: string, statementUri: string, otherUri: string }> {
+        const trayUri = await h.addDiskFile('+aa/Tray.m', 'classdef Tray\nend\n', makeCodeInfo({
+            package: 'aa',
+            hasClassInfo: true,
+            globalScope: {
+                variableDefinitions: [],
+                variableReferences: [],
+                functionOrUnboundReferences: [],
+                globals: [],
+                functionScopes: [],
+                classScope: {
+                    declarationNameId: { name: 'Tray', range: [0, 9, 0, 13] },
+                    range: [0, 0, 1, 3],
+                    isPublic: true,
+                    baseClasses: [],
+                    propertiesBlocks: [],
+                    methodsBlocks: [],
+                    eventsBlocks: [],
+                    enumerationsBlocks: [],
+                    properties: [],
+                    enumerations: [],
+                    nestedScopes: []
+                }
+            }
+        }))
+        h.resolveMap.set('aa.Tray', {
+            status: 'resolved', uri: trayUri, canonicalKey: canonicalFileKey(trayUri), fsPath: path.join(h.rootDir, '+aa', 'Tray.m')
+        })
+        const addCaller = async (name: string, statement: string, callee: string): Promise<string> =>
+            await h.addDiskFile(`${name}.m`, `function ${name}()\n    ${statement}\nend\n`, makeCodeInfo({
+                globalScope: {
+                    variableDefinitions: [],
+                    variableReferences: [],
+                    functionOrUnboundReferences: [],
+                    globals: [],
+                    functionScopes: [makeFn(name, [0, 9, 0, 9 + name.length], [0, 0, 2, 3], {
+                        functionOrUnboundReferences: [makeRef(1, 4, callee)]
+                    })]
+                }
+            }))
+        return {
+            trayUri,
+            callerUri: await addCaller('caller', 'aa.Tray();', 'aa.Tray'),
+            statementUri: await addCaller('leave', statement, statement.split('(')[0]),
+            otherUri: await h.addDiskFile('other.m', otherSource, makeCodeInfo({}))
+        }
+    }
+
+    it('renames a class beside an unrelated search path change and lists text with its name', async () => {
+        const h = await createRenameHarness()
+        try {
+            const { trayUri, callerUri, statementUri, otherUri } = await addClassBesideStatement(h, "rmpath('extra');", "file = '+aa/Tray.m';\n")
+
+            const result = await h.planRename(trayUri, 'Tray', 'Shelf')
+            assertPlanned(result)
+            const textEdits = (result.workspaceEdit.documentChanges ?? []).filter((change): change is TextDocumentEdit => 'textDocument' in change)
+            assert.deepStrictEqual(textEdits.map(edit => [edit.textDocument.uri, edit.edits.length]).sort(), [[trayUri, 1], [callerUri, 1]].sort())
+            assert.deepStrictEqual(result.unresolvedCandidates, [
+                { uri: statementUri, range: Range.create(1, 4, 1, 19), expression: "rmpath('extra')", causeCode: 'unverified_reference' },
+                { uri: otherUri, range: Range.create(0, 7, 0, 19), expression: "'+aa/Tray.m'", causeCode: 'unverified_reference' }
+            ])
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    it('lists text with the name of a class after a complete scan', async () => {
+        const h = await createRenameHarness()
+        try {
+            const { trayUri, otherUri } = await addClassBesideStatement(h, 'tic();', "matches = isa(value, 'aa.Tray');\n")
+
+            const result = await h.planRename(trayUri, 'Tray', 'Shelf')
+            assertPlanned(result)
+            assert.deepStrictEqual(result.unresolvedCandidates, [
+                { uri: otherUri, range: Range.create(0, 21, 0, 30), expression: "'aa.Tray'", causeCode: 'unverified_reference' }
+            ])
+
+            // a standard editor still renames the verified uses
+            await h.openDoc(trayUri)
+            const edit = await h.renameProvider.handleRenameRequest(
+                { textDocument: { uri: trayUri }, position: Position.create(0, 10), newName: 'Shelf' }, h.documentManager
+            )
+            assert.notStrictEqual(edit, null)
+        } finally {
+            await h.cleanup()
+        }
+    })
+
+    for (const text of ["'aa.Tray'", "'aa.Tray.build'", '"aa.Tray/checksSize"']) {
+        it(`refuses to rename a class beside a search path change if ${text} could name it`, async () => {
+            const h = await createRenameHarness()
+            try {
+                const { trayUri } = await addClassBesideStatement(h, "rmpath('extra');", `matches = isa(value, ${text});\n`)
+
+                const result = await h.planRename(trayUri, 'Tray', 'Shelf')
+                assertRefused(result, 'partial')
+                assert.strictEqual(result.reasonCode, 'references_incomplete')
+            } finally {
+                await h.cleanup()
+            }
+        })
+    }
+
     it('refuses to plan a rename on a blank line between functions', async () => {
         const h = await createRenameHarness()
         try {
@@ -4782,7 +4995,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
         }
     })
 
-    it('supports genuine case-only @Class rename on case-insensitive volumes, updates inherited Sub.baseStatic(), and blocks TestCase / functiontests / untyped receiver static calls', async () => {
+    it('supports genuine case-only @Class rename on case-insensitive volumes, updates inherited Sub.baseStatic(), renames a TestCase class, and blocks functiontests / untyped receiver static calls', async () => {
         const h = await createRenameHarness()
         try {
             // 1. Genuine case-only `@CaseCls` -> `@caseCls` with bare caller in same parent dir
@@ -4977,7 +5190,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             assertRefused(staticPartial, 'partial')
             assert.ok(staticPartial.unresolvedCandidates.length > 0)
 
-            // 3. Function-based unit test (`functiontests(localfunctions)`) & class-based unit test (`TestCase`) refused
+            // 3. Function-based unit test (`functiontests(localfunctions)`) refused; test runners find a class by its base class (`TestCase`)
             const fnTestSrc = 'function tests = myFuncTest()\n    tests = functiontests(localfunctions);\nend\n'
             const fnTestUri = await h.addDiskFile('myFuncTest.m', fnTestSrc, makeCodeInfo({
                 globalScope: {
@@ -5035,7 +5248,7 @@ describe('Wave 6: RenameSymbolProvider & MathWorks 10-Step Validator', () => {
             h.resolveMap.set('MyUnitTest', { status: 'resolved', uri: tcUri, canonicalKey: canonicalFileKey(tcUri), fsPath: tryGetNormalizedFsPath(tcUri)! })
             await h.openDoc(tcUri)
             const tcRes = await h.planRename(tcUri, [0, 11], 'MyUnitTestV2')
-            assertRefused(tcRes, 'unsupported')
+            assertPlanned(tcRes)
         } finally {
             await h.cleanup()
         }

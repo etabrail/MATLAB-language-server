@@ -96,6 +96,8 @@ export interface RenameDraft extends EditDraft {
     readonly newName: string
     readonly hasResourceOperations: boolean
     readonly expectedAbsentPath?: ExpectedAbsentRenamePath
+    /** Unchanged places which could not be verified and need a check by the user. */
+    readonly sitesToReview: readonly UnresolvedCandidateInfo[]
 }
 
 export interface SafeDeleteDraft extends EditDraft {
@@ -213,7 +215,9 @@ export async function analyzeMutation (
     const kind = attempt.target.kind
     const classRelated = kind === 'class' || kind === 'static_method' || kind === 'private_static_method' || kind === 'local_class'
     let hierarchy = attempt.hierarchy
-    if (classRelated && hierarchy == null && attempt.coverage.status === 'complete') {
+    // an incomplete scan always prevents the other operations on classes and their members
+    const canProceed = attempt.coverage.status === 'complete' || (rename && kind === 'class')
+    if (classRelated && hierarchy == null && canProceed) {
         const candidates = new Set(attempt.effectiveEligibleKeys ?? workspace.eligibleFileKeys)
         for (const doc of documentManager.all()) {
             if (isMFile(doc.uri)) candidates.add(canonicalFileKey(doc.uri))

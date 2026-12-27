@@ -48,6 +48,7 @@ import {
     RenameRefusal
 } from '../../refactoring/MutationAnalysis'
 import {
+    AnalyzedReferenceAttempt,
     CrossFileReferencesDependencies,
     partialReferenceReason,
     resolveTargetDescriptor,
@@ -56,6 +57,7 @@ import {
 import { captureWorkspaceAnalysisSnapshot } from '../../indexing/WorkspaceAnalysisSnapshot'
 import {
     hasUtf8Bom,
+    isPositionWithinRange,
     lspPositionToAnalysisPosition,
     shiftLineZeroRangeForBom,
     shiftWorkspaceEditForOpenBom
@@ -77,6 +79,7 @@ import MutationPathPolicy from '../../refactoring/MutationPathPolicy'
 import MutationLayoutResolver from '../../refactoring/MutationLayoutResolver'
 import { RenameEditSet } from '../../refactoring/RenameEditSet'
 import { relativeFileListSites } from '../../refactoring/RelativeFileList'
+import { collectSitesToReview } from '../../refactoring/UnresolvedReferenceReview'
 import {
     canonicalFileKey,
     hasPrivateFolderSegment,
@@ -107,6 +110,13 @@ function rejectRename (
     blockingSites: readonly RecordedReferenceOccurrence[] = []
 ): RenameRefusal {
     return { ...refuse(code, reasonCode, reason), collisions, blockingSites }
+}
+
+function refuseIncompleteReferences (
+    { coverage }: AnalyzedReferenceAttempt,
+    blockingSites: readonly RecordedReferenceOccurrence[] = []
+): RenameRefusal {
+    return { ...refuse('partial', 'references_incomplete', partialReferenceReason(coverage), coverage), collisions: [], blockingSites }
 }
 
 function extractTargetOldName (target: TargetDescriptor): string | null {
@@ -337,7 +347,10 @@ class RenameSymbolProvider {
                 }
                 const draft = await this.planRename(analysis, params.newName)
                 analysis.checkCurrent()
-                planned = draft
+                // a standard response cannot name the places which need a check
+                planned = draft.outcome === 'draft' && draft.sitesToReview.length > 0 && analysis.attempt.coverage.status !== 'complete'
+                    ? refuseIncompleteReferences(analysis.attempt)
+                    : draft
                 break
             } catch (err) {
                 if (!(err instanceof ConsistencyInvalidatedError)) throw err
@@ -369,8 +382,10 @@ class RenameSymbolProvider {
         // Keep confirmed string/script dispatch sites separate from name collisions.
         const renameProjection = attempt.occurrences.toRenameProjection()
         const renameBlockers = renameProjection.kind === 'blocked' ? renameProjection.blockers : []
-        if (attempt.coverage.status === 'partial') {
-            return { ...refuse('partial', 'references_incomplete', partialReferenceReason(attempt.coverage), attempt.coverage), collisions: [], blockingSites: renameBlockers }
+        const workspaceKeys = attempt.effectiveEligibleKeys ?? eligibleWorkspaceKeys
+        const sitesToReview = collectSitesToReview(attempt, { fileInfoIndex: this.fileInfoIndex, documentManager, workspaceKeys })
+        if (sitesToReview == null) {
+            return refuseIncompleteReferences(attempt, renameBlockers)
         }
         if (renameProjection.kind === 'blocked') {
             const first = renameProjection.blockers[0]
@@ -421,7 +436,7 @@ class RenameSymbolProvider {
         // Combine, deduplicate, and verify EVERY edited location's source text verbatim against `oldName`
         const layoutSites = [...layoutOutcome.extraEditLocations]
         if (target.kind === 'public_function' && layoutOutcome.plannedRenames.length > 0) {
-            for (const key of attempt.effectiveEligibleKeys ?? eligibleWorkspaceKeys) {
+            for (const key of workspaceKeys) {
                 const entry = this.fileInfoIndex.getEntryByCanonicalKey(key)
                 if (entry?.codeInfo == null) continue
                 const source = SourceIndex.forOpenDocumentEntry(entry, documentManager)
@@ -454,7 +469,7 @@ class RenameSymbolProvider {
             fileInfoIndex: this.fileInfoIndex,
             documentManager,
             hierarchy,
-            eligibleWorkspaceKeys: attempt.effectiveEligibleKeys ?? eligibleWorkspaceKeys,
+            eligibleWorkspaceKeys: workspaceKeys,
             envInfo: environment,
             renameEnvProvider: this.crossFileDeps.renameEnvProvider
         })
@@ -505,6 +520,9 @@ class RenameSymbolProvider {
             workspaceEdit,
             summary,
             hasResourceOperations,
+            sitesToReview: sitesToReview.filter(site =>
+                editSet.getFile(canonicalFileKey(site.uri))?.edits.some(edit =>
+                    isPositionWithinRange(edit.location.range.start, site.range)) !== true),
             ...(validation.expectedAbsentPath != null ? { expectedAbsentPath: validation.expectedAbsentPath } : {})
         }
     }

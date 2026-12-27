@@ -94,6 +94,7 @@ export interface PublishedMutation {
     readonly workspaceEdit: WorkspaceEdit
     readonly summary: string
     readonly planToken: MutationPlanToken
+    readonly unresolvedCandidates?: readonly ReferenceCandidateDiagnostic[]
 }
 
 export type PlanningResult = PublishedMutation | RenameRefusal | SafeDeleteRefusal
@@ -191,11 +192,15 @@ export default class MutationPlanningSession {
             async guard => await this.runAttempt(params, documents, guard, options),
             (result): PlanningResult => {
                 if (result.outcome === 'refused') return result
+                const { draft, plan } = result
                 return {
                     outcome: 'planned',
-                    workspaceEdit: result.draft.workspaceEdit,
-                    summary: result.draft.summary,
-                    planToken: this.manager.publishPlan(result.plan)
+                    workspaceEdit: draft.workspaceEdit,
+                    summary: draft.summary,
+                    planToken: this.manager.publishPlan(plan),
+                    ...(draft.operation === 'rename' && draft.sitesToReview.length > 0
+                        ? { unresolvedCandidates: encodeReferenceCandidates(draft.sitesToReview) }
+                        : {})
                 }
             })
     }
