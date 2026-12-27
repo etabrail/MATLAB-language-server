@@ -43,7 +43,7 @@ import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import ConfigurationManager, { resolveWorkspaceIndexTimeoutMs, Settings } from '../lifecycle/ConfigurationManager'
 import PathResolver from '../providers/navigation/PathResolver'
 import MatlabRunResolver, { BARE_SCRIPT_NAME_RE } from './MatlabRunResolver'
-import { resolveExpressionFileOnly } from './ExpressionFileResolver'
+import { prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import {
     canonicalFileKey,
     dirnameNormalizedPath,
@@ -5316,22 +5316,25 @@ async function verifyAndScanEntries (
         return trustedShippedBuiltinKeysByName
     }
 
+    const findMentionedPathBuiltins = (sourceText: string): readonly string[] =>
+        PATH_BUILTIN_MENTION_RE.test(sourceText) && PATH_CONSUMER_MENTION_RE.test(sourceText)
+            ? PATH_EVAL_BUILTINS.filter(name => new RegExp(`\\b${name}\\b`).test(sourceText))
+            : []
+
     const detectOnPathShadowedPathBuiltins = async (
         entryUri: string,
         fileFsPath: string,
         sourceText: string
     ): Promise<ReadonlySet<string> | undefined> => {
-        if (!PATH_BUILTIN_MENTION_RE.test(sourceText) || !PATH_CONSUMER_MENTION_RE.test(sourceText)) {
+        const mentionedBuiltins = findMentionedPathBuiltins(sourceText)
+        if (mentionedBuiltins.length === 0) {
             return undefined
         }
         const shadowed = new Set<string>()
         const dirPath = fileFsPath.length > 0 ? path.dirname(fileFsPath) : ''
         const trustedMap = await getTrustedShippedBuiltinKeys()
 
-        for (const builtinName of PATH_EVAL_BUILTINS) {
-            if (!new RegExp(`\\b${builtinName}\\b`).test(sourceText)) {
-                continue
-            }
+        for (const builtinName of mentionedBuiltins) {
             // 1. Check same folder and `private/` folder (indexed keys AND disk)
             let localShadow = false
             if (dirPath.length > 0) {
@@ -5377,10 +5380,20 @@ async function verifyAndScanEntries (
         return shadowed.size > 0 ? shadowed : undefined
     }
 
+    const getEntry = (key: string): Readonly<FileIndexEntry> | undefined => deps.trackedView != null
+        ? deps.trackedView.getEntryByCanonicalKey(key)
+        : deps.fileInfoIndex.getEntryByCanonicalKey(key)
+
+    await prefetchExpressions(Array.from(entryKeySet).flatMap(key => {
+        const entry = getEntry(key)
+        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
+        return entry == null || sourceIndex == null
+            ? []
+            : findMentionedPathBuiltins(sourceIndex.text).map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
+    }), deps.pathResolver)
+
     for (const key of entryKeySet) {
-        const entry = deps.trackedView != null
-            ? deps.trackedView.getEntryByCanonicalKey(key)
-            : deps.fileInfoIndex.getEntryByCanonicalKey(key)
+        const entry = getEntry(key)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
             if (!skippedKeys.has(key)) {
                 const failedUri = entry?.uri ?? (key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : toCanonicalFileUri(key))
@@ -6425,6 +6438,10 @@ async function verifyAndScanEntries (
                 : { location, role }
         )
     }
+
+    await prefetchExpressions(allCandidates.filter(candidate => !candidate.directSameFileMatch).flatMap(candidate =>
+        candidate.resolveExpressions.map(expression => ({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey }))
+    ), deps.pathResolver)
 
     for (const candidate of allCandidates) {
         if (candidate.directSameFileMatch) {

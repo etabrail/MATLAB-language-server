@@ -24,6 +24,7 @@ import {
 } from './MatlabSourceRecovery'
 import { WorkspaceAnalysisSnapshot } from './WorkspaceAnalysisSnapshot'
 import PathResolver from '../providers/navigation/PathResolver'
+import { prefetchExpressions, PathResolverLike } from './ExpressionFileResolver'
 import PathSynchronizer from '../lifecycle/PathSynchronizer'
 import MVM from '../mvm/impl/MVM'
 import parse from '../mvm/MdaParser'
@@ -148,7 +149,7 @@ export interface ClassHierarchyDependencies {
     readonly fileInfoIndex: FileInfoIndex
     readonly trackedView?: TrackedFileInfoView
     readonly documentManager: TextDocuments<TextDocument>
-    readonly pathResolver: PathResolver
+    readonly pathResolver: PathResolverLike
     readonly externalMetadataProvider?: ExternalClassMetadataProvider
 }
 
@@ -1587,6 +1588,9 @@ export async function buildClassHierarchyIndex (
     }
 
     // 2. Resolve direct superclasses for each workspace class (NO import expansion, NO implicit same-package)
+    await prefetchExpressions(Array.from(workspaceClassesByKey.values()).flatMap(node =>
+        node.directBaseNames.map(expression => ({ expression, contextUri: node.defUri, scopeKey: '' }))
+    ), deps.pathResolver)
     for (const childNode of workspaceClassesByKey.values()) {
         for (const baseName of childNode.directBaseNames) {
             const pathRes = await deps.pathResolver.resolvePath(baseName, childNode.defUri, '')

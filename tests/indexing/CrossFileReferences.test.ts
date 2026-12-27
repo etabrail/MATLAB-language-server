@@ -27,6 +27,7 @@ import ClientCapabilitiesManager from '../../src/lifecycle/ClientCapabilitiesMan
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import RenameSymbolProvider from '../../src/providers/rename/RenameSymbolProvider'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
+import MVM from '../../src/mvm/impl/MVM'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import {
     CrossFileReferencesDependencies,
@@ -38,7 +39,7 @@ import {
 } from '../../src/indexing/SymbolSearchService'
 import { inspectTargetLocally, runSingleCrossFileReferencesAttempt } from '../../src/indexing/CrossFileReferenceEngine'
 import { ReferenceOccurrenceCollector, referenceLocationKey } from '../../src/indexing/ReferenceOccurrences'
-import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
+import { canonicalFileKey, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
 import ClientConnection from '../../src/ClientConnection'
 import getMockConnection from '../mocks/Connection.mock'
 
@@ -866,6 +867,42 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         const resACond = await h.query(fnAUri, 0, 12, true)
         assert.strictEqual(resACond.status, 'partial')
         assert.ok((resACond.unresolvedCandidates ?? []).some(u => canonicalFileKey(u.uri) === canonicalFileKey(condUri)))
+    })
+
+    it('resolves the names of all files with a constant number of MATLAB calls', async () => {
+        const countMatlabCalls = async (callerCount: number): Promise<number> => {
+            const h = createHarness()
+            const target = makeCodeInfo()
+            target.globalScope.functionScopes.push(makeFn('target', [0, 9, 0, 15], [0, 0, 1, 3]))
+            const targetUri = h.addFile('file:///C:/repo/target.m', target, 'function target()\nend\n', { open: false })
+            for (let i = 0; i < callerCount; i++) {
+                const caller = makeCodeInfo()
+                caller.globalScope.functionScopes.push(makeFn(`caller${i}`, [0, 9, 0, 16], [0, 0, 3, 3], {
+                    functionOrUnboundReferences: [makeRef(1, 4, 'addpath'), makeRef(1, 12, 'fullfile'), makeRef(2, 4, 'target')]
+                }))
+                h.addFile(`file:///C:/repo/caller${i}.m`, caller,
+                    `function caller${i}()\n    addpath(fullfile('a', 'b'));\n    target();\nend\n`, { open: false })
+            }
+
+            const findPath = (name: string): string => name === 'target' ? tryGetNormalizedFsPath(targetUri) ?? '' : ''
+            const feval = sinon.stub().callsFake(async (name: string, _nargout: number, args: string[]) => {
+                if (name === 'matlabls.handlers.navigation.resolveNameToPath') return { result: [findPath(args[0])] }
+                assert.strictEqual(name, 'matlabls.handlers.navigation.resolveNamesToPaths')
+                const requests = JSON.parse(args[0]) as Array<{ name: string }>
+                return {
+                    result: [JSON.stringify({ paths: requests.map(request => findPath(request.name)), errors: requests.map(() => '') })]
+                }
+            })
+            const pathResolver = new PathResolver({ isReady: () => true, feval } as unknown as MVM)
+            const attempt = await runSingleCrossFileReferencesAttempt(targetUri, Position.create(0, 9), { ...h.deps, pathResolver }, {
+                includeContentHashes: false
+            })
+            assert.ok(attempt.kind === 'analyzed')
+            assert.strictEqual(attempt.occurrences.toLocations({ includeDeclaration: false }).length, callerCount)
+            return feval.callCount
+        }
+
+        assert.strictEqual(await countMatlabCalls(6), await countMatlabCalls(1))
     })
 
     it('respects local function shadowing and MATLAB path precedence across same-named targets', async () => {
