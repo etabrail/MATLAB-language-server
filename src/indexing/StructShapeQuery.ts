@@ -13,6 +13,9 @@ import {
     UnsupportedFieldAnalysis,
     StructFieldConsumption,
     StructShapeAnalysis,
+    makeUnsupportedResult
+} from './FieldAnalysis'
+import {
     Traversal,
     runTraversalAsync,
     VersionId,
@@ -42,18 +45,17 @@ import {
     rangeSpanSize,
     VersionPathStack,
     VersionGraph,
-    RecursiveVisit,
-    makeUnsupportedResult
+    RecursiveVisit
 } from './FieldVersionGraph'
 import { CooperativeCancellation } from './FieldCancellation'
+import { DescribeStructShapeOptions } from './FieldWorkspace'
 import {
-    DescribeStructShapeOptions,
     FieldGraphOutcome,
     fieldAnalysis,
     sameCursorRange,
     findSyntaxIssueResult,
     validateSelectedFieldCursor
-} from './FieldEvalState'
+} from './FieldQuery'
 import { canExcludeUnlinkedAccess } from './FieldPathUsageQuery'
 import { StructShapeProjection } from './StructShapeProjection'
 

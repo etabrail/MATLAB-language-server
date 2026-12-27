@@ -5,9 +5,8 @@ import { FieldCandidates, FieldPathUnresolvedCandidate } from './FieldCandidates
 import { FieldCoverage } from './FieldCoverage'
 import { FieldMatchRole, FieldOccurrences, FieldPathOccurrence } from './FieldOccurrences'
 import { isValidMatlabFieldName } from './FieldPathExtractor'
+import { UnsupportedFieldAnalysis, FieldPathUsageAnalysis, makeUnsupportedResult } from './FieldAnalysis'
 import {
-    UnsupportedFieldAnalysis,
-    FieldPathUsageAnalysis,
     VersionId,
     SubstFrame,
     pushSubstFrame,
@@ -32,17 +31,16 @@ import {
     rangeSpanSize,
     VersionPathStack,
     VersionGraph,
-    RecursiveVisit,
-    makeUnsupportedResult
+    RecursiveVisit
 } from './FieldVersionGraph'
+import { FindFieldPathUsagesOptions } from './FieldWorkspace'
 import {
-    FindFieldPathUsagesOptions,
     FieldGraphOutcome,
     fieldAnalysis,
     sameCursorRange,
     findSyntaxIssueResult,
     validateSelectedFieldCursor
-} from './FieldEvalState'
+} from './FieldQuery'
 
 /** Exclude an access only when each origin is independent or already covered by the query. */
 export function canExcludeUnlinkedAccess (

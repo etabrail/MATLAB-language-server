@@ -1,58 +1,38 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { CancellationToken, Position } from 'vscode-languageserver'
-import Logger from '../logging/Logger'
-import { SymbolSourceRecord } from './CommittedSource'
-import { FieldCandidates } from './FieldCandidates'
-import { FieldCoverageResult, WorkspaceCoverage } from './FieldCoverage'
 import { FieldCallAnalysis } from './FieldCallAnalysis'
 import {
     BoundScopeFieldIR,
-    collectVarMentionsInStmts,
     collectWrittenVarsInStmts,
     FieldExpr,
     FieldStmt,
-    FileFieldPathIR,
-    findSafeLoopKeyAlias,
     isTrackableLocalVar,
     KeyLiteralItem,
     parseStaticRowStringArrayLiterals,
+    collectVarMentionsInStmts,
+    findSafeLoopKeyAlias,
     SuffixVarMentionIndex
 } from './FieldPathExtractor'
 import { FieldBlockExecutionResult, LogicalOutcome } from './FieldControlFlow'
 import {
+    isEmptyNumericLiteralExpr,
     analyzeForLoopIteration,
     executeFieldLoop,
-    isEmptyNumericLiteralExpr,
     LoopExecutionResult,
     LoopKeySubstitution
 } from './FieldLoopExecution'
-import { ClassNameResolutionDeps, resolveStaticReceiverClass } from './StaticReceiverTypeResolver'
-import { ScopedVisitContext } from './MatlabSourceRecovery'
-import { isPositionWithinRange } from '../utils/PositionUtils'
 import {
-    UnsupportedFieldAnalysis,
-    FieldAnalysis,
-    StructShapeSiteMode,
-    FieldPathEngineDependencies,
     VersionId,
     VersionSet,
     PathScope,
     RecordedAccessVisit,
-    RecordedAccess,
-    RecordedCursorSite,
-    RecordedStructCursorSite,
-    UnlinkedAccessRecord,
     MAX_SCOPE_UNROLL_STEPS,
     MAX_WORKSPACE_UNROLL_STEPS,
-    MAX_SCOPE_LOOP_ITERS,
-    pathToKey,
     isPathPrefix,
     unionSets,
-    setsEqual,
     VersionGraph,
-    RecordedFieldCursor,
-    makeUnsupportedResult
+    MAX_SCOPE_LOOP_ITERS,
+    setsEqual
 } from './FieldVersionGraph'
 
 // ============================================================================
@@ -1452,204 +1432,6 @@ export class ScopeExecutionState {
     }
 }
 
-export interface WorkspaceFieldSolveOptions extends WorkspaceCoverage {
-    readonly eligibleKeys: ReadonlySet<string>
-    readonly deps: FieldPathEngineDependencies
-    readonly cancellationToken?: CancellationToken
-    readonly eagerInstantiateNodeLimit?: number
-    readonly maxWorkspaceGraphNodes?: number
-}
-
-export interface CachedWorkspaceFieldSolve {
-    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
-    readonly fileIRs: ReadonlyMap<string, FileFieldPathIR>
-    readonly graph: VersionGraph
-    readonly recordedAccesses: readonly RecordedAccess[]
-    readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
-    readonly workspaceCandidates: FieldCandidates
-    readonly unspecializedLocalHelperScopes: ReadonlySet<string>
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
-    readonly cursorsByFileKey: ReadonlyMap<string, {
-        readonly usage: readonly RecordedCursorSite[]
-        readonly shape: readonly RecordedStructCursorSite[]
-    }>
-    readonly cursorMapTruncated: boolean
-    readonly hadResolverErrors: boolean
-    readonly budgetExceededReason?: string
-}
-
-export interface FindFieldPathUsagesOptions extends WorkspaceFieldSolveOptions {
-    readonly targetUri: string
-    readonly position: Position
-    readonly cachedSolve?: CachedWorkspaceFieldSolve
-}
-
-export interface DescribeStructShapeOptions extends FindFieldPathUsagesOptions {
-    readonly maxDepth: number
-    readonly siteMode: StructShapeSiteMode
-}
-
-const MAX_CACHED_WORKSPACE_CURSORS = 200_000
-
-/**
- * Collects recorded field/struct cursors for a solver pass.
- *
- * When `dedup` is true (whole-workspace cache mode), entries sharing an exact cursor identity
- * merge their version sets in place so repeated helper specializations and unrolled loops never
- * inflate cursor storage or trigger spurious cache truncation.
- */
-export class CursorCollector {
-    private readonly list: RecordedFieldCursor[] = []
-    private readonly usageByKey = new Map<string, { readonly site: RecordedCursorSite, readonly versions: Set<VersionId> }>()
-    private readonly shapeByKey = new Map<string, { readonly site: RecordedStructCursorSite, readonly versions: Set<VersionId> }>()
-    private readonly paramKeysByScopeAndVar = new Map<string, Set<string>>()
-    private _truncated = false
-
-    constructor (private readonly dedup: boolean) {}
-
-    get truncated (): boolean {
-        return this._truncated
-    }
-
-    push (item: RecordedFieldCursor): void {
-        if (!this.dedup) {
-            this.list.push(item)
-            return
-        }
-        if ('path' in item) {
-            const r = item.range
-            const key = `${item.scopeKey}\0${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}\0${item.cursorKind}\0${item.rootVarName}\0${pathToKey(item.basePath ?? [])}\0${pathToKey(item.path)}\0${item.unsupportedReason ?? ''}`
-            const existing = this.usageByKey.get(key)
-            if (existing != null) {
-                for (const v of item.versions) existing.versions.add(v)
-                return
-            }
-            if (this.usageByKey.size + this.shapeByKey.size >= MAX_CACHED_WORKSPACE_CURSORS) {
-                this._truncated = true
-                return
-            }
-            const versions = new Set(item.versions)
-            this.usageByKey.set(key, { site: { ...item, versions }, versions })
-            return
-        }
-        const r = item.range
-        const key = `${item.scopeKey}\0${r.start.line}:${r.start.character}-${r.end.line}:${r.end.character}\0${item.cursorKind}\0${item.rootVarName}\0${pathToKey(item.prefixPath)}\0${item.unsupportedReason ?? ''}`
-        const effVersions = item.guardedValues ?? item.versions
-        const existing = this.shapeByKey.get(key)
-        if (existing != null) {
-            for (const v of effVersions) existing.versions.add(v)
-            return
-        }
-        if (this.usageByKey.size + this.shapeByKey.size >= MAX_CACHED_WORKSPACE_CURSORS) {
-            this._truncated = true
-            return
-        }
-        const versions = new Set(effVersions)
-        const site: RecordedStructCursorSite = {
-            range: item.range,
-            rootVarName: item.rootVarName,
-            prefixPath: item.prefixPath,
-            enclosingScope: item.enclosingScope,
-            scopeKey: item.scopeKey,
-            cursorKind: item.cursorKind,
-            versions,
-            ...(item.unsupportedReason != null ? { unsupportedReason: item.unsupportedReason } : {})
-        }
-        this.shapeByKey.set(key, { site, versions })
-        if (item.cursorKind === 'param') {
-            const mapKey = `${item.scopeKey}\0${item.rootVarName}`
-            let keys = this.paramKeysByScopeAndVar.get(mapKey)
-            if (keys == null) {
-                keys = new Set<string>()
-                this.paramKeysByScopeAndVar.set(mapKey, keys)
-            }
-            keys.add(key)
-        }
-    }
-
-    rebindParam (scopeKey: string, rootVarName: string, versions: VersionSet): void {
-        if (!this.dedup) {
-            for (let ci = 0; ci < this.list.length; ci++) {
-                const c = this.list[ci]
-                if (c.cursorKind === 'param' && c.rootVarName === rootVarName && c.scopeKey === scopeKey) {
-                    this.list[ci] = { ...c, versions }
-                }
-            }
-            return
-        }
-        const keys = this.paramKeysByScopeAndVar.get(`${scopeKey}\0${rootVarName}`)
-        if (keys == null) return
-        for (const key of keys) {
-            const existing = this.shapeByKey.get(key)
-            if (existing != null) {
-                const nextVersions = new Set(versions)
-                this.shapeByKey.set(key, { site: { ...existing.site, versions: nextVersions }, versions: nextVersions })
-            }
-        }
-    }
-
-    toArray (): RecordedFieldCursor[] {
-        if (!this.dedup) {
-            return this.list
-        }
-        const out: RecordedFieldCursor[] = []
-        for (const entry of this.usageByKey.values()) out.push(entry.site)
-        for (const entry of this.shapeByKey.values()) out.push(entry.site)
-        return out
-    }
-}
-
-interface WorkspaceFieldGraphBuildResult<C extends RecordedFieldCursor> {
-    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
-    readonly targetIR: FileFieldPathIR
-    readonly graph: VersionGraph
-    readonly recordedAccesses: readonly RecordedAccess[]
-    readonly matchingCursors: C[]
-    readonly unlinkedAccesses: readonly UnlinkedAccessRecord[]
-    readonly workspaceCandidates: FieldCandidates
-    readonly unspecializedLocalHelperScopes: ReadonlySet<string>
-}
-
-export type FieldGraphOutcome<C extends RecordedFieldCursor> = Pick<FindFieldPathUsagesOptions, 'failedFiles' | 'skippedFiles'> & (
-    | { readonly ok: true, readonly data: WorkspaceFieldGraphBuildResult<C> }
-    | { readonly ok: false, readonly reason: string }
-)
-
-export type FieldCursorRequest =
-    | { readonly kind: 'usage' | 'shape', readonly position: Position }
-    | { readonly kind: 'all' }
-
-/** Preserve the committed revisions of this attempt until its selected sites can be encoded. */
-export function fieldAnalysis<D> (
-    workspace: Extract<FieldGraphOutcome<RecordedFieldCursor>, { ok: true }>,
-    selected: RecordedCursorSite | RecordedStructCursorSite,
-    origins: ReadonlySet<string>,
-    candidates: FieldCandidates,
-    coverage: FieldCoverageResult<D>
-): FieldAnalysis<D> {
-    const { data, failedFiles, skippedFiles } = workspace
-    if (candidates.size > 0) {
-        Logger.log(`Field candidate counts ${JSON.stringify(candidates.breakdown())}`)
-    }
-    return {
-        outcome: 'analyzed',
-        ...coverage,
-        query: {
-            uri: data.targetIR.uri,
-            range: selected.range,
-            rootVariable: selected.rootVarName,
-            segments: 'path' in selected ? [...(selected.basePath ?? []), ...selected.path] : selected.prefixPath,
-            enclosingScope: selected.enclosingScope,
-            origins: Array.from(origins).sort()
-        },
-        sourcesByUri: data.sourcesByUri,
-        unresolvedCandidates: candidates.examples(),
-        failedFiles,
-        skippedFiles
-    }
-}
-
 function isProvablyScalarLogical (
     expr: FieldExpr,
     keySubst: ReadonlyMap<string, KeyLiteralItem> | null
@@ -1707,113 +1489,4 @@ export function collectEnforcingIsfieldNodes (
             out.add(condExpr)
         }
     }
-}
-
-async function checkNonStructClassReceiver (
-    rootVarName: string,
-    scopeKey: string,
-    targetIR: FileFieldPathIR,
-    deps: FieldPathEngineDependencies
-): Promise<string | null> {
-    if (rootVarName === '<struct>' || rootVarName === '<expr>') {
-        return null
-    }
-    const ownedScopeContexts: ScopedVisitContext[] = targetIR.scopes.map(s => ({
-        scope: s.scope,
-        scopeKey: s.scopeKey,
-        importTable: s.importTable,
-        parentFunctionScopes: s.parentFunctionScopes,
-        parentImportTables: s.parentFunctionScopes.map(
-            pFn => targetIR.scopes.find(ts => ts.scope === pFn)?.importTable ?? s.importTable
-        )
-    }))
-    const curCtx = ownedScopeContexts.find(c => c.scopeKey === scopeKey)
-    if (curCtx == null) {
-        return null
-    }
-    const classDeps: ClassNameResolutionDeps = {
-        fileInfoIndex: deps.fileInfoIndex,
-        pathResolver: deps.pathResolver,
-        externalMetadataProvider: deps.externalMetadataProvider,
-        pathEpoch: deps.pathEpoch,
-        isUriInWorkspace: deps.isUriInWorkspace,
-        requireSingleParamForSelfReceiver: true
-    }
-    const receiverClass = await resolveStaticReceiverClass(
-        rootVarName,
-        curCtx,
-        targetIR.codeInfo,
-        targetIR.uri,
-        targetIR.sourceIndex,
-        ownedScopeContexts,
-        classDeps
-    )
-    if (
-        (receiverClass.kind === 'workspace_class' || receiverClass.kind === 'external_class' || receiverClass.kind === 'primitive_type') &&
-        receiverClass.qualifiedName.toLowerCase() !== 'struct'
-    ) {
-        return receiverClass.qualifiedName
-    }
-    return null
-}
-
-export function sameCursorRange (a: RecordedFieldCursor, b: RecordedFieldCursor): boolean {
-    return a.scopeKey === b.scopeKey &&
-        a.range.start.line === b.range.start.line &&
-        a.range.start.character === b.range.start.character &&
-        a.range.end.line === b.range.end.line &&
-        a.range.end.character === b.range.end.character
-}
-
-export function findSyntaxIssueResult (
-    built: Extract<FieldGraphOutcome<RecordedFieldCursor>, { ok: true }>,
-    position: Position
-): UnsupportedFieldAnalysis | null {
-    for (const issue of built.data.targetIR.syntaxIssues) {
-        if (isPositionWithinRange(position, issue.range)) {
-            return makeUnsupportedResult(
-                `Target expression failed syntax recovery (${issue.reason}).`,
-                built.failedFiles,
-                built.skippedFiles
-            )
-        }
-    }
-    return null
-}
-
-export async function validateSelectedFieldCursor (
-    selected: RecordedFieldCursor,
-    built: Extract<FieldGraphOutcome<RecordedFieldCursor>, { ok: true }>,
-    deps: FieldPathEngineDependencies,
-    messages: {
-        readonly defaultUnsupportedReason: string
-        readonly nonStructMessage: (className: string) => string
-    }
-): Promise<UnsupportedFieldAnalysis | null> {
-    if (selected.cursorKind === 'unsupported') {
-        return makeUnsupportedResult(
-            selected.unsupportedReason ?? messages.defaultUnsupportedReason,
-            built.failedFiles,
-            built.skippedFiles
-        )
-    }
-    // Struct-literal keys (including call-site `Name=Value` argument keys) are struct field names,
-    // not receiver variable lookups in the caller scope.
-    if (selected.cursorKind === 'struct_key') {
-        return null
-    }
-    const nonStructClass = await checkNonStructClassReceiver(
-        selected.rootVarName,
-        selected.scopeKey,
-        built.data.targetIR,
-        deps
-    )
-    if (nonStructClass != null) {
-        return makeUnsupportedResult(
-            messages.nonStructMessage(nonStructClass),
-            built.failedFiles,
-            built.skippedFiles
-        )
-    }
-    return null
 }

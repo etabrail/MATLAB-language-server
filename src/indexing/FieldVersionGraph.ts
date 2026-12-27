@@ -1,103 +1,12 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import { Range } from 'vscode-languageserver'
-import { SymbolSourceRecord } from './CommittedSource'
-import {
-    FieldPathUnresolvedCandidate,
-    FieldPathUnresolvedKind,
-    UsageDimension
-} from './FieldCandidates'
-import { FieldCoverageResult, ShapeDimension } from './FieldCoverage'
-import { CellEntries } from './FieldCellKeys'
-import { FieldOccurrence, FieldPathOccurrence } from './FieldOccurrences'
-import FileInfoIndex from './FileInfoIndex'
-import { ExternalClassMetadataProvider } from './ClassHierarchyIndex'
-import PathResolver from '../providers/navigation/PathResolver'
+import { FieldPathOccurrence } from './FieldOccurrences'
 import { BoundScopeFieldIR, FieldExpr } from './FieldPathExtractor'
 import { FieldStaticValue } from './FieldControlFlow'
 import { CooperativeCancellation, GraphNodeBudgetExceededError } from './FieldCancellation'
-
-// ============================================================================
-// Public Response & Engine Types
-// ============================================================================
-
-export interface UnsupportedFieldAnalysis {
-    readonly outcome: 'unsupported'
-    readonly reason: string
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
-}
-
-export interface SelectedField {
-    readonly uri: string
-    readonly range: Range
-    readonly rootVariable: string
-    readonly segments: readonly string[]
-    readonly enclosingScope: string
-    readonly origins: readonly string[]
-}
-
-export interface FieldAnalysis<D> extends FieldCoverageResult<D> {
-    readonly outcome: 'analyzed'
-    readonly query: SelectedField
-    readonly sourcesByUri: ReadonlyMap<string, SymbolSourceRecord>
-    readonly unresolvedCandidates: readonly FieldPathUnresolvedCandidate[]
-    readonly failedFiles: readonly string[]
-    readonly skippedFiles: readonly string[]
-}
-
-export interface FieldPathUsageAnalysis extends FieldAnalysis<UsageDimension> {
-    readonly producers: readonly FieldPathOccurrence[]
-    readonly readers: readonly FieldPathOccurrence[]
-    readonly existenceChecks: readonly FieldPathOccurrence[]
-}
-
-export type StructFieldPresence = 'always' | 'conditional' | 'never'
-export type StructFieldConsumption = 'required' | 'optional' | 'never'
-
-export interface ShapeCounts {
-    uri: string
-    producers: number
-    readers: number
-    existenceChecks: number
-}
-
-export type FieldSourceCounts = Readonly<ShapeCounts>
-
-export type StructShapeSiteMode = 'sampled' | 'counts'
-
-export interface StructShapeSites<TSite> {
-    readonly producers: readonly TSite[]
-    readonly readers: readonly TSite[]
-    readonly existenceChecks: readonly TSite[]
-}
-
-export type StructShapeFieldNode<TSites, TCounts> = TSites & {
-    readonly produced: StructFieldPresence
-    readonly consumed: StructFieldConsumption
-    readonly hasExistenceCheck: boolean
-    readonly status: 'complete' | 'partial'
-    readonly truncatedByDepth?: boolean
-    readonly omittedBySource?: readonly TCounts[]
-    readonly children: Readonly<Record<string, StructShapeFieldNode<TSites, TCounts>>>
-}
-
-export type AnalyzedShapeNode = StructShapeFieldNode<StructShapeSites<FieldOccurrence>, FieldSourceCounts>
-
-export interface StructShapeAnalysis extends FieldAnalysis<ShapeDimension> {
-    readonly maxDepth: number
-    readonly siteMode: StructShapeSiteMode
-    readonly truncatedByDepth: boolean
-    readonly fields: Readonly<Record<string, AnalyzedShapeNode>>
-}
-
-export interface FieldPathEngineDependencies {
-    readonly fileInfoIndex: FileInfoIndex
-    readonly pathResolver: PathResolver
-    readonly externalMetadataProvider?: ExternalClassMetadataProvider
-    readonly pathEpoch: number
-    readonly isUriInWorkspace: (uri: string) => boolean
-}
+import { FieldPathUnresolvedKind } from './FieldCandidates'
+import { CellEntries } from './FieldCellKeys'
 
 // ============================================================================
 // Internal Directed Value-Version Graph
@@ -3246,12 +3155,4 @@ export type RecordedFieldCursor = RecordedCursorSite | RecordedStructCursorSite
 export interface RecursiveVisit {
     readonly read: Range
     readonly names: Range
-}
-
-export function makeUnsupportedResult (
-    reason: string,
-    failedFiles: readonly string[] = [],
-    skippedFiles: readonly string[] = []
-): UnsupportedFieldAnalysis {
-    return { outcome: 'unsupported', reason, failedFiles, skippedFiles }
 }

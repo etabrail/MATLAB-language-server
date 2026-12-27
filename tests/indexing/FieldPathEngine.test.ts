@@ -8637,6 +8637,33 @@ describe('FieldPathEngine logical reachability and loop evidence', () => {
         assert.ok(usageRes.reason.includes('graph node budget'))
     })
 
+    it('keeps same-position field queries in different files independent across a cached solve', async () => {
+        const ws = makeWorkspace()
+        const left = 'function y = left()\ns.a = 1;\ny = s.a;\nend'
+        const right = 'function y = right()\ns.b = 2;\ny = s.b;\nend'
+        const leftUri = ws.addFile('/repo/left.m', left)
+        const rightUri = ws.addFile('/repo/right.m', right)
+        const cachedSolve = await ws.buildCache()
+        const options = {
+            eligibleKeys: ws.eligibleKeys,
+            failedFiles: [],
+            skippedFiles: [],
+            workspaceDiscoveryIncomplete: false,
+            missingReleaseEnv: false,
+            deps: ws.deps,
+            cachedSolve
+        }
+
+        for (const targetUri of [leftUri, rightUri, leftUri]) {
+            const field = Position.create(2, 6)
+            const root = Position.create(2, 4)
+            const usage = await findFieldPathUsages({ ...options, targetUri, position: field })
+            const shape = await describeStructShape({ ...options, targetUri, position: root, maxDepth: 4, siteMode: 'sampled' })
+            assert.deepStrictEqual(usage, await ws.query(targetUri, field))
+            assert.deepStrictEqual(shape, await ws.queryShape(targetUri, root))
+        }
+    })
+
     it('reuses one cached workspace graph across alternating depths and site modes with fresh shape projections', async () => {
         const leafArgs = Array.from({ length: 31 }, (_, i) => `'f${i}', ${i}`).join(', ')
         const groupArgs = [

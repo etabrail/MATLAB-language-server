@@ -2,13 +2,13 @@
 
 import { isValidMatlabFieldName } from './FieldPathExtractor'
 import type { FieldOccurrence, KeyedFieldOccurrence } from './FieldOccurrences'
-import type {
+import {
     AnalyzedShapeNode,
     ShapeCounts,
     StructFieldConsumption,
     StructFieldPresence,
     StructShapeSiteMode
-} from './FieldVersionGraph'
+} from './FieldAnalysis'
 
 export const MAX_RETURNED_SHAPE_FIELDS = 1024
 
