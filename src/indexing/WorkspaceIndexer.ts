@@ -1556,7 +1556,8 @@ export default class WorkspaceIndexer {
                 const result = await this.indexer.indexFolders(folderUris, {
                     ignoreMatcher,
                     isRunActive: () => !barrierToken.cancelled && this.epoch === runEpoch,
-                    reuseUnchangedClosedFiles: !this.needsFullReparse
+                    reuseUnchangedClosedFiles: !this.needsFullReparse,
+                    indexCacheFolder: config.indexCacheFolder
                 })
 
                 if (barrierToken.cancelled) {

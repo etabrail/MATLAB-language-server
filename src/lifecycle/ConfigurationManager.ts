@@ -41,6 +41,8 @@ export interface Settings {
     telemetry: boolean
     maxFileSizeForAnalysis: number
     workspaceIndexTimeoutMs?: number
+    /** The folder which keeps the parsed code of the workspace between sessions; it is not kept if this is not set. */
+    indexCacheFolder?: string
     signIn: boolean
     prewarmGraphics: boolean
     defaultEditor: boolean
@@ -58,6 +60,7 @@ const DEFAULT_SETTINGS: Settings = {
     telemetry: true,
     maxFileSizeForAnalysis: 0,
     workspaceIndexTimeoutMs: DEFAULT_WORKSPACE_INDEX_TIMEOUT_MS,
+    indexCacheFolder: undefined,
     signIn: false,
     prewarmGraphics: true,
     defaultEditor: true
@@ -134,6 +137,7 @@ export class ConfigurationManager {
             telemetry: DEFAULT_SETTINGS.telemetry,
             maxFileSizeForAnalysis: DEFAULT_SETTINGS.maxFileSizeForAnalysis,
             workspaceIndexTimeoutMs: DEFAULT_SETTINGS.workspaceIndexTimeoutMs,
+            indexCacheFolder: DEFAULT_SETTINGS.indexCacheFolder,
             signIn: DEFAULT_SETTINGS.signIn,
             prewarmGraphics: DEFAULT_SETTINGS.prewarmGraphics,
             defaultEditor: DEFAULT_SETTINGS.defaultEditor
@@ -236,6 +240,7 @@ export class ConfigurationManager {
         }
         rebuilt.ignoredPaths = normalizeIgnoredPaths(config.ignoredPaths)
         rebuilt.ignoredPathsBaseUri = normalizeOptionalString(config.ignoredPathsBaseUri)
+        rebuilt.indexCacheFolder = normalizeOptionalString(config.indexCacheFolder)
         rebuilt.workspaceIndexTimeoutMs = normalizeWorkspaceIndexTimeoutMs(config.workspaceIndexTimeoutMs)
 
         this.settings = rebuilt

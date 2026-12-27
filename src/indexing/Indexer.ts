@@ -3,8 +3,10 @@
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import * as crypto from 'crypto'
 import * as fs from 'fs/promises'
+import * as path from 'path'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo, IndexWriteToken } from './FileInfoIndex'
+import ParseResultStore, { computeParserId } from './ParseResultStore'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MVM from '../mvm/impl/MVM'
 import Logger from '../logging/Logger'
@@ -66,10 +68,14 @@ export interface IndexFilesOptions {
     isRunActive?: () => boolean
     batchSize?: number
     reuseUnchangedClosedFiles?: boolean
+    /** Supplies stored results for files which did not change and receives the results of all others. */
+    parseResults?: ParseResultStore
 }
 
-export interface IndexFoldersOptions extends IndexFilesOptions {
+export interface IndexFoldersOptions extends Omit<IndexFilesOptions, 'parseResults'> {
     ignoreMatcher?: WorkspaceIgnoreMatcher
+    /** The folder which keeps the parse results between sessions. */
+    indexCacheFolder?: string
 }
 
 /**
@@ -221,7 +227,8 @@ export default class Indexer {
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
         private readonly mvm: MVM,
-        private readonly fileInfoIndex: FileInfoIndex
+        private readonly fileInfoIndex: FileInfoIndex,
+        private readonly matlabCodeFolder = path.resolve(__dirname, '..', 'matlab')
     ) {}
 
     /**
@@ -418,19 +425,31 @@ export default class Indexer {
                 continue
             }
 
+            const resultByKey = new Map<string, RawBatchFileParseResult>()
+            if (options.parseResults != null) {
+                for (const { file } of closedTargets) {
+                    const stored = await this.findStoredResult(file.fsPath, options.parseResults)
+                    if (stored != null) {
+                        resultByKey.set(file.canonicalKey, stored)
+                    }
+                }
+            }
+            const targetsToParse = closedTargets.filter(t => !resultByKey.has(t.file.canonicalKey))
             const mdaFilePaths = {
                 mwtype: 'string',
-                mwsize: [1, closedTargets.length],
-                mwdata: closedTargets.map(t => t.file.fsPath)
+                mwsize: [1, targetsToParse.length],
+                mwdata: targetsToParse.map(t => t.file.fsPath)
             }
 
             let rawResponse: { result?: unknown[], error?: { msg?: unknown } } | null | undefined
             try {
-                rawResponse = await this.mvm.feval(
-                    'matlabls.handlers.indexing.parseInfoFromFiles',
-                    1,
-                    [mdaFilePaths, analysisLimit]
-                )
+                rawResponse = targetsToParse.length === 0
+                    ? { result: [] }
+                    : await this.mvm.feval(
+                        'matlabls.handlers.indexing.parseInfoFromFiles',
+                        1,
+                        [mdaFilePaths, analysisLimit]
+                    )
             } catch (err) {
                 const fatalError = `Error caught while indexing file batch: ${String(err)}`
                 Logger.error(fatalError)
@@ -471,7 +490,6 @@ export default class Indexer {
                 ? parsedPayload
                 : (parsedPayload != null ? [parsedPayload] : [])
 
-            const resultByKey = new Map<string, RawBatchFileParseResult>()
             for (const item of batchResults) {
                 if (item != null && typeof item.filePath === 'string') {
                     resultByKey.set(canonicalFileKey(item.filePath), item)
@@ -515,6 +533,14 @@ export default class Indexer {
                     )
                     if (committed != null) {
                         indexedFiles.push(file.uri)
+                        if (targetsToParse.some(t => t.file === file)) {
+                            await options.parseResults?.add({
+                                filePath: file.fsPath,
+                                codeData: item.codeData,
+                                normalizedSource: item.normalizedSource,
+                                rawByteSha256: item.rawByteSha256
+                            })
+                        }
                     } else {
                         // Distinguish malformed schema failure from stale generation rejection
                         const currentEntry = this.fileInfoIndex.getEntry(file.uri)
@@ -589,7 +615,9 @@ export default class Indexer {
             }
         }
 
-        const batchResult = await this.indexFiles(files, options)
+        const parseResults = options.indexCacheFolder != null ? this.createParseResultStore(options.indexCacheFolder) : undefined
+        const batchResult = await this.indexFiles(files, { ...options, parseResults })
+        await parseResults?.save(discoveredFileKeys)
         const finalStatus = batchResult.status === 'complete' && discoveryErrors.length > 0
             ? 'partial'
             : batchResult.status
@@ -600,6 +628,28 @@ export default class Indexer {
             discoveredFileKeys,
             discoveryErrors
         }
+    }
+
+    private createParseResultStore (folder: string): ParseResultStore {
+        return new ParseResultStore(folder, async () => {
+            const { maxFileSizeForAnalysis } = await ConfigurationManager.getConfiguration()
+            const response = await this.mvm.feval('version', 1, [])
+            if (response == null || 'error' in response) {
+                throw new Error('MATLAB did not return its version.')
+            }
+            return await computeParserId(this.matlabCodeFolder, String(parse(response.result[0])), maxFileSizeForAnalysis)
+        })
+    }
+
+    private async findStoredResult (fsPath: string, parseResults: ParseResultStore): Promise<RawBatchFileParseResult | undefined> {
+        let content: Buffer
+        try {
+            content = await fs.readFile(fsPath)
+        } catch {
+            return undefined
+        }
+        const result = await parseResults.find(fsPath, computeRawByteSha256(content))
+        return result != null ? { ...result, status: 'ok' } : undefined
     }
 
     /**

@@ -172,6 +172,122 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(mockMvm.feval.callCount, 0)
     })
 
+    describe('with a cache folder', () => {
+        let root: string
+        let cacheFile: string
+        let matlabVersion: string
+
+        const sourceOf = (name: string, comment = ''): string => `function ${name}()\nend\n${comment}`
+
+        /** Indexes the workspace as a new session and returns the names of the files which MATLAB parsed. */
+        async function indexInNewSession (): Promise<string[]> {
+            const parsedFiles: string[] = []
+            mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {
+                if (fn === 'version') return { result: [matlabVersion] }
+                assert.strictEqual(fn, 'matlabls.handlers.indexing.parseInfoFromFiles')
+                const paths: string[] = args[0].mwdata
+                parsedFiles.push(...paths.map(p => path.basename(p, '.m')))
+                return {
+                    result: [makeMdaCell(await Promise.all(paths.map(async p => {
+                        const source = await fs.readFile(p, 'utf8')
+                        return {
+                            filePath: p,
+                            status: 'ok',
+                            codeData: createRawCodeInfo(path.basename(p, '.m')),
+                            normalizedSource: source,
+                            rawByteSha256: computeRawByteSha256(source)
+                        }
+                    })))]
+                }
+            })
+            fileInfoIndex = new FileInfoIndex()
+            const matlabCodeFolder = path.resolve(__dirname, '..', '..', 'matlab')
+            indexer = new Indexer(lifecycleManager, mockMvm, fileInfoIndex, matlabCodeFolder)
+            workspaceIndexer = new WorkspaceIndexer(indexer, fileInfoIndex)
+            workspaceIndexer.setupCallbacks()
+            const state = await workspaceIndexer.ensureWorkspaceIndexed()
+            assert.strictEqual(state.state, 'complete')
+            return parsedFiles.sort()
+        }
+
+        beforeEach(async () => {
+            root = await createTempWorkspace()
+            matlabVersion = '26.2.0.1 (R2026b)'
+            workspaceFolders = [{ uri: URI.file(root).toString(), name: 'root' }]
+            currentSettings = createSettings({ indexCacheFolder: path.join(root, 'cache', 'matlab') })
+            cacheFile = path.join(root, 'cache', 'matlab', 'parse_results.cache')
+            for (const name of ['a', 'b', 'c']) {
+                await writeTextFile(path.join(root, `${name}.m`), sourceOf(name))
+            }
+            assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+        })
+
+        it('parses only new and changed files in a later session', async () => {
+            const getEntry = (name: string): any => fileInfoIndex.getEntry(URI.file(path.join(root, `${name}.m`)).toString())
+            const { rawCodeInfo, normalizedSourceText, rawByteSha256 } = getEntry('a')
+            assert.deepStrictEqual(await indexInNewSession(), [])
+            const reused = getEntry('a')
+            assert.deepStrictEqual(
+                [reused.rawCodeInfo, reused.normalizedSourceText, reused.rawByteSha256], [rawCodeInfo, normalizedSourceText, rawByteSha256]
+            )
+
+            // change one file without changing its size or modification time
+            const changedPath = path.join(root, 'b.m')
+            const { atime, mtime } = await fs.stat(changedPath)
+            await fs.writeFile(changedPath, sourceOf('b').replace('()', '( '))
+            await fs.utimes(changedPath, atime, mtime)
+            await writeTextFile(path.join(root, 'd.m'), sourceOf('d'))
+            await fs.rm(path.join(root, 'c.m'))
+            assert.deepStrictEqual(await indexInNewSession(), ['b', 'd'])
+            assert.strictEqual(getEntry('b').normalizedSourceText, sourceOf('b').replace('()', '( '))
+            assert.strictEqual(getEntry('c'), undefined)
+
+            // the results of the deleted file are gone
+            await writeTextFile(path.join(root, 'c.m'), sourceOf('c'))
+            assert.deepStrictEqual(await indexInNewSession(), ['c'])
+        })
+
+        it('parses a file again if its path changes', async () => {
+            await fs.mkdir(path.join(root, '+pkg'))
+            await fs.rename(path.join(root, 'a.m'), path.join(root, '+pkg', 'a.m'))
+            assert.deepStrictEqual(await indexInNewSession(), ['a'])
+        })
+
+        it('parses all files again with another MATLAB version or size limit', async () => {
+            matlabVersion = '26.2.0.2 (R2026b) Update 1'
+            assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+            currentSettings = { ...currentSettings, maxFileSizeForAnalysis: 1000 }
+            assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+            assert.deepStrictEqual(await indexInNewSession(), [])
+        })
+
+        for (const { damage, change } of [
+            { damage: 'truncated', change: (text: string) => text.slice(0, text.length / 2) },
+            { damage: 'altered', change: (text: string) => text.replace('"isPublic":true', '"isPublic":false') },
+            { damage: 'empty', change: () => '' }
+        ]) {
+            it(`parses all files again if the stored results are ${damage}`, async () => {
+                const text = await fs.readFile(cacheFile, 'utf8')
+                assert.notStrictEqual(change(text), text)
+                await fs.writeFile(cacheFile, change(text))
+                assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+                assert.deepStrictEqual(await indexInNewSession(), [])
+            })
+        }
+
+        it('indexes the workspace if the results cannot be stored', async () => {
+            currentSettings = createSettings({ indexCacheFolder: path.join(root, 'a.m') })
+            assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+        })
+
+        it('stores nothing without a cache folder', async () => {
+            currentSettings = createSettings()
+            await fs.rm(cacheFile)
+            assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+            assert.deepStrictEqual(await fs.readdir(path.dirname(cacheFile)), [])
+        })
+    })
+
     it('deduplicates overlapping workspace folders and applies always-ignored + ordered ignoredPaths with negations', async () => {
         const root = await createTempWorkspace()
         const srcDir = path.join(root, 'matlab', 'src')
