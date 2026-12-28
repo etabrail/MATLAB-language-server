@@ -1455,7 +1455,7 @@ export async function verifyAndScanEntries (
         // Public function identifiers and exact imports spell the terminal name.
         // Ambiguous imports can affect any target, even without that spelling.
         if (target.kind === 'public_function' && !prep.hasAmbiguousImports &&
-            prep.sourceIndex != null && !prep.sourceIndex.text.includes(target.name)) continue
+            prep.text != null && !prep.text.includes(target.name)) continue
 
         const { candidates, unresolved } = await collectCandidatesForFile(
             prep,

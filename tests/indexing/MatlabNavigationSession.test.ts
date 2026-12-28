@@ -1413,6 +1413,56 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
     })
 
+    it('finds callers in previously unmatched files when the reference target changes', async () => {
+        const h = createHarness()
+        const first = toCanonicalFileUri('file:///ws/first.m')
+        const second = toCanonicalFileUri('file:///ws/second.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        const script = toCanonicalFileUri('file:///ws/demo.m')
+        const local = toCanonicalFileUri('file:///ws/local.m')
+        h.seedClosed(first, 'function first()\nend\n')
+        h.seedClosed(second, 'function second()\nend\n')
+        h.seedClosed(caller, 'function caller()\n    first();\nend\n')
+        h.seedClosed(script, '% script\nsecond();\nsecond();\n')
+        h.seedClosed(local, 'function local()\n    second();\nend\nfunction second()\nend\n')
+        h.pathMap.set('first', first)
+        h.pathMap.set('second', second)
+
+        const sites = async (uri: string) => {
+            const result = await h.session.resolveReferences({
+                target: { kind: 'position', source: sourceFor(h, uri), position: Position.create(0, 9) },
+                includeDeclaration: false,
+                includeImports: false
+            }, h.documentManager)
+            assertCompleteNavigation(result)
+            return result.files.flatMap(file => file.sites.map(site => [file.revision.uri, site.span]))
+        }
+
+        assert.deepStrictEqual(await sites(first), [[caller, Range.create(1, 4, 1, 9)]])
+        assert.deepStrictEqual(await sites(second), [[script, Range.create(1, 0, 1, 6)], [script, Range.create(2, 0, 2, 6)]])
+    })
+
+    it('includes a new caller when an unrelated file changes during the first reference scan', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        const other = toCanonicalFileUri('file:///ws/other.m')
+        h.seedClosed(target, 'function target()\nend\n')
+        h.seedClosed(caller, 'function caller()\n    target();\nend\n')
+        h.seedClosed(other, 'function other()\nend\n')
+        h.pathMap.set('target', target)
+        h.setResolveHook((_expr, n) => {
+            if (n === 1) h.seedClosed(other, 'function other()\n    target();\nend\n')
+        })
+        const result = await h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 9) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+        assertCompleteNavigation(result)
+        assert.deepStrictEqual(result.files.flatMap(file => file.sites.map(() => file.revision.uri)).sort(), [caller, other])
+    })
+
     it('rechecks sparse callers after equal-size scope changes, edits and a new dynamic call', async () => {
         const h = createHarness()
         const target = toCanonicalFileUri('file:///ws/target.m')

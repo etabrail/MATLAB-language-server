@@ -7,6 +7,8 @@ import type { FileIndexEntry, MatlabCodeInfo } from './FileInfoIndex'
 import { collectOwnedScopes, ScopedVisitContext, SourceIndex } from './MatlabSourceRecovery'
 import {
     analyzeFileDynamicDispatch,
+    EMPTY_DISPATCH,
+    mayHaveDispatchOrImports,
     FileDynamicDispatchAnalysis,
     privateDirectoryVisits,
     scopedPathAddition,
@@ -31,6 +33,7 @@ export interface PreparedFile {
     readonly uri: string
     readonly associatedClassKey: string | undefined
     readonly codeInfo: MatlabCodeInfo
+    readonly text: string | undefined
     readonly sourceIndex: SourceIndex | null
     readonly ownedScopes: ScopedVisitContext[]
     readonly dynamic: FileDynamicDispatchAnalysis
@@ -40,12 +43,50 @@ export interface PreparedFile {
 // Path shadows, class aggregates and target-specific clears stay request-local.
 const preparedFiles = new WeakMap<MatlabCodeInfo, PreparedFile>()
 
-function cachedFile (entry: Readonly<FileIndexEntry>): PreparedFile | undefined {
-    if (entry.status !== 'ok' || entry.codeInfo == null) return
-    const cached = preparedFiles.get(entry.codeInfo)
-    return cached != null && cached.uri === entry.uri && cached.sourceIndex?.text === entry.normalizedSourceText ? cached : undefined
-}
 const NO_CLEARS: ReadonlySet<string> = new Set()
+
+// Ordinary files need line offsets and scopes only when a scan reaches them.
+class SimpleReferenceFile implements PreparedFile {
+    readonly dynamic = EMPTY_DISPATCH
+    readonly hasAmbiguousImports = false
+    readonly verifiedClears = NO_CLEARS
+    readonly restoresPath = false
+    readonly fixtureRoot = null
+    readonly scopedRoot = null
+    readonly setupRoot = null
+    readonly visits = []
+    private scopes?: ScopedVisitContext[]
+
+    constructor (
+        readonly key: string,
+        readonly uri: string,
+        readonly associatedClassKey: string | undefined,
+        readonly codeInfo: MatlabCodeInfo,
+        readonly text: string
+    ) {}
+
+    get sourceIndex (): SourceIndex {
+        return SourceIndex.forNormalizedText(this, this.text)
+    }
+
+    get ownedScopes (): ScopedVisitContext[] {
+        this.scopes ??= collectOwnedScopes(this.codeInfo, this.sourceIndex)
+        return this.scopes
+    }
+}
+
+function readyFile (key: string, entry: Readonly<FileIndexEntry>, allowDeferred: boolean): PreparedFile | undefined {
+    if (entry.status !== 'ok' || entry.codeInfo == null) return
+    const { uri, codeInfo, normalizedSourceText: text } = entry
+    const cached = preparedFiles.get(codeInfo)
+    if (cached != null && cached.uri === uri && cached.text === text) return cached
+    if (!allowDeferred || codeInfo.associatedClassInfo != null || text == null || mayHaveDispatchOrImports(text)) return
+
+    const file = new SimpleReferenceFile(key, uri, entry.associatedClassKey, codeInfo, text)
+    preparedFiles.set(codeInfo, file)
+    return file
+}
+
 const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
     'tempname', 'mkdir', 'rmfield', 'struct', 'restoredefaultpath', 'addpath', 'runtests'] as const
 const SHIPPED_PATH_BUILTIN_REL_PATHS: Readonly<Record<string, readonly string[]>> = {
@@ -126,7 +167,7 @@ export class ReferenceWorkspace {
         if (cached != null) return cached.map(key => this.files.get(key) as PreparedFile)
         const matches: PreparedFile[] = []
         for (const file of this.files.values()) {
-            if (file.hasAmbiguousImports || file.sourceIndex?.text.includes(name) !== false) matches.push(file)
+            if (file.hasAmbiguousImports || file.text?.includes(name) !== false) matches.push(file)
         }
         if (matches.length <= 64) {
             if (this.matching.size === 8) this.matching.clear()
@@ -158,7 +199,7 @@ export function needsDispatchScan ({ dynamic, codeInfo }: PreparedFile): boolean
 }
 
 type FilePreparationDependencies = Pick<CrossFileReferencesDependencies,
-'referenceWorkspace' | 'fileInfoIndex' | 'trackedView' | 'documentManager' | 'pathResolver' | 'pathSynchronizer'
+'referenceWorkspace' | 'referenceFileCache' | 'fileInfoIndex' | 'trackedView' | 'documentManager' | 'pathResolver' | 'pathSynchronizer'
 >
 
 interface PreparedReferenceFiles {
@@ -266,9 +307,17 @@ export async function prepareReferenceFiles (
         return shadowed.size > 0 ? shadowed : undefined
     }
 
-    const getEntry = (key: string): Readonly<FileIndexEntry> | undefined => deps.trackedView != null
-        ? deps.trackedView.getEntryByCanonicalKey(key)
-        : deps.fileInfoIndex.getEntryByCanonicalKey(key)
+    // The public navigation scan validates the whole index revision before returning.
+    // Keep individual dependencies for class folders and other search modes.
+    const useSnapshot = workspace != null && deps.referenceFileCache != null
+    const getEntry = (key: string): Readonly<FileIndexEntry> | undefined => {
+        if (deps.trackedView == null) return deps.fileInfoIndex.getEntryByCanonicalKey(key)
+        if (useSnapshot) {
+            const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
+            if (entry?.codeInfo?.classDefFolder == null) return entry
+        }
+        return deps.trackedView.getEntryByCanonicalKey(key)
+    }
 
     const record = (file: PreparedFile, usesPathBuiltins: boolean): void => {
         if (workspace != null) {
@@ -279,18 +328,18 @@ export async function prepareReferenceFiles (
         }
     }
 
-    // Record the warm prefix in scan order. Only the remaining files need a second visit after prefetch.
+    // Record ready files in scan order until the first file that needs full analysis.
     const remaining: string[] = []
     const requests: ExpressionRequest[] = []
     for (const key of keys) {
         const entry = getEntry(key)
-        const cached = entry == null ? undefined : cachedFile(entry)
-        if (remaining.length === 0 && cached != null) {
-            record(cached, false)
+        const ready = entry == null ? undefined : readyFile(key, entry, useSnapshot)
+        if (remaining.length === 0 && ready != null) {
+            record(ready, false)
             continue
         }
         remaining.push(key)
-        if (entry == null || cached != null) continue
+        if (entry == null || ready != null) continue
         const text = entry.normalizedSourceText ?? SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)?.text
         if (text == null) continue
         for (const expression of findMentionedPathBuiltins(text)) {
@@ -312,12 +361,14 @@ export async function prepareReferenceFiles (
         const uri = entry.uri
         const associatedClassKey = entry.associatedClassKey
         const codeInfo = entry.codeInfo
-        const cached = cachedFile(entry)
+        const cached = readyFile(key, entry, false)
         if (cached != null) {
             record(cached, false)
             continue
         }
-        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
+        const sourceIndex = !useSnapshot || entry.normalizedSourceText == null
+            ? SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
+            : SourceIndex.forNormalizedText(entry, entry.normalizedSourceText)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
         const fileFsPath = tryGetNormalizedFsPath(uri) ?? ''
         const names = sourceIndex == null ? [] : findMentionedPathBuiltins(sourceIndex.text)
@@ -381,6 +432,7 @@ export async function prepareReferenceFiles (
             uri,
             associatedClassKey,
             codeInfo,
+            text: sourceIndex?.text,
             sourceIndex,
             ownedScopes,
             dynamic

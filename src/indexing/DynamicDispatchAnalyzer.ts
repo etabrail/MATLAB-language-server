@@ -90,6 +90,15 @@ const CALLER_CAPABLE_DISPATCH_BUILTINS = new Set([
     'builtin'
 ])
 const FUNCTION_TEST_BUILTINS = new Set(['functiontests', 'localfunctions'])
+const DISPATCH_NAME = new RegExp('\\b(?:' + [
+    ...DYNAMIC_EXECUTION_BUILTINS, ...DYNAMIC_CONTROL_OR_PATH_BUILTINS, ...FUNCTION_TEST_BUILTINS, 'save'
+].join('|') + ')\\b')
+
+/** Files without any of these names have neither import events nor dynamic dispatch. */
+export function mayHaveDispatchOrImports (source: string): boolean {
+    return DISPATCH_NAME.test(source)
+}
+
 export const BUILTIN_PRIMITIVE_TYPES = new Set([
     'double',
     'single',
@@ -1609,7 +1618,7 @@ export interface FileDynamicDispatchAnalysis {
     readonly hasUnresolvedFunctionTestDispatch: boolean
 }
 
-const EMPTY_DISPATCH: FileDynamicDispatchAnalysis = {
+export const EMPTY_DISPATCH: FileDynamicDispatchAnalysis = {
     evalCalls: [],
     runCalls: [],
     pathMutations: [],

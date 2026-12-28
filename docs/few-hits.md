@@ -1,5 +1,7 @@
 # Reference searches with one to four hits
 
+See the [cold search follow-up](cold-references.md) for first requests.
+
 The [previous study](sparse-impact.md) found little improvement for
 four hits among 512 files. Here we held the result size small and
 increased the number of unrelated functions. Reusing the workspace
