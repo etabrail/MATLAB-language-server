@@ -241,15 +241,22 @@ function matchesDotComponents (
     }
 
     const numComps = dotComponents.length
-    const startLimit = anchored ? 1 : numComps
+    if (!substring) {
+        // Compare whole components from the right. A method name can itself contain a dot.
+        let end = dotQuery.length
+        for (let i = numComps - 1; i >= 0; i--) {
+            const name = dotComponents[i].name
+            end -= name.length
+            if (end < 0 || !dotQuery.startsWith(name, end)) return false
+            if (end === 0) return !anchored || i === 0
+            if (dotQuery[--end] !== '.') return false
+        }
+        return false
+    }
 
+    const startLimit = anchored ? 1 : numComps
     for (let start = 0; start < startLimit; start++) {
-        if (!substring) {
-            const candidate = dotComponents.slice(start).map(c => c.name).join('.')
-            if (dotQuery === candidate) {
-                return true
-            }
-        } else if (start === numComps - 1) {
+        if (start === numComps - 1) {
             if (lastComp.name.includes(dotQuery)) {
                 return true
             }
@@ -350,7 +357,7 @@ export default class MatlabSymbolCatalog {
     private static readonly declarations = new WeakMap<MatlabCodeInfo, FileDeclarations>()
     private readonly records: readonly InternalCatalogRecord[]
     private readonly recordById: ReadonlyMap<string, InternalCatalogRecord>
-    private readonly recordsByFile = new Map<string, InternalCatalogRecord[]>()
+    private recordsByFile?: Map<string, InternalCatalogRecord[]>
     private readonly failedFiles: readonly string[]
     private readonly skippedFiles: readonly string[]
 
@@ -362,13 +369,20 @@ export default class MatlabSymbolCatalog {
     ) {
         this.records = records
         this.recordById = recordById
-        for (const record of records) {
-            const group = this.recordsByFile.get(record.canonicalKey)
-            if (group == null) this.recordsByFile.set(record.canonicalKey, [record])
-            else group.push(record)
-        }
         this.failedFiles = failedFiles
         this.skippedFiles = skippedFiles
+    }
+
+    private recordsInFile (key: string): readonly InternalCatalogRecord[] {
+        if (this.recordsByFile == null) {
+            this.recordsByFile = new Map()
+            for (const record of this.records) {
+                const group = this.recordsByFile.get(record.canonicalKey)
+                if (group == null) this.recordsByFile.set(record.canonicalKey, [record])
+                else group.push(record)
+            }
+        }
+        return this.recordsByFile.get(key) ?? []
     }
 
     private static fileDeclarations (
@@ -581,7 +595,7 @@ export default class MatlabSymbolCatalog {
 
         const matchedRootIds: string[] = []
         const maxRemainingDepth = new Map<InternalCatalogRecord, number>()
-        const candidates = options.rootFileKey == null ? this.records : this.recordsByFile.get(options.rootFileKey) ?? []
+        const candidates = options.rootFileKey == null ? this.records : this.recordsInFile(options.rootFileKey)
         for (const rec of candidates) {
             if (
                 options.view === 'logical' &&
@@ -621,10 +635,12 @@ export default class MatlabSymbolCatalog {
         const emittedFiles: Array<{ revision: SymbolSourceRecord, symbols: CatalogSymbolRecord[] }> = []
         const groupIndexByKey = new Map<string, number>()
 
-        // A file query can reach external @Class members. Emit those records in catalog order.
-        const selected = options.rootFileKey == null
-            ? this.records
-            : Array.from(maxRemainingDepth.keys()).sort(compareRecords)
+        // Roots already follow catalog order. Expansion can append children from other files.
+        const selected = maxRemainingDepth.size === matchedRootIds.length
+            ? maxRemainingDepth.keys()
+            : options.rootFileKey == null
+                ? this.records
+                : Array.from(maxRemainingDepth.keys()).sort(compareRecords)
         for (const rec of selected) {
             const remDepth = maxRemainingDepth.get(rec)
             if (remDepth === undefined) {

@@ -762,6 +762,22 @@ describe('MatlabSymbolCatalog', () => {
         assert.strictEqual(qWrongCase.matchedRootIds.length, 0)
     })
 
+    it('matches qualified suffixes only at MATLAB component boundaries', () => {
+        const catalog = buildCatalog()
+        const names = (qualifiedPath: string): string[] => allSymbols(catalog.query({
+            scopeKind: 'workspace',
+            view: 'logical',
+            selector: { kind: 'qualifiedName', qualifiedPath, matchMode: 'suffix' },
+            depth: 0
+        })).map(symbol => symbol.qualifiedName ?? symbol.name)
+
+        assert.deepStrictEqual(names('Widget.get.Prop'), ['pkg.Widget.get.Prop'])
+        assert.deepStrictEqual(names('get.Prop').filter(name => name.startsWith('pkg.')), ['pkg.Widget.get.Prop'])
+        assert.ok(!names('Prop').includes('pkg.Widget.get.Prop'))
+        assert.deepStrictEqual(names('cenario.compile'), [])
+        assert.deepStrictEqual(names('scenarioXcompile'), [])
+    })
+
     it('counts matchedRootIds separately from expanded children, omits child lists on unexpanded nodes, and honors kind filters and overloadIndex', () => {
         const catalog = buildCatalog()
 

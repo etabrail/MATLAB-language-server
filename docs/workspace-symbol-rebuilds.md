@@ -1,5 +1,7 @@
 # Workspace symbol queries after a file change
 
+See [symbol lookup and catalog costs](symbol-query-costs.md) for follow-up trials on qualified names and file grouping.
+
 See [MATLAB reference scans](reference-scan-performance.md) for searches across callers.
 
 A qualified lookup after one file changed took **4.53 ms** on 512
