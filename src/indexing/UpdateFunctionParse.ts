@@ -14,15 +14,59 @@ const RESERVED = new Set([
     'return', 'spmd', 'switch', 'try', 'while'
 ])
 
-/** Update statements, decimal digits and a nested rename in the coordinates of the old parse. */
+interface LineMove {
+    line: number
+    indent: number
+}
+
+/** Match code lines exactly apart from indentation and whole lines of ordinary comments or whitespace. */
+function planLayoutEdit (data: CodeInfo, before: string[], after: string[]): Map<number, LineMove> | undefined {
+    // Preserve the endpoints of the implicit section. A final newline has its own empty line.
+    const last = before.length - 1
+    const end = after.length - 1
+    if (last === 0 || end === 0 || data.sections.length !== 1 || data.sections[0].isExplicit ||
+        before[0] !== after[0] || before[last] !== after[end]) return
+
+    const padding = /^[ \t]*(?:%(?:[ \t].*)?)?$/
+    const moves = new Map<number, LineMove>()
+    let i = 1
+    while (i < last && i < end && before[i] === after[i]) i++
+    let j = i
+    while (i < last || j < end) {
+        if (i < last && padding.test(before[i])) {
+            i++
+            continue
+        }
+        if (j < end && padding.test(after[j])) {
+            j++
+            continue
+        }
+        if (i >= last || j >= end) return
+        if (before[i] !== after[j]) {
+            const code = before[i].replace(/^[ \t]+/, '')
+            if (code.startsWith('%') || code !== after[j].replace(/^[ \t]+/, '')) return
+        }
+        if (i !== j || before[i].length !== after[j].length) {
+            moves.set(i, { line: j, indent: after[j].length - before[i].length })
+        }
+        i++
+        j++
+    }
+    if (last !== end) moves.set(last, { line: end, indent: 0 })
+    return moves
+}
+
+/** Update layout, statements, decimal digits or a nested rename in the coordinates of the old parse. */
 export default function updateFunctionParse (data: CodeInfo, before: string, after: string): CodeInfo | undefined {
     if (data.hasClassInfo || data.globalScope.functionScopes.length === 0 ||
         !/^\s*function\b/.test(before) || /\.\.\.|^\s*%\{|\barguments\b/m.test(before)) return
 
     const oldLines = before.split('\n')
     const newLines = after.split('\n')
+    const layout = planLayoutEdit(data, oldLines, newLines)
+    if (layout?.size === 0) return data
     let edit: ReturnType<typeof planStatementEdit>
-    if (oldLines.length !== newLines.length) {
+    if (layout == null && oldLines.length !== newLines.length) {
         edit = planStatementEdit(data, oldLines, newLines, RESERVED)
         if (edit == null) return
         // Align the unchanged lines for the token comparison below.
@@ -32,7 +76,8 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
 
     let rename: { from: string, to: string } | undefined
     const shifts = new Map<number, Array<{ end: number, delta: number }>>()
-    for (let line = 0; line < oldLines.length; line++) {
+    const tokenLines = layout == null ? oldLines.length : 0
+    for (let line = 0; line < tokenLines; line++) {
         if (oldLines[line] === newLines[line]) continue
         // Keep separators intact. Exclude quoted text, comments and command escapes on edited lines.
         if (/['"%!]|[^\t\x20-\x7E]/.test(oldLines[line])) return
@@ -65,11 +110,12 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         // A partial rename or a collision can change name resolution.
         if (new RegExp('\\b' + rename.to + '\\b').test(before) ||
             new RegExp('\\b' + rename.from + '\\b').test(after)) return
-    } else if (shifts.size === 0 && edit == null) {
+    } else if (layout == null && shifts.size === 0 && edit == null) {
         return data
     }
 
     const column = (line: number, col: number): number => {
+        if (layout != null) return col + (layout.get(line)?.indent ?? 0)
         const changes = shifts.get(line)
         if (changes == null) return col
         let result = col
@@ -79,7 +125,10 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         }
         return result
     }
-    const row = (line: number): number => edit != null && line >= edit.start ? line + edit.delta : line
+    const row = (line: number): number => {
+        if (edit != null && line >= edit.start) return line + edit.delta
+        return layout?.get(line)?.line ?? line
+    }
     const move = (r: Span): Span => {
         const start = column(r[0], r[1])
         const end = column(r[2], r[3])
@@ -93,7 +142,9 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         return range === item.range ? item : { ...item, range }
     }
     const identifier = <T extends Identifier>(ref: T): T => {
-        if (!shifts.has(ref.range[0]) && row(ref.range[2]) === ref.range[2]) return ref
+        if (layout != null) {
+            if (ref.range[0] === ref.range[2] && !layout.has(ref.range[0])) return ref
+        } else if (!shifts.has(ref.range[0]) && row(ref.range[2]) === ref.range[2]) return ref
         return { ...ref, range: move(ref.range), components: ref.components.map(relocate) }
     }
     let calls = 0

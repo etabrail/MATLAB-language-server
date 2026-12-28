@@ -168,6 +168,31 @@ describe('DocumentIndexer', () => {
         sinon.assert.calledOnce(mvm.feval)
     })
 
+    it('moves nested symbols and calls across full-line comments and indentation without changing the old parse', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const original = structuredClone(raw)
+        const formatted = source.replace('\nf1', '\n    % Invoke the helper.\n  f1')
+            .replace('\nfunction f1', '\n\n\tfunction f1')
+        const updated = updateFunctionParse(raw, source, formatted)
+        assert.ok(updated)
+        const scope = updated.globalScope.functionScopes[0]
+        assert.deepStrictEqual(scope.range, [0, 0, 7, 3])
+        assert.deepStrictEqual(scope.functionOrUnboundReferences[0].components[0].range, [2, 2, 2, 4])
+        assert.deepStrictEqual(scope.nestedScopes[0].declarationNameId.range, [4, 10, 4, 12])
+        assert.deepStrictEqual(updated.sections[0].range, [0, 0, 8, 0])
+        assert.deepStrictEqual(raw, original)
+        assert.deepStrictEqual(updateFunctionParse(updated, formatted, source), original)
+    })
+
+    it('leaves section headings, block comments and changed expressions to MATLAB', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        for (const replacement of ['%% Run\nf1(1);', '%{\nf1(1);\n%}', '  f1(1 + 2);', '% f1(1);']) {
+            assert.strictEqual(updateFunctionParse(raw, source, source.replace('f1(1);', replacement)), undefined)
+        }
+    })
+
     it('leaves new bindings, variable indexing and loop declarations to MATLAB', () => {
         const raw = nestedParse()
         raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })

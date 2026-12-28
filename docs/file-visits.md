@@ -9,6 +9,7 @@ and [individual observations](https://github.com/etabrail/serena/blob/main/docs/
 
 See [fresh edits in an open function](fresh-edits.md) for changes while a buffer stays open.
 See [discarding an unsaved edit](discard.md) for disk reuse and changes in declaration count.
+See [watched edits and formatting](watched-edits.md) for changes to indexed functions on disk.
 
 ## Where did the time go?
 

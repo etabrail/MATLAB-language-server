@@ -917,7 +917,7 @@ export default class Indexer {
                 this.diskParses.set(entry, { uri: entry.codeInfo.uri, source: entry.normalizedSourceText, codeInfo: entry.rawCodeInfo })
             }
             if (entry.normalizedSourceText === normalizedCode) return { status: 'ok', codeInfo: entry.rawCodeInfo }
-            if (entry.lifecycleState === 'open' && entry.indexedOpenVersion != null) {
+            if (entry.lifecycleState === 'closed' || entry.indexedOpenVersion != null) {
                 const codeInfo = updateFunctionParse(entry.rawCodeInfo, entry.normalizedSourceText, normalizedCode)
                 if (codeInfo != null) {
                     this.parseContexts.set(codeInfo, context)

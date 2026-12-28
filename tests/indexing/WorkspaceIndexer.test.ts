@@ -547,6 +547,33 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(mockMvm.feval.callCount, 2)
     })
 
+    it('reindexes a watched function after formatting and reparses a changed declaration', async () => {
+        const root = await createTempWorkspace()
+        const file = path.join(root, 'visit.m')
+        const source = 'function visit()\nend\n'
+        const uri = await writeTextFile(file, source)
+        const parsed = createRawCodeInfo('visit')
+        parsed.sections = makeMdaCell([{ name: 'Section1', range: [0, 0, 2, 0], isExplicit: false }])
+        mockMvm.feval.onFirstCall().resolves({ result: [parsed] })
+        mockMvm.feval.onSecondCall().resolves({ result: [createRawCodeInfo('saved')] })
+        await indexer.indexFileFromDisk(uri)
+
+        const formatted = 'function visit()\n    % Run the example.\n  end\n'
+        await writeTextFile(file, formatted)
+        const token = fileInfoIndex.invalidateForDiskMutation(uri)
+        assert.ok(token)
+        assert.strictEqual((await indexer.indexFileFromDisk(uri, token)).status, 'ok')
+        const current = fileInfoIndex.getEntry(uri)
+        assert.strictEqual(current?.normalizedSourceText, formatted)
+        assert.deepStrictEqual(current.rawCodeInfo?.globalScope.functionScopes[0].range, [0, 0, 2, 5])
+        assert.strictEqual(mockMvm.feval.callCount, 1)
+
+        await writeTextFile(file, 'function saved()\nend\n')
+        assert.strictEqual((await indexer.indexFileFromDisk(uri)).status, 'ok')
+        assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('saved'))
+        assert.strictEqual(mockMvm.feval.callCount, 2)
+    })
+
     it('restores the indexed disk function after successive unsaved edits', async () => {
         const root = await createTempWorkspace()
         const file = path.join(root, 'visit.m')

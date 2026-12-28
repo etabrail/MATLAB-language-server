@@ -81,6 +81,30 @@ for (let n = 0; n <= 12; n++) {
 }
 sequences.push([...nested, ...nested.slice(0, -1).reverse()])
 
+// Move calls, nested declarations, multiline references and block keywords in both directions.
+for (const body of bodies.filter(body => !body.includes('%%'))) {
+    const original = source('step9', 9, body)
+    const indent = original.replace(/^    /gm, '\t')
+    const notes = indent.replace('\n', '\n    % Apply the update.\n')
+        .replace('\tfunction z', '\n% Local calculation.\n  function z')
+    const revised = notes.replace('Apply the update.', 'Use the next value.')
+    sequences.push([original, indent, notes, revised, original])
+}
+
+for (const body of [
+    'if x > 0\n    y = x;\nelseif x < 0\n    y = -x;\nelse\n    y = 1;\nend',
+    'y = x([1,\n    2]).field;\ny = abs(y);',
+    'for k = 1:3\n    y(k) = sin(x(k));\nend',
+    'try\n    y = x;\ncatch err\n    disp(err);\nend',
+    'y = "a % string";\ndisp(y);',
+    'y = x;\nend\nfunction z = other(v)\nz = abs(v);'
+]) {
+    const head = 'function y = trial(x)\n'
+    const original = head + body + '\nend'
+    const moved = head + body.split('\n').map(line => '\n    % Text\n  ' + line).join('\n') + '\nend'
+    sequences.push([original, moved, original])
+}
+
 const versions = sequences.flat()
 
 const folder = mkdtempSync(join(tmpdir(), 'matlab-edits-'))
