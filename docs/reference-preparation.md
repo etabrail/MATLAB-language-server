@@ -1,5 +1,7 @@
 # Reuse MATLAB reference analysis across requests
 
+See [repeated calls in a reference search](reference-lookups.md) for the next trials.
+
 On 1,585 indexed files, the median time for `matlab/resolveTestImpact`
 fell from **46.556 to 32.913 ms** with the original Serena client.
 The new server won 31 of 32 rounds. The inclusive p95 fell from

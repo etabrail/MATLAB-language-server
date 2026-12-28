@@ -1412,6 +1412,42 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
     })
 
+    it('keeps repeated reference sites separate across private shadows and path changes', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const caller = toCanonicalFileUri('file:///ws/a/caller.m')
+        const other = toCanonicalFileUri('file:///ws/b/caller.m')
+        const shadow = toCanonicalFileUri('file:///ws/b/private/target.m')
+        const source = 'function caller()\n    target();\n    target();\nend\n'
+        h.seedClosed(target, 'function target()\nend\n')
+        h.seedClosed(caller, source)
+        h.seedClosed(other, source)
+        h.seedClosed(shadow, 'function target()\nend\n')
+        h.pathMap.set('target', target)
+
+        const query = async () => await h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 9) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+
+        const result = await query()
+        assertCompleteNavigation(result)
+        assert.deepStrictEqual(result.files.flatMap(file => file.sites.map(site => [file.revision.uri, site.span])), [
+            [caller, Range.create(1, 4, 1, 10)],
+            [caller, Range.create(2, 4, 2, 10)]
+        ])
+
+        h.pathMap.delete('target')
+        h.invalidateResolverCache()
+        const changed = await query()
+        assert.ok(changed.outcome === 'analyzed')
+        assert.deepStrictEqual(changed.unresolvedCandidates.map(item => [item.uri, item.range, item.causeCode]), [
+            [caller, Range.create(1, 4, 1, 10), 'unverified_reference'],
+            [caller, Range.create(2, 4, 2, 10), 'unverified_reference']
+        ])
+    })
+
     it('groups reference sites by indexed revision and preserves each physical owner', async () => {
         const h = createHarness()
         const target = toCanonicalFileUri('file:///ws/target.m')

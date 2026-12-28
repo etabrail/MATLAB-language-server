@@ -406,6 +406,14 @@ async function verifyTestPackageRoot (
     return true
 }
 
+// Only these inputs affect resolution. Keep ambiguity, roles and locations per site.
+function sameLookup (a: CandidateToVerify, b: CandidateToVerify): boolean {
+    return a.uri === b.uri && a.scopeKey === b.scopeKey &&
+        a.directSameFileMatch === b.directSameFileMatch && a.expectedTargetKey === b.expectedTargetKey &&
+        a.resolveExpressions.length === b.resolveExpressions.length &&
+        a.resolveExpressions.every((expr, i) => expr === b.resolveExpressions[i])
+}
+
 /** The first resolved expression decides whether the site refers to this target. */
 async function resolveCandidate (
     candidate: CandidateToVerify,
@@ -1459,9 +1467,10 @@ export async function verifyAndScanEntries (
         )
     }
 
-    await prefetchExpressions(allCandidates.filter(candidate => !candidate.directSameFileMatch).flatMap(candidate =>
-        candidate.resolveExpressions.map(expression => ({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey }))
-    ), deps.pathResolver)
+    await prefetchExpressions(allCandidates.flatMap((candidate, i) => {
+        if (candidate.directSameFileMatch || (i > 0 && sameLookup(allCandidates[i - 1], candidate))) return []
+        return candidate.resolveExpressions.map(expression => ({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey }))
+    }), deps.pathResolver)
 
     // Resolve each call in its own scope, but inspect each resulting path once per scan.
     const directories = new Map<string, boolean>()
@@ -1472,8 +1481,13 @@ export async function verifyAndScanEntries (
         directories.set(fsPath, result)
         return result
     }
+    let previous: CandidateToVerify | undefined
+    let resolution: Awaited<ReturnType<typeof resolveCandidate>> = 'unresolved'
     for (const candidate of allCandidates) {
-        const resolution = await resolveCandidate(candidate, target, deps, checkDirectory)
+        if (previous == null || !sameLookup(previous, candidate)) {
+            resolution = await resolveCandidate(candidate, target, deps, checkDirectory)
+            previous = candidate
+        }
         if (resolution === 'other') continue
 
         if (resolution === 'match') {
