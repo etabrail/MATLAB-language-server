@@ -1,5 +1,7 @@
 # Reuse one workspace during MATLAB test-impact analysis
 
+See [analysis reuse across requests](reference-preparation.md) for the next set of trials.
+
 On a tree of 1,089 files, the median time for `matlab/resolveTestImpact`
 fell from **56.128 to 37.533 ms** with the same Serena client.
 The server traced 64 callers of one function to 64 test scripts.

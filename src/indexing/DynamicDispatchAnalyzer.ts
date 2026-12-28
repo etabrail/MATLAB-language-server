@@ -1609,6 +1609,22 @@ export interface FileDynamicDispatchAnalysis {
     readonly hasUnresolvedFunctionTestDispatch: boolean
 }
 
+const EMPTY_DISPATCH: FileDynamicDispatchAnalysis = {
+    evalCalls: [],
+    runCalls: [],
+    pathMutations: [],
+    stringDispatchCalls: [],
+    cdCalls: [],
+    workspaceLoadSaveCalls: [],
+    hasGlobalScriptClearOrLoad: false,
+    scopesWithCd: new Set(),
+    hasFunctionTestPrimitive: false,
+    hasFunctionTestsPrimitive: false,
+    hasLocalFunctionsPrimitive: false,
+    hasPrimaryFunctionTestsPrimitive: false,
+    hasUnresolvedFunctionTestDispatch: false
+}
+
 function isCallAssignedToLhs (text: string, callStartOffset: number): boolean {
     let i = callStartOffset - 1
     while (i >= 0 && (text[i] === ' ' || text[i] === '\t')) {
@@ -1723,23 +1739,7 @@ export function analyzeFileDynamicDispatch (
     }>,
     shadowedPathBuiltins?: ReadonlySet<string>
 ): FileDynamicDispatchAnalysis {
-    if (sourceIndex == null) {
-        return {
-            evalCalls: [],
-            runCalls: [],
-            pathMutations: [],
-            stringDispatchCalls: [],
-            cdCalls: [],
-            workspaceLoadSaveCalls: [],
-            hasGlobalScriptClearOrLoad: false,
-            scopesWithCd: new Set(),
-            hasFunctionTestPrimitive: false,
-            hasFunctionTestsPrimitive: false,
-            hasLocalFunctionsPrimitive: false,
-            hasPrimaryFunctionTestsPrimitive: false,
-            hasUnresolvedFunctionTestDispatch: false
-        }
-    }
+    if (sourceIndex == null) return EMPTY_DISPATCH
 
     const text = sourceIndex.text
     const evalCalls: EvalDispatchCall[] = []
@@ -2609,6 +2609,13 @@ export function analyzeFileDynamicDispatch (
             const handleExpr = text.slice(escaped.atOffset, escaped.refEndOffset)
             handleSensitiveIndirectTarget('handle', escaped.fnName, atRange, handleExpr, ctx)
         }
+    }
+
+    if (evalCalls.length === 0 && runCalls.length === 0 && pathMutations.length === 0 &&
+        stringDispatchCalls.length === 0 && cdCalls.length === 0 && workspaceLoadSaveCalls.length === 0 &&
+        scopesWithCd.size === 0 && !hasGlobalScriptClearOrLoad && !hasFunctionTestsPrimitive &&
+        !hasLocalFunctionsPrimitive && !hasPrimaryFunctionTestsPrimitive && !hasUnresolvedFunctionTestDispatch) {
+        return EMPTY_DISPATCH
     }
 
     return {

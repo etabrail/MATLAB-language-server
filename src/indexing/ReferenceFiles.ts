@@ -36,6 +36,10 @@ export interface PreparedFile {
     readonly dynamic: FileDynamicDispatchAnalysis
 }
 
+// Each independent parse owns its source, scopes and dispatch analysis.
+// Path shadows, class aggregates and target-specific clears stay request-local.
+const preparedFiles = new WeakMap<MatlabCodeInfo, PreparedFile>()
+const NO_CLEARS: ReadonlySet<string> = new Set()
 const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
     'tempname', 'mkdir', 'rmfield', 'struct', 'restoredefaultpath', 'addpath', 'runtests'] as const
 const SHIPPED_PATH_BUILTIN_REL_PATHS: Readonly<Record<string, readonly string[]>> = {
@@ -206,14 +210,17 @@ export async function prepareReferenceFiles (
         ? deps.trackedView.getEntryByCanonicalKey(key)
         : deps.fileInfoIndex.getEntryByCanonicalKey(key)
 
-    const mentions = new Map<string, readonly string[]>()
+    const record = (file: PreparedFile, usesPathBuiltins: boolean): void => {
+        if (workspace == null) preparedByKey.set(file.key, file)
+        else workspace.record(file, usesPathBuiltins)
+    }
+
     await prefetchExpressions(Array.from(keys).flatMap(key => {
         const entry = getEntry(key)
-        const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        if (entry == null || sourceIndex == null) return []
-        const names = findMentionedPathBuiltins(sourceIndex.text)
-        if (names.length > 0) mentions.set(key, names)
-        return names.map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
+        if (entry == null || (entry.codeInfo != null && preparedFiles.has(entry.codeInfo))) return []
+        const text = entry.normalizedSourceText ?? SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)?.text
+        if (text == null) return []
+        return findMentionedPathBuiltins(text).map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
     }), deps.pathResolver)
 
     for (const key of keys) {
@@ -229,11 +236,16 @@ export async function prepareReferenceFiles (
         const uri = entry.uri
         const associatedClassKey = entry.associatedClassKey
         const codeInfo = entry.codeInfo
+        const cached = preparedFiles.get(codeInfo)
+        if (cached != null && cached.uri === uri && cached.sourceIndex?.text === entry.normalizedSourceText) {
+            record(cached, false)
+            continue
+        }
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
         const fileFsPath = tryGetNormalizedFsPath(uri) ?? ''
-        const names = mentions.get(key)
-        const shadowedPathBuiltins = names != null
+        const names = sourceIndex == null ? [] : findMentionedPathBuiltins(sourceIndex.text)
+        const shadowedPathBuiltins = names.length > 0
             ? await detectOnPathShadowedPathBuiltins(uri, fileFsPath, names)
             : undefined
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes, shadowedPathBuiltins)
@@ -258,7 +270,7 @@ export async function prepareReferenceFiles (
                 dynamic.cdCalls.filter(call => call.scope === ctx.scope)
             ))
         const hasAmbiguousImports = ownedScopes.some(ctx => ctx.importTable.events.some(ev => ev.kind === 'ambiguous'))
-        const verifiedClears = new Set<string>()
+        let verifiedClears: Set<string> | undefined
         if (hasAmbiguousImports && definitionKey != null && shadowedPathBuiltins?.has('which') !== true) {
             for (const ctx of ownedScopes) {
                 for (const ev of ctx.importTable.events) {
@@ -270,6 +282,7 @@ export async function prepareReferenceFiles (
                     const resolved = await resolveExpressionFileOnly(match[1], uri, ctx.scopeKey, deps.pathResolver)
                     if (resolved.status === 'resolved' && entryKeySet.has(resolved.canonicalKey) &&
                         resolved.canonicalKey !== definitionKey) {
+                        verifiedClears ??= new Set()
                         verifiedClears.add(`${ev.position.line}:${ev.position.character}:${ev.reason}`)
                     }
                 }
@@ -282,7 +295,7 @@ export async function prepareReferenceFiles (
         const prepared = {
             shadowedPathBuiltins,
             hasAmbiguousImports,
-            verifiedClears,
+            verifiedClears: verifiedClears ?? NO_CLEARS,
             fixtureRoot,
             restoresPath,
             scopedRoot,
@@ -296,8 +309,11 @@ export async function prepareReferenceFiles (
             ownedScopes,
             dynamic
         }
-        if (workspace == null) preparedByKey.set(key, prepared)
-        else workspace.record(prepared, names != null)
+        if (names.length === 0 && !hasAmbiguousImports && codeInfo.associatedClassInfo == null &&
+            sourceIndex != null && sourceIndex.text === entry.normalizedSourceText) {
+            preparedFiles.set(codeInfo, prepared)
+        }
+        record(prepared, names.length > 0)
     }
     return { preparedByKey, dispatchFiles, extraFailedFiles }
 }

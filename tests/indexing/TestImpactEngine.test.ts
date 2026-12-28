@@ -683,6 +683,36 @@ describe('TestImpactEngine & protocol validation', () => {
         }
     })
 
+    it('follows the selected target across repeated searches and a changed indirect caller', async () => {
+        const h = createHarness([
+            { relPath: 'left.m', source: 'function y = left(x)\n    y = x;\nend\n' },
+            { relPath: 'right.m', source: 'function y = right(x)\n    y = x;\nend\n' },
+            { relPath: 'test_a.m', source: "assert(feval('left', 1) == 1);\n" },
+            { relPath: 'test_b.m', source: 'assert(right(2) == 2);\n' }
+        ])
+        try {
+            const suites = async (seed: string): Promise<Array<string | undefined>> => {
+                const result = await h.provider.handleResolveTestImpactRequest({
+                    sources: [h.sourceRecordFor(seed)],
+                    seeds: [{ kind: 'file', sourceId: 0 }],
+                    maxDepth: 4,
+                    maxNodes: 16
+                }, h.documentManager)
+                assert.strictEqual(result.outcome, 'analyzed')
+                assert.deepStrictEqual(result.gaps, [])
+                const entities = entityById(result)
+                return result.selections.map(s => entities.get(s.suiteId)?.uri).sort()
+            }
+            assert.deepStrictEqual(await suites('left.m'), [h.uriFor('test_a.m')])
+            assert.deepStrictEqual(await suites('right.m'), [h.uriFor('test_b.m')])
+            h.mutateDiskFile('test_a.m', "assert(feval('right', 1) == 1);\n")
+            assert.deepStrictEqual(await suites('right.m'), [h.uriFor('test_a.m'), h.uriFor('test_b.m')])
+            assert.deepStrictEqual(await suites('left.m'), [])
+        } finally {
+            h.cleanup()
+        }
+    })
+
     it('traces successive indirect calls through an open wrapper with incomplete workspace coverage', async () => {
         const h = createHarness([
             { relPath: 'inner.m', source: 'function y = inner(x)\n    y = x;\nend\n' },
