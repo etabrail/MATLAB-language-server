@@ -20,6 +20,7 @@ import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
 export interface PreparedFile {
     readonly shadowedPathBuiltins?: ReadonlySet<string>
     readonly fixtureRoot: string | null
+    readonly hasAmbiguousImports: boolean
     readonly verifiedClears: ReadonlySet<string>
     readonly restoresPath: boolean
     readonly scopedRoot: string | null
@@ -66,7 +67,7 @@ const findMentionedPathBuiltins = (sourceText: string): readonly string[] =>
         : []
 
 type FilePreparationDependencies = Pick<CrossFileReferencesDependencies,
-'fileInfoIndex' | 'trackedView' | 'documentManager' | 'pathResolver' | 'pathSynchronizer'
+'preparedFiles' | 'fileInfoIndex' | 'trackedView' | 'documentManager' | 'pathResolver' | 'pathSynchronizer'
 >
 
 /** Resolve path builtins in one batch before checking each file for local shadows. */
@@ -107,12 +108,8 @@ export async function prepareReferenceFiles (
     const detectOnPathShadowedPathBuiltins = async (
         entryUri: string,
         fileFsPath: string,
-        sourceText: string
+        mentionedBuiltins: readonly string[]
     ): Promise<ReadonlySet<string> | undefined> => {
-        const mentionedBuiltins = findMentionedPathBuiltins(sourceText)
-        if (mentionedBuiltins.length === 0) {
-            return undefined
-        }
         const shadowed = new Set<string>()
         const dirPath = fileFsPath.length > 0 ? path.dirname(fileFsPath) : ''
         const trustedMap = await getTrustedShippedBuiltinKeys()
@@ -167,15 +164,23 @@ export async function prepareReferenceFiles (
         ? deps.trackedView.getEntryByCanonicalKey(key)
         : deps.fileInfoIndex.getEntryByCanonicalKey(key)
 
+    const mentions = new Map<string, readonly string[]>()
     await prefetchExpressions(Array.from(entryKeySet).flatMap(key => {
+        if (deps.preparedFiles?.has(key) === true) return []
         const entry = getEntry(key)
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
-        return entry == null || sourceIndex == null
-            ? []
-            : findMentionedPathBuiltins(sourceIndex.text).map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
+        if (entry == null || sourceIndex == null) return []
+        const names = findMentionedPathBuiltins(sourceIndex.text)
+        if (names.length > 0) mentions.set(key, names)
+        return names.map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
     }), deps.pathResolver)
 
     for (const key of entryKeySet) {
+        const cached = deps.preparedFiles?.get(key)
+        if (cached != null) {
+            preparedByKey.set(key, cached)
+            continue
+        }
         const entry = getEntry(key)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
             if (!skippedKeys.has(key)) {
@@ -190,8 +195,9 @@ export async function prepareReferenceFiles (
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
         const ownedScopes = collectOwnedScopes(codeInfo, sourceIndex)
         const fileFsPath = tryGetNormalizedFsPath(uri) ?? ''
-        const shadowedPathBuiltins = sourceIndex != null
-            ? await detectOnPathShadowedPathBuiltins(uri, fileFsPath, sourceIndex.text)
+        const names = mentions.get(key)
+        const shadowedPathBuiltins = names != null
+            ? await detectOnPathShadowedPathBuiltins(uri, fileFsPath, names)
             : undefined
         const dynamic = analyzeFileDynamicDispatch(codeInfo, sourceIndex, fileFsPath, ownedScopes, shadowedPathBuiltins)
         const setup = dynamic.pathMutations.length > 0
@@ -214,8 +220,9 @@ export async function prepareReferenceFiles (
                 sourceIndex, { ...ctx, codeInfo, shadowedPathBuiltins },
                 dynamic.cdCalls.filter(call => call.scope === ctx.scope)
             ))
+        const hasAmbiguousImports = ownedScopes.some(ctx => ctx.importTable.events.some(ev => ev.kind === 'ambiguous'))
         const verifiedClears = new Set<string>()
-        if (definitionKey != null && shadowedPathBuiltins?.has('which') !== true) {
+        if (hasAmbiguousImports && definitionKey != null && shadowedPathBuiltins?.has('which') !== true) {
             for (const ctx of ownedScopes) {
                 for (const ev of ctx.importTable.events) {
                     if (ev.kind !== 'ambiguous' || ev.expression == null || ev.isInherited === true ||
@@ -235,8 +242,9 @@ export async function prepareReferenceFiles (
             dynamic.runCalls.length === 0 && dynamic.evalCalls.length === 0
             ? fixtureDirectoryVisit(sourceIndex, fileFsPath, dynamic.cdCalls, shadowedPathBuiltins)
             : null
-        preparedByKey.set(key, {
+        const prepared = {
             shadowedPathBuiltins,
+            hasAmbiguousImports,
             verifiedClears,
             fixtureRoot,
             restoresPath,
@@ -250,7 +258,10 @@ export async function prepareReferenceFiles (
             sourceIndex,
             ownedScopes,
             dynamic
-        })
+        }
+        preparedByKey.set(key, prepared)
+        // Path shadows depend on the search set. A clear(which(...)) can name the current target.
+        if (names == null && !hasAmbiguousImports) deps.preparedFiles?.set(key, prepared)
     }
     return { preparedByKey, extraFailedFiles }
 }

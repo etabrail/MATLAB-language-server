@@ -646,6 +646,43 @@ describe('TestImpactEngine & protocol validation', () => {
         }
     })
 
+    it('keeps indirect callers and unrelated import gaps across hops and refreshes edited files', async () => {
+        const h = createHarness([
+            { relPath: 'helper.m', source: 'function y = helper(x)\n    y = x + 1;\nend\n' },
+            { relPath: 'wrapper.m', source: 'function y = wrapper(x)\n    y = helper(x);\nend\n' },
+            { relPath: 'test_indirect.m', source: "y = feval('wrapper', 1);\nassert(y == 2);\n" },
+            { relPath: 'setup.m', source: 'function setup()\n    clear import\nend\n' }
+        ])
+        try {
+            const trace = async (): Promise<TestImpactResult> => await h.provider.handleResolveTestImpactRequest({
+                sources: [h.sourceRecordFor('helper.m')],
+                seeds: [{ kind: 'file', sourceId: 0 }],
+                maxDepth: 4,
+                maxNodes: 16
+            }, h.documentManager)
+            const result = await trace()
+            assert.strictEqual(result.outcome, 'analyzed')
+            assert.deepStrictEqual(result.gaps, [
+                { stage: 'references', code: 'unresolved_candidate', uri: h.uriFor('setup.m') }
+            ])
+            assert.strictEqual(result.selections.length, 1)
+            const entities = entityById(result)
+            assert.deepStrictEqual(result.selections[0].chainIds.map(id => entities.get(id)?.uri), [
+                h.uriFor('helper.m'), h.uriFor('wrapper.m'), h.uriFor('test_indirect.m')
+            ])
+
+            h.mutateDiskFile('setup.m', 'function setup()\nend\n')
+            h.mutateDiskFile('test_indirect.m', 'assert(helper(1) == 2);\n')
+            const revised = await trace()
+            assert.strictEqual(revised.outcome, 'analyzed')
+            assert.deepStrictEqual(revised.gaps, [])
+            assert.strictEqual(revised.selections.length, 1)
+            assert.strictEqual(revised.selections[0].chainIds.length, 2)
+        } finally {
+            h.cleanup()
+        }
+    })
+
     it('retains shared roots and seed diagnostics after exhausting the distinct node budget', async () => {
         const h = createHarness([{
             relPath: 'outer.m',

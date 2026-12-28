@@ -969,15 +969,18 @@ export async function verifyAndScanEntries (
 
     // Pass 2 (Sections 5a, 5a2, 5c): evalCalls, cdCalls, and pathMutations across all files
     for (const prep of preparedByKey.values()) {
+        const { dynamic, codeInfo } = prep
+        const refs = codeInfo.globalScopeInfo.functionOrUnboundReferences
+        const hasClear = refs.has('clear') || refs.has('clearvars')
+        if (!hasClear && dynamic.evalCalls.length === 0 && dynamic.cdCalls.length === 0 &&
+            dynamic.pathMutations.length === 0 && dynamic.stringDispatchCalls.length === 0) continue
+
         const fileUri = prep.uri
         const { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents } = buildPrepScopeHelpers(prep)
 
         // 5a0. In standalone scripts, `clear`/`clearvars` can dynamically unshadow a previously assigned
         // variable so subsequent bare calls resolve to a workspace target instead of the variable.
-        if (
-            prep.codeInfo.globalScopeInfo.functionOrUnboundReferences.has('clear') ||
-            prep.codeInfo.globalScopeInfo.functionOrUnboundReferences.has('clearvars')
-        ) {
+        if (hasClear) {
             const globalScope = prep.codeInfo.globalScopeInfo
             const globalCtx = scopeCtxByKey?.get('global')
             const globalLeads = getTargetLeadingNames(
@@ -1428,7 +1431,12 @@ export async function verifyAndScanEntries (
         requireSingleParamForSelfReceiver: true
     }
     for (const prep of preparedByKey.values()) {
-        deps.trackedView?.getEntry(prep.uri)
+        deps.trackedView?.getEntryByCanonicalKey(prep.key)
+        // Public function identifiers and exact imports spell the terminal name.
+        // Ambiguous imports can affect any target, even without that spelling.
+        if (target.kind === 'public_function' && !prep.hasAmbiguousImports &&
+            prep.sourceIndex != null && !prep.sourceIndex.text.includes(target.name)) continue
+
         const { candidates, unresolved } = await collectCandidatesForFile(
             prep,
             target,

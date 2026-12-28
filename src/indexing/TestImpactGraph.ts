@@ -2,6 +2,7 @@
 
 import { Range } from 'vscode-languageserver'
 import { ClassHierarchyIndex } from './ClassHierarchyIndex'
+import type { PreparedFile } from './ReferenceFiles'
 import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
 import { runSingleCrossFileReferencesAttempt } from './CrossFileReferenceEngine'
 import { evaluateImplementations, ImplementationDependencies } from './ImplementationEngine'
@@ -59,6 +60,7 @@ export interface TestMatch {
 
 /** Bind reference, implementation and test lookups to the same index revision. */
 export class TestImpactGraph {
+    private readonly preparedFiles = new Map<string, PreparedFile>()
     private readonly ownerResolversByKey = new Map<string, (range: Range) => PhysicalOwnerResolution>()
 
     constructor (private readonly deps: ImpactWorkspace, private readonly report: TestImpactReport) {}
@@ -111,7 +113,11 @@ export class TestImpactGraph {
 
     async callers (node: ImpactNode): Promise<ImpactNode[]> {
         const { workspace: wsState, config, snapshot } = this.deps
-        const refDeps: CrossFileReferencesDependencies = { ...this.deps, requestType: RequestType.References }
+        const refDeps: CrossFileReferencesDependencies = {
+            ...this.deps,
+            requestType: RequestType.References,
+            preparedFiles: this.preparedFiles
+        }
         const refOutcome = await runSingleCrossFileReferencesAttempt(
             node.uri,
             node.entity.selectionRange.start,

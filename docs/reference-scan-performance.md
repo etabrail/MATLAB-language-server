@@ -1,5 +1,7 @@
 # MATLAB reference scans
 
+See [MATLAB test-impact scans](test-impact-scans.md) for repeated caller searches.
+
 On 256 callers, the median time inside Serena's RPC fell from **47.6 ms
 to 19.1 ms** with only the server changes. With both changes, the live
 MATLAB request for 128 callers fell from 100.1 ms to 45.4 ms. The request
