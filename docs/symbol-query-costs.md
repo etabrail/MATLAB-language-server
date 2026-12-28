@@ -7,6 +7,8 @@ median. The previous pair took 3.353 ms. The updated pair won 22 of
 file admission step. See the [paired study](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_symbol_admission.md)
 for the live driver, file layouts and client trials.
 
+See the [follow-up on single-file edits](symbol-edits.md) for the 4,096-package comparison.
+
 ## Hypotheses
 
 The [previous comparison](workspace-symbol-rebuilds.md) reused

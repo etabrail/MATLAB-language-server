@@ -590,6 +590,69 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         }
     })
 
+    it('keeps nested IDs and ranges current across repeated edits and declaration count changes', async () => {
+        const query = {
+            scope: { kind: 'workspace' }, view: 'logical', depth: 1,
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'exact' }
+        }
+        const earlier = 'file:///repo/matlab/src/+a/first.m'
+        storeClosedFixture(earlier, createCodeInfo({}, [
+            createRawFunction('first', [0, 9, 0, 14], [0, 0, 1, 3])
+        ]), 'function first()\nend\n')
+        eligibleKeys.add(canonicalFileKey(earlier))
+
+        const initial = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(initial)
+        const rootId = initial.matchedRootIds[0]
+        const oldChild = allSymbols(initial)[1]
+        for (const name of ['local', 'again']) {
+            storeClosedFixture(COMPILE_URI, createCodeInfo({}, [
+                createRawFunction('compile', [0, 9, 0, 16], [0, 0, 4, 3], {
+                    nestedScopes: [createRawFunction(name, [2, 13, 2, 18], [2, 4, 3, 7], { isPublic: false })]
+                }),
+                createRawFunction('buildResult', [5, 9, 5, 20], [5, 0, 6, 3], { isPublic: false })
+            ]), `function compile()\n\n    function ${name}()\n    end\nend\nfunction buildResult()\nend\n`)
+            const edited = await provider.handleQuerySymbolsRequest(query, documentManager)
+            assertCleanAnalysis(edited)
+            const [root, child] = allSymbols(edited)
+            assert.deepStrictEqual(edited.matchedRootIds, [rootId])
+            assert.deepStrictEqual(root.childIds, [child.id])
+            assert.strictEqual(child.id, oldChild.id)
+            assert.strictEqual(child.name, name)
+            assert.strictEqual(child.selectionRange.start.line, 2)
+            const standard = await provider.handleWorkspaceSymbolRequest({ query: name }, documentManager)
+            assert.ok(standard.some(symbol => symbol.name === `aa.scenario.compile/${name}`))
+        }
+
+        storeClosedFixture(earlier, createCodeInfo({}, [
+            createRawFunction('first', [0, 9, 0, 14], [0, 0, 1, 3]),
+            createRawFunction('extra', [2, 9, 2, 14], [2, 0, 3, 3], { isPublic: false })
+        ]), 'function first()\nend\nfunction extra()\nend\n')
+        const shifted = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(shifted)
+        const [root, child] = allSymbols(shifted)
+        assert.notStrictEqual(root.id, rootId)
+        assert.deepStrictEqual(root.childIds, [child.id])
+        assert.strictEqual(child.name, 'again')
+        assert.strictEqual(oldChild.name, 'inner')
+    })
+
+    it('includes both edits when two files change between catalog requests', async () => {
+        const query = { scope: { kind: 'workspace' }, view: 'logical', depth: 0, selector: { kind: 'all' } }
+        const initial = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(initial)
+        for (const [uri, name] of [[PKG_PRIVATE_URI, 'secret'], [CLASS_PRIVATE_URI, 'internalOp']]) {
+            storeClosedFixture(uri, createCodeInfo({}, [
+                createRawFunction(name, [1, 9, 1, 9 + name.length], [1, 0, 2, 3], { isPublic: false })
+            ]), `% edited\nfunction ${name}()\nend\n`)
+        }
+        const edited = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(edited)
+        for (const name of ['secret', 'internalOp']) {
+            assert.strictEqual(allSymbols(edited).find(s => s.name === name)?.selectionRange.start.line, 1)
+        }
+    })
+
     it('applies current failure and size diagnostics to the same eligible files', async () => {
         const query = {
             scope: { kind: 'workspace' }, view: 'logical', depth: 0,

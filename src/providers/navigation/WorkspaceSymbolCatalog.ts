@@ -26,11 +26,20 @@ export default class WorkspaceSymbolCatalog {
     get (files: WorkspaceCatalogFiles): MatlabSymbolCatalog {
         const revision = this.fileInfoIndex.getContentRevision()
         const last = this.snapshot
-        if (last != null && last.revision === revision &&
+        if (last != null &&
             last.keys.length === files.eligibleKeys.size &&
             sameFiles(last.failed, files.failedFiles) && sameFiles(last.skipped, files.skippedFiles) &&
             last.keys.every(key => files.eligibleKeys.has(key))) {
-            return last.catalog
+            if (last.revision === revision) return last.catalog
+
+            const key = this.fileInfoIndex.getSingleChangedFileSince(last.revision)
+            if (key != null && files.eligibleKeys.has(key)) {
+                const catalog = last.catalog.withUpdatedFile(this.fileInfoIndex, key)
+                if (catalog != null) {
+                    this.snapshot = { ...last, revision, catalog }
+                    return catalog
+                }
+            }
         }
 
         const catalog = MatlabSymbolCatalog.build({ ...files, fileInfoIndex: this.fileInfoIndex })

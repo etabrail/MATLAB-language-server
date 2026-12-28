@@ -336,6 +336,22 @@ class FileInfoIndex {
     private readonly classAggregatesByClassdefKey = new Map<string, ClassAggregateState>()
     private nextGeneration = 1
     private contentRevision = 0
+    private changedFileKey?: string
+    private lastOtherRevision = 0
+
+    /** Omit the key when a mutation can affect an aggregate or multiple entries. */
+    private advanceRevision (key?: string): void {
+        if (key !== this.changedFileKey) {
+            this.changedFileKey = key
+            this.lastOtherRevision = this.contentRevision
+        }
+        this.contentRevision++
+    }
+
+    /** Return a key only when every intervening revision affects that file alone. */
+    getSingleChangedFileSince (revision: number): string | undefined {
+        return revision >= this.lastOtherRevision && revision < this.contentRevision ? this.changedFileKey : undefined
+    }
 
     private allocateGeneration (): number {
         return this.nextGeneration++
@@ -362,7 +378,7 @@ class FileInfoIndex {
                 generation: this.allocateGeneration()
             }
             this.entriesByKey.set(canonicalKey, entry)
-            this.contentRevision++
+            this.advanceRevision()
         } else {
             entry.uri = canonicalUri
         }
@@ -387,7 +403,7 @@ class FileInfoIndex {
         entry.indexedOpenVersion = undefined
         entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
-        this.contentRevision++
+        this.advanceRevision(entry.canonicalKey)
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -405,7 +421,7 @@ class FileInfoIndex {
         entry.openVersion = version
         entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
-        this.contentRevision++
+        this.advanceRevision(entry.canonicalKey)
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -426,7 +442,7 @@ class FileInfoIndex {
         entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
         entry.lastClosedGeneration = entry.generation
-        this.contentRevision++
+        this.advanceRevision(entry.canonicalKey)
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -449,7 +465,7 @@ class FileInfoIndex {
         entry.lifecycleState = 'closed'
         entry.rawByteSha256 = undefined
         entry.generation = this.allocateGeneration()
-        this.contentRevision++
+        this.advanceRevision(entry.canonicalKey)
         return {
             canonicalKey: entry.canonicalKey,
             generation: entry.generation,
@@ -569,7 +585,7 @@ class FileInfoIndex {
                     this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
                 }
 
-                this.contentRevision++
+                this.advanceRevision()
                 return null
             }
 
@@ -610,7 +626,7 @@ class FileInfoIndex {
                 this.removeContributionAndRebuildClass(previousClassKey, canonicalKey, prevWasClassdef, INVALID_CLASSDEF_REASON)
             }
 
-            this.contentRevision++
+            this.advanceRevision()
             return parsedCodeInfo
         }
 
@@ -634,7 +650,7 @@ class FileInfoIndex {
             this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
         }
 
-        this.contentRevision++
+        this.advanceRevision(previousClassKey == null ? canonicalKey : undefined)
         return parsedCodeInfo
     }
 
@@ -711,7 +727,7 @@ class FileInfoIndex {
             this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
         }
 
-        this.contentRevision++
+        this.advanceRevision()
         return true
     }
 
@@ -742,7 +758,7 @@ class FileInfoIndex {
             this.removeContributionAndRebuildClass(canonicalKey, canonicalKey, true, INVALID_CLASSDEF_REASON)
         }
 
-        this.contentRevision++
+        this.advanceRevision()
         return true
     }
 
@@ -822,7 +838,7 @@ class FileInfoIndex {
         }
 
         if (removedKeys.length > 0) {
-            this.contentRevision++
+            this.advanceRevision()
         }
 
         return removedKeys
@@ -1124,7 +1140,7 @@ class FileInfoIndex {
 
         if (filteredContributions.size === 0) {
             this.classAggregatesByClassdefKey.delete(classKey)
-            this.contentRevision++
+            this.advanceRevision()
             return
         }
 
@@ -1144,7 +1160,7 @@ class FileInfoIndex {
                     memberEntry.errorInfo = invalidateReasonIfNoClassdef
                 }
             }
-            this.contentRevision++
+            this.advanceRevision()
             return
         }
 
@@ -1167,7 +1183,7 @@ class FileInfoIndex {
                 memberEntry.errorInfo = undefined
             }
         }
-        this.contentRevision++
+        this.advanceRevision()
     }
 }
 
