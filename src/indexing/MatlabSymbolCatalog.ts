@@ -123,7 +123,7 @@ interface FileDeclarations {
 }
 
 interface InternalCatalogRecord {
-    id: string
+    fileOffset: number
     readonly canonicalKey: string
     readonly source: SymbolSourceRecord
     readonly dirKey: string | null
@@ -409,15 +409,23 @@ export default class MatlabSymbolCatalog {
         return file
     }
 
-    /** Replace an independent file without renumbering records or changing links in the previous catalog. */
+    /** Replace an independent file while preserving the previous catalog's records and links. */
     withUpdatedFile (fileInfoIndex: FileInfoIndex, key: string): MatlabSymbolCatalog | undefined {
         const replacement = MatlabSymbolCatalog.build({
             fileInfoIndex, eligibleKeys: new Set([key]), failedFiles: [], skippedFiles: []
         }).records
         if (replacement.length === 0 || replacement[0].pathContext.classFolder != null) return undefined
 
-        // A file occupies one contiguous range in URI order.
         const uri = replacement[0].source.uri
+        const start = this.fileStart(uri)
+        if (this.records[start]?.canonicalKey !== key || this.records[start].source.uri !== uri) return undefined
+        let after = start + 1
+        while (this.records[after]?.source.uri === uri) after++
+        const records = this.records.slice(0, start).concat(replacement, this.records.slice(after))
+        return new MatlabSymbolCatalog(records, this.failedFiles, this.skippedFiles)
+    }
+
+    private fileStart (uri: string): number {
         let start = 0
         let end = this.records.length
         while (start < end) {
@@ -425,20 +433,7 @@ export default class MatlabSymbolCatalog {
             if (this.records[mid].source.uri < uri) start = mid + 1
             else end = mid
         }
-        const after = start + replacement.length
-        // A change in declaration count shifts every subsequent response ID.
-        if (this.records[start]?.canonicalKey !== key ||
-            this.records[after - 1]?.source.uri !== uri ||
-            this.records[after]?.source.uri === uri) {
-            return undefined
-        }
-
-        const records = this.records.slice()
-        for (let i = 0; i < replacement.length; i++) {
-            replacement[i].id = records[start + i].id
-            records[start + i] = replacement[i]
-        }
-        return new MatlabSymbolCatalog(records, this.failedFiles, this.skippedFiles)
+        return start
     }
 
     static build (input: BuildMatlabSymbolCatalogInput): MatlabSymbolCatalog {
@@ -485,7 +480,7 @@ export default class MatlabSymbolCatalog {
 
             for (const { node, path, parent } of nodes) {
                 const record: InternalCatalogRecord = {
-                    id: '',
+                    fileOffset: 0,
                     canonicalKey: entry.canonicalKey,
                     source: sourceRecord,
                     dirKey,
@@ -512,14 +507,14 @@ export default class MatlabSymbolCatalog {
             }
         }
 
-        // Assign deterministic response-local IDs in canonical sorted order.
         rawRecords.sort(compareRecords)
-        for (let i = 0; i < rawRecords.length; i++) {
-            rawRecords[i].id = `s${i}`
-        }
 
         // Keep links in catalog order. Only the wire response needs child IDs.
-        for (const rec of rawRecords) {
+        let start = 0
+        for (let i = 0; i < rawRecords.length; i++) {
+            const rec = rawRecords[i]
+            if (rec.source.uri !== rawRecords[start].source.uri) start = i
+            rec.fileOffset = i - start
             const parentRec = parentRecordByChild.get(rec)
             parentRec?.lexicalChildren.push(rec)
         }
@@ -543,7 +538,7 @@ export default class MatlabSymbolCatalog {
         }
 
         // External concrete `@Class/method.m` implementations (strictly case-sensitive name === fileStem).
-        const externalImplsByClassId = new Map<string, InternalCatalogRecord[]>()
+        const externalImplsByClass = new Map<InternalCatalogRecord, InternalCatalogRecord[]>()
         for (const rec of rawRecords) {
             if (
                 rec.topLevel &&
@@ -557,10 +552,10 @@ export default class MatlabSymbolCatalog {
                 if (rec.dirKey != null) {
                     const ownerClass = atClassClassdefsByDir.get(rec.dirKey)
                     if (ownerClass != null) {
-                        let impls = externalImplsByClassId.get(ownerClass.id)
+                        let impls = externalImplsByClass.get(ownerClass)
                         if (impls == null) {
                             impls = []
-                            externalImplsByClassId.set(ownerClass.id, impls)
+                            externalImplsByClass.set(ownerClass, impls)
                         }
                         impls.push(rec)
 
@@ -583,7 +578,7 @@ export default class MatlabSymbolCatalog {
         // Assemble deterministic `logicalMembers` on every classdef (inline non-superseded + sorted external impls).
         for (const cls of allClassdefs) {
             const logicalMembers = cls.lexicalChildren.filter(member => member.hasImplementation !== true)
-            const extImpls = externalImplsByClassId.get(cls.id)
+            const extImpls = externalImplsByClass.get(cls)
             if (extImpls != null) {
                 extImpls.sort(compareRecords)
                 for (const impl of extImpls) {
@@ -604,6 +599,14 @@ export default class MatlabSymbolCatalog {
         const includeSet = options.includeKinds != null ? new Set<SymbolKind>(options.includeKinds) : null
         const excludeSet = options.excludeKinds != null ? new Set<SymbolKind>(options.excludeKinds) : null
         const depth = Math.max(0, options.depth)
+
+        // IDs are positions in this snapshot. Walk consecutive matches directly and
+        // locate sparse matches or cross-file children by their file and local offset.
+        let next = 0
+        const idFor = (record: InternalCatalogRecord): string => {
+            if (this.records[next] !== record) next = this.fileStart(record.source.uri) + record.fileOffset
+            return `s${next++}`
+        }
 
         const matchedRootIds: string[] = []
         const maxRemainingDepth = new Map<InternalCatalogRecord, number>()
@@ -635,7 +638,7 @@ export default class MatlabSymbolCatalog {
             if (!matches) {
                 continue
             }
-            matchedRootIds.push(rec.id)
+            matchedRootIds.push(idFor(rec))
             maxRemainingDepth.set(rec, depth)
         }
 
@@ -670,7 +673,7 @@ export default class MatlabSymbolCatalog {
                 emittedFiles.push({ revision: rec.source, symbols: [] })
             }
             emittedFiles[groupIndex].symbols.push({
-                id: rec.id,
+                id: idFor(rec),
                 name: rec.name,
                 ...(rec.overloadIndex != null ? { overloadIndex: rec.overloadIndex } : {}),
                 kind: rec.kind,
@@ -679,7 +682,7 @@ export default class MatlabSymbolCatalog {
                 containerName: rec.containerName,
                 range: rec.range,
                 selectionRange: rec.selectionRange,
-                ...(remDepth > 0 ? { childIds: this.selectedChildren(rec, options.view).map(child => child.id) } : {})
+                ...(remDepth > 0 ? { childIds: this.selectedChildren(rec, options.view).map(idFor) } : {})
             })
         }
 

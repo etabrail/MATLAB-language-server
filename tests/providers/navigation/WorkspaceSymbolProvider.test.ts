@@ -20,11 +20,11 @@ import { URI } from 'vscode-uri'
 import DocumentIndexer from '../../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../../src/indexing/FileInfoIndex'
 import Indexer from '../../../src/indexing/Indexer'
-import type {
-    AnalyzedSymbolQueryResult,
-    CatalogSymbolRecord,
-    SymbolQueryFile,
-    SymbolQueryResult
+import MatlabSymbolCatalog, {
+    type AnalyzedSymbolQueryResult,
+    type CatalogSymbolRecord,
+    type SymbolQueryFile,
+    type SymbolQueryResult
 } from '../../../src/indexing/MatlabSymbolCatalog'
 import { createHierarchicalDocumentSymbols } from '../../../src/indexing/MatlabSymbolTree'
 import { SourceIndex } from '../../../src/indexing/MatlabSourceRecovery'
@@ -635,6 +635,33 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.deepStrictEqual(root.childIds, [child.id])
         assert.strictEqual(child.name, 'again')
         assert.strictEqual(oldChild.name, 'inner')
+    })
+
+    it('preserves prior snapshots and class links when another file shrinks and grows', () => {
+        const files = { fileInfoIndex, eligibleKeys, failedFiles: [], skippedFiles: [] }
+        const original = MatlabSymbolCatalog.build(files)
+        const logical = { scopeKind: 'workspace', view: 'logical', selector: { kind: 'all', topLevelOnly: true }, depth: 2 } as const
+        const physical = { ...logical, view: 'physical', selector: { kind: 'all' } } as const
+        const widget = { ...logical, scopeKind: 'file', rootFileKey: canonicalFileKey(WIDGET_CLASS_URI) } as const
+        const before = original.query(logical)
+
+        let catalog = original
+        for (const nested of [false, true, false]) {
+            const children = nested ? [createRawFunction('child', [1, 9, 1, 14], [1, 0, 2, 3], { isPublic: false })] : []
+            storeClosedFixture(COMPILE_URI, createCodeInfo({ package: 'aa.scenario' }, [
+                createRawFunction('compile', [0, 9, 0, 16], [0, 0, nested ? 3 : 1, 3], { nestedScopes: children })
+            ]), nested ? 'function compile()\nfunction child()\nend\nend\n' : 'function compile()\nend\n')
+            const updated = catalog.withUpdatedFile(fileInfoIndex, canonicalFileKey(COMPILE_URI))
+            assert.ok(updated)
+            const rebuilt = MatlabSymbolCatalog.build(files)
+            for (const query of [physical, logical, widget]) {
+                assert.deepStrictEqual(updated.query(query), rebuilt.query(query))
+            }
+            const records = allSymbols(updated.query(physical))
+            assert.deepStrictEqual(records.map(rec => rec.id), records.map((_, i) => `s${i}`))
+            assert.deepStrictEqual(original.query(logical), before)
+            catalog = updated
+        }
     })
 
     it('includes both edits when two files change between catalog requests', async () => {

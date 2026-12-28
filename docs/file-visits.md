@@ -8,6 +8,7 @@ two workspace requests. See the [client measurements and commands](https://githu
 and [individual observations](https://github.com/etabrail/serena/blob/main/docs/_static/matlab-file-visits.csv).
 
 See [fresh edits in an open function](fresh-edits.md) for changes while a buffer stays open.
+See [discarding an unsaved edit](discard.md) for disk reuse and changes in declaration count.
 
 ## Where did the time go?
 

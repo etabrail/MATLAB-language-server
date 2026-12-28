@@ -5,7 +5,7 @@ import * as crypto from 'crypto'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
-import FileInfoIndex, { CodeInfo, IndexWriteToken } from './FileInfoIndex'
+import FileInfoIndex, { CodeInfo, FileIndexEntry, IndexWriteToken } from './FileInfoIndex'
 import updateFunctionParse from './UpdateFunctionParse'
 import withLocalDocumentReply from './LocalDocumentReply'
 import ParseResultStore, { computeParserId } from './ParseResultStore'
@@ -43,6 +43,12 @@ export interface IndexSingleResult {
 interface DiskSource {
     normalizedSource: string
     rawByteSha256: string
+}
+
+interface DiskParse {
+    uri: string
+    source: string
+    codeInfo: CodeInfo
 }
 
 interface RawBatchFileParseResult {
@@ -231,6 +237,7 @@ export async function discoverCodeFiles (
 }
 
 export default class Indexer {
+    private readonly diskParses = new WeakMap<Readonly<FileIndexEntry>, DiskParse>()
     private readonly parseContexts = new WeakMap<CodeInfo, { session: string | null, analysisLimit: number }>()
 
     constructor (
@@ -741,6 +748,13 @@ export default class Indexer {
             return { status: 'stale' }
         }
 
+        const entry = this.fileInfoIndex.getEntryByCanonicalKey(token.canonicalKey)
+        let diskParse: DiskParse | undefined
+        if (entry?.generation === token.generation) {
+            diskParse = this.diskParses.get(entry)
+            this.diskParses.delete(entry)
+        }
+
         if (hasNonFileUriScheme(uri)) {
             const deleted = this.fileInfoIndex.deleteFileIfTokenMatches(uri, token)
             return deleted ? { status: 'deleted' } : { status: 'stale' }
@@ -778,7 +792,7 @@ export default class Indexer {
                 : { status: 'stale' }
         }
 
-        const parseResult = await this.parseCode(normalizedCode, uri, analysisLimit)
+        const parseResult = await this.parseCode(normalizedCode, uri, analysisLimit, diskParse)
         if (parseResult.status === 'error') {
             const applied = this.fileInfoIndex.markFileFailed(uri, parseResult.errorInfo, token)
             return applied
@@ -883,14 +897,25 @@ export default class Indexer {
     private async parseCode (
         normalizedCode: string,
         uri: string,
-        analysisLimit: number
+        analysisLimit: number,
+        diskParse?: DiskParse
     ): Promise<{ status: 'ok', codeInfo: CodeInfo } | { status: 'error', errorInfo: string }> {
         const session = this.matlabLifecycleManager.getEstablishedSessionRevision()
+        if (diskParse != null && diskParse.source === normalizedCode && diskParse.uri === toCanonicalFileUri(uri)) {
+            const saved = this.parseContexts.get(diskParse.codeInfo)
+            if (saved?.session === session && saved.analysisLimit === analysisLimit) {
+                return { status: 'ok', codeInfo: diskParse.codeInfo }
+            }
+        }
         const entry = this.fileInfoIndex.getEntry(uri)
         const context = entry?.rawCodeInfo != null ? this.parseContexts.get(entry.rawCodeInfo) : undefined
         if (entry?.status === 'ok' && entry.rawCodeInfo != null &&
             context?.session === session && context.analysisLimit === analysisLimit &&
             entry.normalizedSourceText != null && entry.codeInfo?.uri === toCanonicalFileUri(uri)) {
+            // Keep one pre-edit parse for the visit, including when didOpen supplies unsaved text.
+            if (entry.lifecycleState === 'open' && entry.indexedOpenVersion == null) {
+                this.diskParses.set(entry, { uri: entry.codeInfo.uri, source: entry.normalizedSourceText, codeInfo: entry.rawCodeInfo })
+            }
             if (entry.normalizedSourceText === normalizedCode) return { status: 'ok', codeInfo: entry.rawCodeInfo }
             if (entry.lifecycleState === 'open' && entry.indexedOpenVersion != null) {
                 const codeInfo = updateFunctionParse(entry.rawCodeInfo, entry.normalizedSourceText, normalizedCode)

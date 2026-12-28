@@ -547,6 +547,55 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(mockMvm.feval.callCount, 2)
     })
 
+    it('restores the indexed disk function after successive unsaved edits', async () => {
+        const root = await createTempWorkspace()
+        const file = path.join(root, 'visit.m')
+        const source = 'function visit()\nend\n'
+        const uri = await writeTextFile(file, source)
+        mockMvm.feval.onFirstCall().resolves({ result: [createRawCodeInfo('visit')] })
+        mockMvm.feval.onSecondCall().resolves({ result: [createRawCodeInfo('draft')] })
+        mockMvm.feval.onThirdCall().resolves({ result: [createRawCodeInfo('revised')] })
+        await indexer.indexFileFromDisk(uri)
+
+        const draft = TextDocument.create(uri, 'matlab', 1, source.replace('visit', 'draft'))
+        documentIndexer.handleDocumentOpened(draft)
+        await documentIndexer.ensureDocumentIndexIsUpdated(draft)
+        const revised = TextDocument.create(uri, 'matlab', 2, source.replace('visit', 'revised'))
+        documentIndexer.handleDocumentChanged(revised)
+        await documentIndexer.ensureDocumentIndexIsUpdated(revised)
+        assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('revised'))
+
+        await writeTextFile(file, source.replace(/\n/g, '\r\n'))
+        assert.strictEqual((await documentIndexer.handleDocumentClosed(uri)).status, 'ok')
+        assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('visit'))
+        assert.strictEqual(fileInfoIndex.getEntry(uri)?.normalizedSourceText, source)
+        assert.strictEqual(mockMvm.feval.callCount, 3)
+    })
+
+    for (const change of ['disk file', 'session', 'analysis limit']) {
+        it(`parses the disk file again on discard after a change to the ${change}`, async () => {
+            const root = await createTempWorkspace()
+            const file = path.join(root, 'visit.m')
+            const uri = await writeTextFile(file, 'function visit()\nend\n')
+            const session = sinon.stub(lifecycleManager, 'getEstablishedSessionRevision').returns('first')
+            const name = change === 'disk file' ? 'saved' : 'visit'
+            mockMvm.feval.onFirstCall().resolves({ result: [createRawCodeInfo('visit')] })
+            mockMvm.feval.onSecondCall().resolves({ result: [createRawCodeInfo('draft')] })
+            mockMvm.feval.onThirdCall().resolves({ result: [createRawCodeInfo(name)] })
+            await indexer.indexFileFromDisk(uri)
+            const draft = TextDocument.create(uri, 'matlab', 1, 'function draft()\nend\n')
+            documentIndexer.handleDocumentOpened(draft)
+            await documentIndexer.ensureDocumentIndexIsUpdated(draft)
+
+            if (change === 'disk file') await writeTextFile(file, 'function saved()\nend\n')
+            if (change === 'session') session.returns('second')
+            if (change === 'analysis limit') currentSettings = createSettings({ maxFileSizeForAnalysis: 100 })
+            assert.strictEqual((await documentIndexer.handleDocumentClosed(uri)).status, 'ok')
+            assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has(name))
+            assert.strictEqual(mockMvm.feval.callCount, 3)
+        })
+    }
+
     it('parses identical text again after a session or analysis limit change', async () => {
         const root = await createTempWorkspace()
         const uri = await writeTextFile(path.join(root, 'visit.m'), 'function visit()\nend\n')
