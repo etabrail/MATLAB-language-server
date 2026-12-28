@@ -1447,7 +1447,11 @@ export async function verifyAndScanEntries (
         isUriInWorkspace: (targetUri: string): boolean => preparedByKey.has(canonicalFileKey(targetUri)),
         requireSingleParamForSelfReceiver: true
     }
-    for (const prep of preparedByKey.values()) {
+    const candidateFiles = target.kind === 'public_function' && deps.referenceFileCache != null &&
+        deps.referenceWorkspace?.files === preparedByKey
+        ? deps.referenceWorkspace.candidates(target.name)
+        : preparedByKey.values()
+    for (const prep of candidateFiles) {
         // Public function identifiers and exact imports spell the terminal name.
         // Ambiguous imports can affect any target, even without that spelling.
         if (target.kind === 'public_function' && !prep.hasAmbiguousImports &&

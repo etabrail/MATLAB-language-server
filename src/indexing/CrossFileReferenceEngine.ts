@@ -1368,8 +1368,11 @@ export async function runSingleCrossFileReferencesAttempt (
     )
     const skippedFiles = [...eligible.skippedFiles, ...(packaged?.skippedFiles ?? [])]
     const skippedKeySet = new Set(skippedFiles.map(uri => canonicalFileKey(uri)))
+    // Navigation snapshots validate the whole index revision, including unreturned files.
+    const cache = target.kind === 'public_function' && packaged == null ? deps.referenceFileCache : undefined
+    const workspace = cache?.open(eligible, snapshot.indexContentRevision)
     const scan = packaged == null || packaged.fileKeys.size === 0
-        ? await verifyAndScanEntries(effectiveEligibleKeys, target, deps, skippedKeySet, staticInheritance)
+        ? await verifyAndScanEntries(effectiveEligibleKeys, target, workspace == null ? deps : { ...deps, referenceWorkspace: workspace }, skippedKeySet, staticInheritance)
         : await verifyAndScanEntries(
             new Set([...effectiveEligibleKeys, ...packaged.fileKeys]),
             target,
@@ -1382,6 +1385,7 @@ export async function runSingleCrossFileReferencesAttempt (
         return { kind: 'invalidated', reason: 'Workspace or open documents changed during cross-file reference scan.' }
     }
 
+    if (workspace != null) cache?.remember(workspace, snapshot.indexContentRevision)
     const mergedFailedByKey = new Map(eligible.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
     for (const uri of [...scan.extraFailedFiles, ...(packaged?.failedFiles ?? [])]) {
         const key = canonicalFileKey(uri)

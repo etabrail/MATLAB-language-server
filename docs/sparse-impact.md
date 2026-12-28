@@ -1,5 +1,7 @@
 # Sparse references and test impact
 
+See the [follow-up on one to four hits in large workspaces](few-hits.md).
+
 Reverse searches repeatedly inspected the same declaration and
 repeated scope analysis for scripts containing a single `feval`.
 Fixing these costs helped test impact. Sparse reference results

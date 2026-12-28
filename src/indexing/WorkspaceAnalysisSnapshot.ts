@@ -309,7 +309,7 @@ export function collectEligibleWorkspaceKeys (
     config: Settings,
     deps: CollectEligibleWorkspaceKeysDeps
 ): EligibleWorkspaceFilesResult {
-    const keysToIndex = new Set<string>(wsState.eligibleFileKeys)
+    let keysToIndex = wsState.eligibleFileKeys
     const extraOpenFailedByKey = new Map<string, string>()
     const extraOpenSkippedByKey = new Map<string, string>()
     const eligibleOpenOkKeys = new Set<string>()
@@ -326,7 +326,10 @@ export function collectEligibleWorkspaceKeys (
         if (!isEligibleOpen) {
             continue
         }
-        keysToIndex.add(docKey)
+        if (!isDiscovered) {
+            if (keysToIndex === wsState.eligibleFileKeys) keysToIndex = new Set(keysToIndex)
+            keysToIndex.add(docKey)
+        }
         const entry = deps.trackedView != null
             ? deps.trackedView.getEntryByCanonicalKey(docKey)
             : deps.fileInfoIndex.getEntryByCanonicalKey(docKey)

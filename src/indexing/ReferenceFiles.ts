@@ -77,13 +77,63 @@ const findMentionedPathBuiltins = (sourceText: string): readonly string[] =>
         ? PATH_EVAL_BUILTINS.filter(name => new RegExp(`\\b${name}\\b`).test(sourceText))
         : []
 
-/** Ordered files for successive full-workspace scans in one tracked traversal. */
-export class ReferenceWorkspace {
-    readonly files = new Map<string, PreparedFile>()
-    readonly refreshKeys = new Set<string>()
-    readonly dispatchFiles = new Map<string, PreparedFile>()
+/** One navigation session keeps the last scan of an unchanged workspace. */
+export class ReferenceFileCache {
+    private last?: { revision: number, keys: string[], workspace: ReferenceWorkspace }
 
-    constructor (readonly eligible: EligibleWorkspaceFilesResult) {}
+    open (eligible: EligibleWorkspaceFilesResult, revision: number): ReferenceWorkspace {
+        const previous = this.last
+        if (previous != null && previous.revision === revision && this.sameKeys(previous.keys, eligible.keysToIndex)) {
+            return new ReferenceWorkspace(eligible, previous.workspace)
+        }
+        this.last = undefined
+        return new ReferenceWorkspace(eligible)
+    }
+
+    remember (workspace: ReferenceWorkspace, revision: number): void {
+        if (this.last?.revision === revision && this.last.workspace.files === workspace.files) return
+        this.last = { revision, keys: Array.from(workspace.eligible.keysToIndex), workspace }
+    }
+
+    private sameKeys (previous: readonly string[], current: ReadonlySet<string>): boolean {
+        if (previous.length !== current.size) return false
+        let i = 0
+        for (const key of current) {
+            if (key !== previous[i++]) return false
+        }
+        return true
+    }
+}
+
+/** Preserve scan order while refreshing path-sensitive and target-dependent files. */
+export class ReferenceWorkspace {
+    readonly files: Map<string, PreparedFile>
+    readonly refreshKeys: Set<string>
+    readonly dispatchFiles: Map<string, PreparedFile>
+    private readonly matching: Map<string, string[]>
+
+    constructor (readonly eligible: EligibleWorkspaceFilesResult, previous?: ReferenceWorkspace) {
+        // Only a scan with nothing to refresh can share its maps across concurrent requests.
+        const stable = previous?.refreshKeys.size === 0
+        this.files = stable ? previous.files : new Map(previous?.files)
+        this.dispatchFiles = stable ? previous.dispatchFiles : new Map(previous?.dispatchFiles)
+        this.refreshKeys = new Set(previous?.refreshKeys)
+        this.matching = previous?.matching ?? new Map()
+    }
+
+    candidates (name: string): Iterable<PreparedFile> {
+        const cached = this.matching.get(name)
+        if (cached != null) return cached.map(key => this.files.get(key) as PreparedFile)
+        const matches: PreparedFile[] = []
+        for (const file of this.files.values()) {
+            if (file.hasAmbiguousImports || file.sourceIndex?.text.includes(name) !== false) matches.push(file)
+        }
+        if (matches.length <= 64) {
+            if (this.matching.size === 8) this.matching.clear()
+            this.matching.set(name, matches.map(file => file.key))
+        }
+        return matches
+    }
 
     get keysToPrepare (): ReadonlySet<string> {
         return this.files.size === 0 ? this.eligible.keysToIndex : this.refreshKeys
@@ -93,7 +143,7 @@ export class ReferenceWorkspace {
         this.files.set(file.key, file)
         // Recheck path shadows and target-specific clear(which(...)) imports.
         // Reserve their place in both maps so refreshed entries stay in scan order.
-        const refresh = usesPathBuiltins || file.hasAmbiguousImports
+        const refresh = usesPathBuiltins || file.hasAmbiguousImports || preparedFiles.get(file.codeInfo) !== file
         if (refresh) this.refreshKeys.add(file.key)
         if (refresh || file.dynamic.runCalls.length > 0 || needsDispatchScan(file)) {
             this.dispatchFiles.set(file.key, file)
@@ -157,6 +207,17 @@ export async function prepareReferenceFiles (
         return trustedShippedBuiltinKeysByName
     }
 
+    // Sibling files share the same local shadow probes for this preparation pass.
+    const localShadows = new Map<string, boolean>()
+    const hasLocalShadow = async (candidate: string): Promise<boolean> => {
+        const known = localShadows.get(candidate)
+        if (known != null) return known
+        const found = entryKeySet.has(canonicalFileKey(candidate)) ||
+            await fs.access(candidate).then(() => true, () => false)
+        localShadows.set(candidate, found)
+        return found
+    }
+
     const detectOnPathShadowedPathBuiltins = async (
         entryUri: string,
         fileFsPath: string,
@@ -177,16 +238,9 @@ export async function prepareReferenceFiles (
                     path.join(dirPath, 'private', `${builtinName}.p`)
                 ]
                 for (const cand of candidatePaths) {
-                    if (entryKeySet.has(canonicalFileKey(cand))) {
+                    if (await hasLocalShadow(cand)) {
                         localShadow = true
                         break
-                    }
-                    try {
-                        await fs.access(cand)
-                        localShadow = true
-                        break
-                    } catch {
-                        // absent
                     }
                 }
             }

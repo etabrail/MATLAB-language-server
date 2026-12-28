@@ -25,6 +25,7 @@ import FileInfoIndex, {
     TrackedFileInfoView
 } from './FileInfoIndex'
 import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
+import { ReferenceFileCache } from './ReferenceFiles'
 import { runSingleCrossFileReferencesAttempt } from './CrossFileReferenceEngine'
 import {
     captureWorkspaceAnalysisSnapshot,
@@ -1310,6 +1311,8 @@ export type BoundAnalysisAttempt = Pick<BoundSourceGuard, 'beginSession' | 'prep
 type BoundAnalysis<T> = (attempt: BoundAnalysisAttempt) => Promise<T>
 
 export default class MatlabNavigationSession {
+    private readonly referenceFileCache = new ReferenceFileCache()
+
     constructor (
         private readonly deps: NavigationSessionDependencies,
         private readonly definitions: Pick<DefinitionSessions, 'prepareTargetSession'> = new DefinitionSessions(deps)
@@ -1536,6 +1539,7 @@ export default class MatlabNavigationSession {
             : { position: params.target.position, entity: undefined }
 
         const refDeps: CrossFileReferencesDependencies = {
+            referenceFileCache: this.referenceFileCache,
             fileInfoIndex: this.deps.fileInfoIndex,
             documentManager,
             documentIndexer: this.deps.documentIndexer,

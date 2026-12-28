@@ -13,7 +13,7 @@ import type { TextDocument } from 'vscode-languageserver-textdocument'
 import type WorkspaceIndexer from './WorkspaceIndexer'
 import type Indexer from './Indexer'
 import type PathResolver from '../providers/navigation/PathResolver'
-import type { ReferenceWorkspace } from './ReferenceFiles'
+import type { ReferenceFileCache, ReferenceWorkspace } from './ReferenceFiles'
 import type { RequestType } from './SymbolSearchService'
 
 export type ReferenceCompletenessStatus = 'complete' | 'partial' | 'unsupported'
@@ -71,6 +71,7 @@ export interface CrossFileReferencesDependencies extends TargetResolutionDepende
     readonly classHierarchyIndex?: ClassHierarchyIndex
     /** File analyses shared only by searches in the same tracked traversal. */
     readonly referenceWorkspace?: ReferenceWorkspace
+    readonly referenceFileCache?: ReferenceFileCache
     readonly activePathDirs?: readonly string[]
     readonly matlabCwd?: string | null
     readonly workspaceIndexTimeoutMs?: number

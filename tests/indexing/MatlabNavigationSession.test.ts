@@ -1413,6 +1413,46 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         })
     })
 
+    it('rechecks sparse callers after equal-size scope changes, edits and a new dynamic call', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const first = toCanonicalFileUri('file:///ws/first.m')
+        const second = toCanonicalFileUri('file:///ws/second.m')
+        const unused = toCanonicalFileUri('file:///ws/unused.m')
+        h.seedClosed(target, 'function target()\nend\n')
+        h.seedClosed(first, 'function first()\n    target();\nend\n')
+        h.seedClosed(second, 'function second()\n    target();\nend\n')
+        h.seedClosed(unused, 'function unused()\nend\n')
+        h.pathMap.set('target', target)
+        h.eligibleKeys.delete(canonicalFileKey(second))
+
+        const query = async () => await h.session.resolveReferences({
+            target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 9) },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+        const callers = async (): Promise<string[]> => {
+            const result = await query()
+            assertCompleteNavigation(result)
+            return result.files.flatMap(file => file.sites.map(() => file.revision.uri)).sort()
+        }
+
+        assert.deepStrictEqual(await callers(), [first])
+        assert.deepStrictEqual(await callers(), [first])
+        h.eligibleKeys.delete(canonicalFileKey(first))
+        h.eligibleKeys.add(canonicalFileKey(second))
+        h.bumpMutationEpoch()
+        assert.deepStrictEqual(await callers(), [second])
+
+        h.seedClosed(unused, 'function unused()\n    target();\nend\n')
+        assert.deepStrictEqual(await callers(), [second, unused])
+        h.seedClosed(second, 'function second()\n    feval(getenv("ENTRY_POINT"));\nend\n')
+        const changed = await query()
+        assert.strictEqual(changed.outcome, 'analyzed')
+        assert.deepStrictEqual(changed.unresolvedCandidates.map(item => [item.uri, item.causeCode]), [[second, 'dynamic_dispatch']])
+        assert.deepStrictEqual(await query(), changed)
+    })
+
     it('keeps repeated reference sites separate across private shadows and path changes', async () => {
         const h = createHarness()
         const target = toCanonicalFileUri('file:///ws/target.m')
