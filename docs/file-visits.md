@@ -7,6 +7,8 @@ edit and discard took **78.279 ms**, down from 118.799 ms. Both measurements inc
 two workspace requests. See the [client measurements and commands](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_file_visits.md)
 and [individual observations](https://github.com/etabrail/serena/blob/main/docs/_static/matlab-file-visits.csv).
 
+See [fresh edits in an open function](fresh-edits.md) for changes while a buffer stays open.
+
 ## Where did the time go?
 
 Server `1d70cb8` already had an [early reply for open documents](live-symbol-edits.md).

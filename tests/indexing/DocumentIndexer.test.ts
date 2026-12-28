@@ -9,6 +9,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer from '../../src/indexing/Indexer'
+import updateFunctionParse from '../../src/indexing/UpdateFunctionParse'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import NavigationSupportProvider from '../../src/providers/navigation/NavigationSupportProvider'
@@ -89,6 +90,63 @@ describe('DocumentIndexer', () => {
 
     afterEach(() => {
         sinon.restore()
+    })
+
+    function nestedParse (): CodeInfo {
+        const raw = createRawCodeInfo('main', 0)
+        const root = raw.globalScope.functionScopes[0]
+        const child = createRawCodeInfo('f1', 2).globalScope.functionScopes[0]
+        root.range = [0, 0, 5, 3]
+        child.range = [2, 0, 4, 3]
+        child.isPublic = false
+        child.inputArgs = ['v']
+        root.nestedScopes.push(child)
+        root.functionOrUnboundReferences.push({
+            name: 'f1', range: [1, 0, 1, 2], components: [{ name: 'f1', range: [1, 0, 1, 2] }]
+        })
+        return raw
+    }
+
+    const source = 'function main()\nf1(1);\nfunction f1(v)\ndisp(v);\nend\nend\n'
+
+    it('commits nested renames and literal edits across open versions without changing old ranges', async () => {
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+        const mvm = getMockMvm()
+        mvm.isReady.returns(true)
+        const raw = nestedParse()
+        mvm.feval.resolves({ result: [raw] })
+        indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+        const renamed = source.replaceAll('f1', 'advance')
+        const edited = renamed.replace('(1)', '(123)')
+        const doc = (v: number, text: string): TextDocument => TextDocument.create(uri, 'matlab', v, text)
+        await indexer.indexDocumentWithResult(doc(1, source), fileInfoIndex.markDocumentOpen(uri, 1))
+        await indexer.indexDocumentWithResult(doc(2, renamed), fileInfoIndex.markDocumentChanged(uri, 2))
+        await indexer.indexDocumentWithResult(doc(3, edited), fileInfoIndex.markDocumentChanged(uri, 3))
+        const entry = fileInfoIndex.getEntry(uri)
+        assert.strictEqual(entry?.indexedOpenVersion, 3)
+        assert.strictEqual(entry.normalizedSourceText, edited)
+        const current = entry.rawCodeInfo?.globalScope.functionScopes[0]
+        assert.deepStrictEqual(current?.nestedScopes[0].declarationNameId, { name: 'advance', range: [2, 9, 2, 16] })
+        assert.deepStrictEqual(current?.functionOrUnboundReferences[0].components, [{ name: 'advance', range: [1, 0, 1, 7] }])
+        assert.deepStrictEqual(raw, nestedParse())
+        sinon.assert.calledOnce(mvm.feval)
+
+        const inserted = edited.replace('disp(v);', 'v = v + 1;\ndisp(v);')
+        await indexer.indexDocumentWithResult(doc(4, inserted), fileInfoIndex.markDocumentChanged(uri, 4))
+        sinon.assert.calledTwice(mvm.feval)
+    })
+
+    it('leaves partial renames, existing names and changes to syntax to MATLAB', () => {
+        const raw = nestedParse()
+        for (const after of [
+            source.replace('f1', 'g'),
+            source.replaceAll('f1', 'v'),
+            source.replaceAll('f1', 'if'),
+            source.replace('main', 'other'),
+            source.replace('f1(1)', 'f1(1 + 2)')
+        ]) {
+            assert.strictEqual(updateFunctionParse(raw, source, after), undefined, after)
+        }
     })
 
     if (process.platform === 'win32') {

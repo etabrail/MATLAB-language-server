@@ -6,6 +6,7 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo, IndexWriteToken } from './FileInfoIndex'
+import updateFunctionParse from './UpdateFunctionParse'
 import withLocalDocumentReply from './LocalDocumentReply'
 import ParseResultStore, { computeParserId } from './ParseResultStore'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
@@ -889,8 +890,15 @@ export default class Indexer {
         const context = entry?.rawCodeInfo != null ? this.parseContexts.get(entry.rawCodeInfo) : undefined
         if (entry?.status === 'ok' && entry.rawCodeInfo != null &&
             context?.session === session && context.analysisLimit === analysisLimit &&
-            entry.normalizedSourceText === normalizedCode && entry.codeInfo?.uri === toCanonicalFileUri(uri)) {
-            return { status: 'ok', codeInfo: entry.rawCodeInfo }
+            entry.normalizedSourceText != null && entry.codeInfo?.uri === toCanonicalFileUri(uri)) {
+            if (entry.normalizedSourceText === normalizedCode) return { status: 'ok', codeInfo: entry.rawCodeInfo }
+            if (entry.lifecycleState === 'open' && entry.indexedOpenVersion != null) {
+                const codeInfo = updateFunctionParse(entry.rawCodeInfo, entry.normalizedSourceText, normalizedCode)
+                if (codeInfo != null) {
+                    this.parseContexts.set(codeInfo, context)
+                    return { status: 'ok', codeInfo }
+                }
+            }
         }
 
         const filePath = FileNameUtils.getFilePathFromUri(uri)
