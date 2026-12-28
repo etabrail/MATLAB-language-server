@@ -27,7 +27,7 @@ import Indexer, { IndexSingleResult } from '../../src/indexing/Indexer'
 import { SymbolQueryParams, SymbolQueryResult } from '../../src/indexing/MatlabSymbolCatalog'
 import WorkspaceIndexer from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
-import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
+import { MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
 import PathResolver from '../../src/providers/navigation/PathResolver'
@@ -228,9 +228,7 @@ export function startQuerySymbolsStdioHarness (options: StdioHarnessOptions): vo
             }
         }
         if (acceptedProtocol != null) {
-            initResult.capabilities.experimental = {
-                [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
-            }
+            initResult.capabilities.experimental = acceptedProtocol
         }
         return initResult
     })

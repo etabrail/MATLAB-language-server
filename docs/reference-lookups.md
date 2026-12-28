@@ -1,5 +1,7 @@
 # Repeated MATLAB calls in a reference search
 
+See [the follow-up study](reference-runs.md) for reference encoding and latency at 5,120 sites.
+
 The median round trip for 2,048 references fell from **28.543 to
 16.559 ms** with the same Serena client. The updated server won all
 32 rounds. The inclusive p95 fell from 33.792 to 23.213 ms.

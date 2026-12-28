@@ -25,7 +25,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex from '../../src/indexing/FileInfoIndex'
 import { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { Settings } from '../../src/lifecycle/ConfigurationManager'
-import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
+import { MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import {
     FieldPathPathSynchronizer,
@@ -328,9 +328,7 @@ export function startFieldAnalysisStdioHarness (options: FieldAnalysisStdioHarne
             }
         }
         if (acceptedProtocol != null) {
-            initResult.capabilities.experimental = {
-                [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
-            }
+            initResult.capabilities.experimental = acceptedProtocol
         }
         return initResult
     })

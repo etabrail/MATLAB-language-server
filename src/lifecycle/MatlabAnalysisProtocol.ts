@@ -9,10 +9,19 @@ export interface MatlabAnalysisProtocolCapability {
     readonly version: typeof MATLAB_ANALYSIS_PROTOCOL_VERSION
 }
 
-export class MatlabAnalysisProtocolSession {
-    private accepted: MatlabAnalysisProtocolCapability | null = null
+interface MatlabAnalysisCapabilities {
+    readonly [MATLAB_ANALYSIS_PROTOCOL_KEY]: MatlabAnalysisProtocolCapability
+    readonly matlabReferenceRuns?: true
+}
 
-    negotiateFromInitialize (capabilities: ClientCapabilities | undefined): MatlabAnalysisProtocolCapability | null {
+export class MatlabAnalysisProtocolSession {
+    private accepted: MatlabAnalysisCapabilities | null = null
+
+    get referenceRuns (): boolean {
+        return this.accepted?.matlabReferenceRuns === true
+    }
+
+    negotiateFromInitialize (capabilities: ClientCapabilities | undefined): MatlabAnalysisCapabilities | null {
         this.accepted = null
 
         const experimental: unknown = capabilities?.experimental
@@ -33,7 +42,11 @@ export class MatlabAnalysisProtocolSession {
             )
         }
 
-        this.accepted = { version: MATLAB_ANALYSIS_PROTOCOL_VERSION }
+        const runs = (experimental as Record<string, unknown>).matlabReferenceRuns === true
+        this.accepted = {
+            [MATLAB_ANALYSIS_PROTOCOL_KEY]: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION },
+            ...(runs ? { matlabReferenceRuns: true } : {})
+        }
         return this.accepted
     }
 

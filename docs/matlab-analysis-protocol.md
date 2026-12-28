@@ -382,7 +382,7 @@ Serena checks the source table against all returned locations before it filters 
 
 `matlab/definitionWithStatus`, `matlab/referencesWithStatus`, `matlab/resolveImplementations`, and `matlab/resolveOutgoingCalls` group all local navigation entities by committed file revision in `files`. None of these methods accepts or emits top-level `entities` or `sources`.
 
-Each file group has `revision` (the open or closed source record described above) and `entities`. Reference groups also carry `sites`. Local wire entities omit `uri`; their URI is the enclosing group's `revision.uri`. Entity IDs are unique across the entire response, including entities in other files. File groups are ordered by indexed URI, and entities keep registration order within each group. Field analysis, struct shape analysis, and mutation planning keep their own flat `sources` contracts.
+Each file group has `revision` (the open or closed source record described above) and `entities`. Reference groups also carry `sites` or the negotiated `runs` array. Local wire entities omit `uri`; their URI is the enclosing group's `revision.uri`. Entity IDs are unique across the entire response, including entities in other files. File groups are ordered by indexed URI, and entities keep registration order within each group. Field analysis, struct shape analysis, and mutation planning keep their own flat `sources` contracts.
 
 Outside references, every emitted group contains at least one entity; empty outcomes use `files: []`. A diagnostic alone never creates a group. Serena validates all groups, revisions, and response-wide ID closure before applying project rules, then derives each public entity's URI from its admitted snapshot.
 
@@ -424,7 +424,17 @@ Serena counts rejected matches in `dropped_locations` and rejected diagnostics i
 
 ### `matlab/referencesWithStatus`
 
-Each site has exactly `span`, `role`, and one owner field. `span` is the UTF-16 occurrence range. A resolved physical owner uses `ownerId` with a response-wide entity ID; an unresolved owner uses a closed `ownerIssue` code (`source_unavailable`, `parse_error`, `out_of_bounds`, `ambiguous_callable`, `ambiguous_section`, `ambiguous_class`, `boundary_straddle`). Legacy `ownerReason`, `range`, and nested `owner` representations are invalid. Serena derives the display explanation from `ownerIssue`. Owner attribution and site ordering are unchanged.
+The client can send `experimental.matlabReferenceRuns: true` beside the exact `matlabAnalysisProtocol` version object. The server echoes the flag only if it accepts both capabilities. Use the compact format only when both peers send `true` during initialization. Otherwise use the default v56 format. The choice applies to every file in this response and to no other request method.
+
+In compact mode each file has exactly `revision`, `entities` and `runs`. Each run has exactly `spans`, `role` and one of `ownerId` or `ownerIssue`. Group consecutive sites in file order. Start a new run when the role, owner ID or owner issue changes. Keep the distinction between an ID and an issue. Append four integers per site to the nonempty flat `spans` array in this order — start line, start character, end line, end character. Lines and UTF-16 character offsets are zero-based. The end is exclusive. For example, the following run encodes two calls to a six-character name.
+
+```json
+{"role":"identifier","ownerId":"e1","spans":[1,8,1,14,2,8,2,14]}
+```
+
+Use `runs: []` for an empty site list. Apply all site rules below to the expanded sequence. Preserve each file revision and check each owner link within that file.
+
+In the default format each site has exactly `span`, `role`, and one owner field. `span` is the UTF-16 occurrence range. A resolved physical owner uses `ownerId` with a response-wide entity ID; an unresolved owner uses a closed `ownerIssue` code (`source_unavailable`, `parse_error`, `out_of_bounds`, `ambiguous_callable`, `ambiguous_section`, `ambiguous_class`, `boundary_straddle`). Legacy `ownerReason`, `range`, and nested `owner` representations are invalid. Serena derives the display explanation from `ownerIssue`. Owner attribution and site ordering are unchanged.
 
 If a position selects no symbol, for example in a comment or in whitespace, return `RequestFailed` with `data.reason` set to `target_not_found`. Recheck the bound source first. A change to that source takes precedence and returns `ContentModified`. A verified named selection such as a script section remains valid even if its heading has no selectable token. A verified target with no references can have complete coverage.
 
@@ -433,7 +443,7 @@ The response also requires `files` and `unresolvedCandidates`. The target and sc
 | Outcome | Target and scope | Findings |
 | --- | --- | --- |
 | `analyzed` | Require `targetEntityId` and `symbolScope`. | Return all verified sites, including those with unresolved owners. |
-| `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Return only the target entity and its file with empty `sites`. |
+| `unsupported` with a verified target | Require `targetEntityId`. Include `symbolScope` only if known. | Return only the target entity and its file with empty `sites` or `runs`. |
 | `unsupported` without a verified target | Omit `targetEntityId` and `symbolScope`. | Return empty `files`. |
 
 #### Unresolved reference candidates
@@ -456,9 +466,9 @@ The response also requires `files` and `unresolvedCandidates`. The target and sc
 
 Candidate order, repeated findings and empty arrays are preserved. An excluded candidate still causes partial coverage and contributes one path-free dropped diagnostic. No endpoint accepts a candidate-level `reason`, `message`, legacy `cause`, or any other extra field.
 
-Each element of `files` has exactly three fields: `revision`, `entities`, and `sites`. `revision` is the open or closed source record described above. `entities` holds the target or resolved owners in that file. `sites` is an array of references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering leaves `sites` empty. Each other group must contain at least one site and may have empty `entities` when all of its sites have unresolved owners. Files mentioned only in diagnostics do not get a group.
+In the default format each file has exactly `revision`, `entities` and `sites`. `revision` is the open or closed source record described above. `entities` holds the target or resolved owners in that file. The site array contains references in that revision. Include one group per canonical file, ordered by indexed URI. Include the target entity's file even when declaration filtering removes all sites. Each other group must contain at least one site and may have empty `entities` when all of its sites have unresolved owners. Files mentioned only in diagnostics do not get a group.
 
-A site has exactly `span`, `role`, and either `ownerId` or `ownerIssue`. It inherits its URI from `revision`. `span` uses UTF-16 coordinates. `role` is one of `declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`. Each confirmed physical `(canonical file, span)` occurrence is classified once per attempt: target declaration ranges take `declaration`, verified physical constructs (`import`, `metaclass`, `string_dispatch`, `run_script`) take precedence over generic `identifier` evidence regardless of discovery order, and ranges are unique within each file group. `includeDeclaration` and `includeImports` filter finalized roles before caller files are pinned or owners resolved; standard LSP references, rename and safe delete project from the same per-attempt collection. Order sites by start position, end position and `role`.
+A default or expanded site has exactly `span`, `role`, and either `ownerId` or `ownerIssue`. It inherits its URI from `revision`. `span` uses UTF-16 coordinates. `role` is one of `declaration`, `identifier`, `import`, `metaclass`, `string_dispatch` or `run_script`. Each confirmed physical `(canonical file, span)` occurrence is classified once per attempt: target declaration ranges take `declaration`, verified physical constructs (`import`, `metaclass`, `string_dispatch`, `run_script`) take precedence over generic `identifier` evidence regardless of discovery order, and ranges are unique within each file group. `includeDeclaration` and `includeImports` filter finalized roles before caller files are pinned or owners resolved; standard LSP references, rename and safe delete project from the same per-attempt collection. Order sites by start position, end position and `role`.
 
 - A resolved owner uses `ownerId`. The entity must be in the same file group's `entities`. The groups contain exactly the target and resolved owners, with one record per ID.
 - An unresolved owner uses `ownerIssue` (one of `source_unavailable`, `parse_error`, `out_of_bounds`, `ambiguous_callable`, `ambiguous_section`, `ambiguous_class`, `boundary_straddle`). Keep the site. Serena derives partial coverage and the display explanation from `ownerIssue`.

@@ -41,6 +41,7 @@ import {
     OutgoingResult,
     ReferencesParams
 } from '../../src/providers/navigation/MatlabNavigationProtocol'
+import { encodeReferenceRuns } from '../../src/providers/navigation/ReferenceRuns'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
@@ -1480,6 +1481,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             role: 'identifier',
             ownerId: callerId
         })))
+        assert.deepStrictEqual(encodeReferenceRuns(callerFile).runs, [
+            { role: 'identifier', ownerId: callerId, spans: [1, 8, 1, 14, 2, 8, 2, 14] }
+        ])
         const scriptOwners = new Map(scriptFile.entities.map(entity => [entity.id, entity]))
         assert.deepStrictEqual(scriptFile.sites.map(site => {
             assert.ok('ownerId' in site)
@@ -1523,6 +1527,9 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
             role: 'identifier',
             ownerIssue: 'ambiguous_callable'
         }])
+        assert.deepStrictEqual(encodeReferenceRuns(callerFile).runs, [
+            { spans: [1, 8, 1, 14], role: 'identifier', ownerIssue: 'ambiguous_callable' }
+        ])
         assert.deepStrictEqual(targetFile.sites, [])
         assert.deepStrictEqual(targetFile.entities.map(entity => entity.id), [result.targetEntityId])
     })
@@ -1638,6 +1645,10 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(targetFile.sites, [
             { span: Range.create(0, 13, 0, 19), role: 'declaration', ownerId: targetOwnerId },
             { span: Range.create(1, 8, 1, 14), role: 'identifier', ownerId: targetOwnerId }
+        ])
+        assert.deepStrictEqual(encodeReferenceRuns(targetFile).runs, [
+            { spans: [0, 13, 0, 19], role: 'declaration', ownerId: targetOwnerId },
+            { spans: [1, 8, 1, 14], role: 'identifier', ownerId: targetOwnerId }
         ])
         assert.deepStrictEqual(liveCallerFile.sites, [
             { span: Range.create(1, 8, 1, 14), role: 'identifier', ownerId: callerOwnerId }

@@ -123,15 +123,21 @@ export class ReferenceOccurrenceCollector {
     }
 
     record (occurrence: RecordedReferenceOccurrence): void {
-        const reference = keyPreparedReference(occurrence.location, this.prepareFile(occurrence.location.uri))
-        const existing = this.byKey.get(reference.key)
+        const { uri, range } = occurrence.location
+        const { canonicalUri, fileKey } = this.prepareFile(uri)
+        const key = formatReferenceKey(fileKey, range)
+        const existing = this.byKey.get(key)
         if (existing?.role === 'declaration') {
             return
         }
         if (existing != null && ROLE_SPECIFICITY[existing.role] >= ROLE_SPECIFICITY[occurrence.role]) {
             return
         }
-        this.byKey.set(reference.key, { ...occurrence, ...reference })
+        const location = uri === canonicalUri ? occurrence.location : Location.create(canonicalUri, range)
+        const role = occurrence.role
+        this.byKey.set(key, role === 'string_dispatch' || role === 'run_script'
+            ? { key, fileKey, location, role, expression: occurrence.expression }
+            : { key, fileKey, location, role })
     }
 
     finalize (targetDeclarations: readonly Location[]): ReferenceOccurrences {

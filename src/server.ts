@@ -16,7 +16,8 @@ import {
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
-import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from './lifecycle/MatlabAnalysisProtocol'
+import { encodeReferenceRuns } from './providers/navigation/ReferenceRuns'
+import { MatlabAnalysisProtocolSession } from './lifecycle/MatlabAnalysisProtocol'
 import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
 import Logger from './logging/Logger'
@@ -391,9 +392,7 @@ export async function startServer (): Promise<void> {
         }
 
         if (acceptedProtocol != null) {
-            initResult.capabilities.experimental = {
-                [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
-            }
+            initResult.capabilities.experimental = acceptedProtocol
         }
 
         if (supportsPullDiagnostics) {
@@ -815,7 +814,8 @@ export async function startServer (): Promise<void> {
     })
 
     registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown, options) => {
-        return await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager, options)
+        const result = await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager, options)
+        return analysisProtocol.referenceRuns ? { ...result, files: result.files.map(encodeReferenceRuns) } : result
     })
 
     registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: unknown, options) => {

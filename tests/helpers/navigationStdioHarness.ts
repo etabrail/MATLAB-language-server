@@ -45,7 +45,8 @@ import { PackagedCodeMentions } from '../../src/indexing/PackagedCode'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import WorkspaceIgnoreMatcher from '../../src/utils/WorkspaceIgnoreMatcher'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
-import { MATLAB_ANALYSIS_PROTOCOL_KEY, MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
+import { encodeReferenceRuns } from '../../src/providers/navigation/ReferenceRuns'
+import { MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import PathSynchronizer from '../../src/lifecycle/PathSynchronizer'
@@ -889,9 +890,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             }
         }
         if (acceptedProtocol != null) {
-            initResult.capabilities.experimental = {
-                [MATLAB_ANALYSIS_PROTOCOL_KEY]: acceptedProtocol
-            }
+            initResult.capabilities.experimental = acceptedProtocol
         }
         return initResult
     })
@@ -1033,7 +1032,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             const result = await provider.handleReferencesWithStatusRequest(rawParams as any, liveDocumentManager)
             stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             writeStats()
-            return result
+            return analysisProtocol.referenceRuns ? { ...result, files: result.files.map(encodeReferenceRuns) } : result
         } catch (err: unknown) {
             stats.outcomes.push({
                 method,
