@@ -10,10 +10,12 @@ function initmatlabls (outFile, projectNotifications)
 
         % Ensure the language server code is on the path, but cannot be saved to the path
         folder = fileparts(mfilename('fullpath'));
-        matlabls.utils.preventSavingFolderToPath(genpath(folder));
+        release = version('-release');
+        releaseYear = sscanf(release, '%d', 1);
+        matlabls.utils.preventSavingFolderToPath(genpath(folder), releaseYear);
 
         % Shadow necessary functions
-        matlabls.setupShadows(folder);
+        matlabls.setupShadows(folder, releaseYear);
 
         % Headless clients can opt out of project open and close events.
         if nargin < 2 || projectNotifications
@@ -25,7 +27,7 @@ function initmatlabls (outFile, projectNotifications)
             s = settings;
             s.matlab.editor.OpenFileAtBreakpoint.TemporaryValue = false;
             s.matlab.editor.ReopenFilesOnRestart.TemporaryValue = false;
-            if ~isMATLABReleaseOlderThan('R2022a')
+            if releaseYear >= 2022
                 % setting introduced in R2022a
                 s.matlab.desktop.RestoreDesktopConfig.TemporaryValue = false;
             end
@@ -39,7 +41,7 @@ function initmatlabls (outFile, projectNotifications)
         matlabls.variableviewer.VariableViewerService.setupListeners();
 
         if nargin >= 1
-            logConnectionData(outFile)
+            logConnectionData(outFile, release)
         end
 
         disp('matlabls: Initialization complete')
@@ -60,17 +62,12 @@ function initmatlabls (outFile, projectNotifications)
     start(t);
 end
 
-function logConnectionData (outFile)
+function logConnectionData (outFile, release)
     data.pid = feature('getpid');
     data.version = version;
     data.port = matlabls.internal.CommunicationManager.getSecurePort();
     data.certFile = matlabls.internal.CommunicationManager.getCertificateLocation();
-    try
-        releaseInfo = matlabRelease;
-        data.release = releaseInfo.Release;
-    catch
-        data.release = ['R' version('-release')];
-    end
+    data.release = ['R' release];
     try
         data.sessionKey = dduxinternal.getSessionKey();
     catch

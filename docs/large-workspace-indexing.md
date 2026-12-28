@@ -1,5 +1,7 @@
 # Cold startup and indexing in large MATLAB workspaces
 
+See the [startup follow-up](matlab-startup.md) for launch to attachment with indexing disabled.
+
 The [previous index study](matlab-cold-workspace-indexing.md)
 reduced file handling and transport costs. The [first reference
 study](cold-references.md) found no consistent gain from sending

@@ -1,4 +1,4 @@
-function preventSavingFolderToPath (folder)
+function preventSavingFolderToPath (folder, releaseYear)
     % Prevents the provided folder from being saved to the MATLAB path
     % when the `addpath` function is called.
     %
@@ -9,15 +9,11 @@ function preventSavingFolderToPath (folder)
     folders = strsplit(folder, pathsep);
     for f = folders
         if strlength(f) > 0
-            doPreventSavePath(f)
+            if releaseYear < 2024
+                matlab.internal.language.ExcludedPathStore.getInstance.setExcludedPathEntry(f);
+            else
+                matlab.internal.path.ExcludedPathStore.addToCurrentExcludeList(f);
+            end
         end
-    end
-end
-
-function doPreventSavePath (folder)
-    if isMATLABReleaseOlderThan('R2024a')
-        matlab.internal.language.ExcludedPathStore.getInstance.setExcludedPathEntry(folder);
-    else
-        matlab.internal.path.ExcludedPathStore.addToCurrentExcludeList(folder);
     end
 end
