@@ -15,6 +15,7 @@ import {
 } from './DynamicDispatchAnalyzer'
 import { fixtureDirectoryVisit } from './ScopedExecution'
 import { prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import type { EligibleWorkspaceFilesResult } from './WorkspaceAnalysisSnapshot'
 import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
 
 export interface PreparedFile {
@@ -66,9 +67,45 @@ const findMentionedPathBuiltins = (sourceText: string): readonly string[] =>
         ? PATH_EVAL_BUILTINS.filter(name => new RegExp(`\\b${name}\\b`).test(sourceText))
         : []
 
+/** Ordered files for successive full-workspace scans in one tracked traversal. */
+export class ReferenceWorkspace {
+    readonly files = new Map<string, PreparedFile>()
+    readonly refreshKeys = new Set<string>()
+    readonly dispatchFiles = new Map<string, PreparedFile>()
+
+    constructor (readonly eligible: EligibleWorkspaceFilesResult) {}
+
+    get keysToPrepare (): ReadonlySet<string> {
+        return this.files.size === 0 ? this.eligible.keysToIndex : this.refreshKeys
+    }
+
+    record (file: PreparedFile, usesPathBuiltins: boolean): void {
+        this.files.set(file.key, file)
+        // Recheck path shadows and target-specific clear(which(...)) imports.
+        // Reserve their place in both maps so refreshed entries stay in scan order.
+        const refresh = usesPathBuiltins || file.hasAmbiguousImports
+        if (refresh) this.refreshKeys.add(file.key)
+        if (refresh || file.dynamic.runCalls.length > 0 || needsDispatchScan(file)) {
+            this.dispatchFiles.set(file.key, file)
+        }
+    }
+}
+
+export function needsDispatchScan ({ dynamic, codeInfo }: PreparedFile): boolean {
+    const refs = codeInfo.globalScopeInfo.functionOrUnboundReferences
+    return refs.has('clear') || refs.has('clearvars') || dynamic.evalCalls.length > 0 ||
+        dynamic.cdCalls.length > 0 || dynamic.pathMutations.length > 0 || dynamic.stringDispatchCalls.length > 0
+}
+
 type FilePreparationDependencies = Pick<CrossFileReferencesDependencies,
-'preparedFiles' | 'fileInfoIndex' | 'trackedView' | 'documentManager' | 'pathResolver' | 'pathSynchronizer'
+'referenceWorkspace' | 'fileInfoIndex' | 'trackedView' | 'documentManager' | 'pathResolver' | 'pathSynchronizer'
 >
+
+interface PreparedReferenceFiles {
+    readonly preparedByKey: ReadonlyMap<string, PreparedFile>
+    readonly dispatchFiles: ReadonlyMap<string, PreparedFile>
+    readonly extraFailedFiles: string[]
+}
 
 /** Resolve path builtins in one batch before checking each file for local shadows. */
 export async function prepareReferenceFiles (
@@ -76,9 +113,14 @@ export async function prepareReferenceFiles (
     skippedKeys: ReadonlySet<string>,
     definitionKey: string | undefined,
     deps: FilePreparationDependencies
-): Promise<{ preparedByKey: ReadonlyMap<string, PreparedFile>, extraFailedFiles: string[] }> {
+): Promise<PreparedReferenceFiles> {
     const extraFailedFiles: string[] = []
-    const preparedByKey = new Map<string, PreparedFile>()
+    // Private methods use a separate class folder search set.
+    const workspace = deps.referenceWorkspace?.eligible.keysToIndex === entryKeySet ? deps.referenceWorkspace : undefined
+    const preparedByKey = workspace?.files ?? new Map<string, PreparedFile>()
+    const keys = workspace?.keysToPrepare ?? entryKeySet
+    const dispatchFiles = workspace?.dispatchFiles ?? preparedByKey
+    if (keys.size === 0) return { preparedByKey, dispatchFiles, extraFailedFiles }
     let matlabRootLoaded = false
     let trustedShippedBuiltinKeysByName: Map<string, ReadonlySet<string>> | null = null
 
@@ -165,8 +207,7 @@ export async function prepareReferenceFiles (
         : deps.fileInfoIndex.getEntryByCanonicalKey(key)
 
     const mentions = new Map<string, readonly string[]>()
-    await prefetchExpressions(Array.from(entryKeySet).flatMap(key => {
-        if (deps.preparedFiles?.has(key) === true) return []
+    await prefetchExpressions(Array.from(keys).flatMap(key => {
         const entry = getEntry(key)
         const sourceIndex = SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)
         if (entry == null || sourceIndex == null) return []
@@ -175,14 +216,10 @@ export async function prepareReferenceFiles (
         return names.map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
     }), deps.pathResolver)
 
-    for (const key of entryKeySet) {
-        const cached = deps.preparedFiles?.get(key)
-        if (cached != null) {
-            preparedByKey.set(key, cached)
-            continue
-        }
+    for (const key of keys) {
         const entry = getEntry(key)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
+            workspace?.refreshKeys.add(key)
             if (!skippedKeys.has(key)) {
                 const failedUri = entry?.uri ?? (key.startsWith('file:') ? toCanonicalFileUri(key.slice(5)) : toCanonicalFileUri(key))
                 extraFailedFiles.push(failedUri)
@@ -259,9 +296,8 @@ export async function prepareReferenceFiles (
             ownedScopes,
             dynamic
         }
-        preparedByKey.set(key, prepared)
-        // Path shadows depend on the search set. A clear(which(...)) can name the current target.
-        if (names == null && !hasAmbiguousImports) deps.preparedFiles?.set(key, prepared)
+        if (workspace == null) preparedByKey.set(key, prepared)
+        else workspace.record(prepared, names != null)
     }
-    return { preparedByKey, extraFailedFiles }
+    return { preparedByKey, dispatchFiles, extraFailedFiles }
 }

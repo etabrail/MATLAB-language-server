@@ -683,6 +683,39 @@ describe('TestImpactEngine & protocol validation', () => {
         }
     })
 
+    it('traces successive indirect calls through an open wrapper with incomplete workspace coverage', async () => {
+        const h = createHarness([
+            { relPath: 'inner.m', source: 'function y = inner(x)\n    y = x;\nend\n' },
+            {
+                relPath: 'outer.m',
+                source: "function y = outer(x)\n    y = feval('inner', x);\nend\n",
+                diskSource: 'function y = outer(x)\n    y = x;\nend\n',
+                lifecycleState: 'open',
+                openVersion: 2
+            },
+            { relPath: 'test_outer.m', source: "assert(feval('outer', 1) == 1);\n" },
+            { relPath: 'broken.m', source: 'function broken(\n', markFailed: 'syntax error' },
+            { relPath: 'huge.m', source: 'function huge()\nend\n', markSkipped: 'too large' }
+        ])
+        try {
+            const result = await h.provider.handleResolveTestImpactRequest({
+                sources: [h.sourceRecordFor('inner.m')],
+                seeds: [{ kind: 'file', sourceId: 0 }],
+                maxDepth: 4,
+                maxNodes: 16
+            }, h.documentManager)
+            assert.strictEqual(result.outcome, 'analyzed')
+            assert.deepStrictEqual(result.failedFiles, [h.uriFor('broken.m')])
+            assert.deepStrictEqual(result.skippedFiles, [h.uriFor('huge.m')])
+            const entities = entityById(result)
+            assert.deepStrictEqual(result.selections.map(s => s.chainIds.map(id => entities.get(id)?.uri)), [
+                [h.uriFor('inner.m'), h.uriFor('outer.m'), h.uriFor('test_outer.m')]
+            ])
+        } finally {
+            h.cleanup()
+        }
+    })
+
     it('retains shared roots and seed diagnostics after exhausting the distinct node budget', async () => {
         const h = createHarness([{
             relPath: 'outer.m',

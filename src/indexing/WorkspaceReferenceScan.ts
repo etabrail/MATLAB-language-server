@@ -43,7 +43,7 @@ import {
     isStaticMethodTarget
 } from './ReferenceTarget'
 import type { UnresolvedCandidateInfo, CrossFileReferencesDependencies } from './ReferenceSearchTypes'
-import { prepareReferenceFiles, PreparedFile } from './ReferenceFiles'
+import { needsDispatchScan, prepareReferenceFiles, PreparedFile } from './ReferenceFiles'
 import { indexedPrivateFunction, RunBindingSuppressionContext } from './ReferenceBindings'
 import { StaticMatchClassDescriptor, StaticInheritanceContext } from './StaticMethodInheritance'
 import {
@@ -436,7 +436,7 @@ async function resolveCandidate (
 }
 
 export async function verifyAndScanEntries (
-    entryKeys: Iterable<string>,
+    entryKeySet: ReadonlySet<string>,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor | TestMethodTargetDescriptor,
     deps: CrossFileReferencesDependencies,
     skippedKeys: ReadonlySet<string>,
@@ -451,7 +451,6 @@ export async function verifyAndScanEntries (
         unresolvedCandidates.push(...staticInheritance.hierarchyIssues)
     }
 
-    const entryKeySet = new Set<string>(entryKeys)
     const staticMatchClasses: readonly StaticMatchClassDescriptor[] =
         isStaticMethodTarget(target)
             ? (staticInheritance?.matchClasses ?? [{
@@ -490,7 +489,7 @@ export async function verifyAndScanEntries (
         return names
     }
 
-    const { preparedByKey, extraFailedFiles } = await prepareReferenceFiles(
+    const { preparedByKey, dispatchFiles, extraFailedFiles } = await prepareReferenceFiles(
         entryKeySet, skippedKeys, binding?.canonicalDefKey, deps
     )
 
@@ -639,7 +638,7 @@ export async function verifyAndScanEntries (
 
     let needsActivePaths = false
     let needsMatlabCwd = false
-    for (const prep of preparedByKey.values()) {
+    for (const prep of dispatchFiles.values()) {
         if (!needsActivePaths && (prep.scopedRoot != null || prep.dynamic.stringDispatchCalls.some(c => c.testSelection != null) ||
             prep.setupRoot != null || prep.fixtureRoot != null || prep.visits.length > 0 ||
             prep.dynamic.pathMutations.some(pm => pm.kind === 'addpath' && pm.resolved))) {
@@ -749,7 +748,7 @@ export async function verifyAndScanEntries (
     // Pass 1 (Section 5b): run(...) resolution + bidirectional variable injection across ALL files
     // BEFORE Section 5a (`evalCalls`) so `scriptInjectedVarsAfterRunByScope` and
     // `callerInjectedVarsByScriptKey` are fully populated before inspecting any `evalc` site.
-    for (const prep of preparedByKey.values()) {
+    for (const prep of dispatchFiles.values()) {
         if (prep.dynamic.runCalls.length === 0) {
             continue
         }
@@ -968,12 +967,10 @@ export async function verifyAndScanEntries (
     }
 
     // Pass 2 (Sections 5a, 5a2, 5c): evalCalls, cdCalls, and pathMutations across all files
-    for (const prep of preparedByKey.values()) {
-        const { dynamic, codeInfo } = prep
-        const refs = codeInfo.globalScopeInfo.functionOrUnboundReferences
+    for (const prep of dispatchFiles.values()) {
+        if (!needsDispatchScan(prep)) continue
+        const refs = prep.codeInfo.globalScopeInfo.functionOrUnboundReferences
         const hasClear = refs.has('clear') || refs.has('clearvars')
-        if (!hasClear && dynamic.evalCalls.length === 0 && dynamic.cdCalls.length === 0 &&
-            dynamic.pathMutations.length === 0 && dynamic.stringDispatchCalls.length === 0) continue
 
         const fileUri = prep.uri
         const { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents } = buildPrepScopeHelpers(prep)
@@ -1431,7 +1428,6 @@ export async function verifyAndScanEntries (
         requireSingleParamForSelfReceiver: true
     }
     for (const prep of preparedByKey.values()) {
-        deps.trackedView?.getEntryByCanonicalKey(prep.key)
         // Public function identifiers and exact imports spell the terminal name.
         // Ambiguous imports can affect any target, even without that spelling.
         if (target.kind === 'public_function' && !prep.hasAmbiguousImports &&

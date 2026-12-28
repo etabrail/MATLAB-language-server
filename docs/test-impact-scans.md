@@ -1,5 +1,7 @@
 # MATLAB test-impact scans
 
+See [workspace reuse across reverse searches](impact-workspace.md) for the next set of trials.
+
 A test-impact search with 32 callers and 224 unrelated functions took
 **17.5 ms** in the median RPC, down from **76.4 ms**. The complete Serena
 request fell from 95.2 to 30.8 ms. Each caller had its own test script.

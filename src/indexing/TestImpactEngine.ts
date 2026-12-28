@@ -10,6 +10,7 @@ import {
     NavigationSessionDependencies
 } from './MatlabNavigationSession'
 import MatlabSymbolCatalog from './MatlabSymbolCatalog'
+import { ReferenceWorkspace } from './ReferenceFiles'
 import {
     captureWorkspaceAnalysisSnapshot,
     collectEligibleWorkspaceKeys,
@@ -209,6 +210,7 @@ async function runSingleTestImpactAttempt (
             classHierarchyIndex,
             releaseUnavailable: missingReleaseEnv,
             snapshot,
+            referenceWorkspace: new ReferenceWorkspace(eligible),
             workspace: wsState,
             config
         }, report)

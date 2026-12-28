@@ -1103,7 +1103,7 @@ export async function runSingleCrossFileReferencesAttempt (
                         discoveryError: wsEnsureError ?? wsState?.error ?? `Workspace indexing is unavailable (${wsState?.state ?? 'error'}) for cross-workspace caller analysis.`
                     }
                 } else {
-                    const eligible = collectEligibleWorkspaceKeys(wsState, cfg, deps)
+                    const eligible = deps.referenceWorkspace?.eligible ?? collectEligibleWorkspaceKeys(wsState, cfg, deps)
                     workspaceKeysForCallerCheck = eligible.keysToIndex
                     callerWorkspaceCoverage = eligible
                 }
@@ -1266,7 +1266,7 @@ export async function runSingleCrossFileReferencesAttempt (
         }
     }
 
-    const eligible = collectEligibleWorkspaceKeys(wsState, config, deps)
+    const eligible = deps.referenceWorkspace?.eligible ?? collectEligibleWorkspaceKeys(wsState, config, deps)
     const effectiveEligibleKeys = eligible.keysToIndex
     const snapshot = captureWorkspaceAnalysisSnapshot(deps, {
         workspaceState: wsState,
