@@ -1,6 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import { connect } from 'node:net'
+import ConfigurationManager, { Settings } from '../../src/lifecycle/ConfigurationManager'
 import sinon from 'sinon'
 import { Range, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
@@ -88,6 +90,63 @@ describe('DocumentIndexer', () => {
     afterEach(() => {
         sinon.restore()
     })
+
+    if (process.platform === 'win32') {
+        it('commits the current local parse before the regular reply and ignores late versions', async () => {
+            sinon.stub(matlabLifecycleManager, 'isLocalSession').get(() => true)
+            sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+            const mvm = getMockMvm()
+            mvm.isReady.returns(true)
+            indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+            const releaseOld = createDeferred()
+            const releaseMvm = createDeferred()
+            const started = createDeferred()
+            mvm.feval.callsFake(async (_handler: string, _outputs: number, [text, , , id]: string[]) => {
+                const name = text.includes('first') ? 'first' : 'second'
+                const data = createRawCodeInfo(name, 1)
+                data.sections.push({ name: 'Caf\u00e9 \u{1F600}', range: [0, 0, 3, 0], isExplicit: true })
+                if (name === 'first') {
+                    started.resolve()
+                    await releaseOld.promise
+                }
+                const pipe = connect('\\\\.\\pipe\\matlabls-index-' + id)
+                const bytes = Buffer.from(JSON.stringify(data))
+                const split = bytes.indexOf(0xF0) + 1
+                pipe.write(bytes.subarray(0, split))
+                pipe.end(bytes.subarray(split))
+                await releaseMvm.promise
+                return { result: [data] }
+            })
+
+            const doc = (version: number, name: string): TextDocument =>
+                TextDocument.create(uri, 'matlab', version, `%% Caf\u00e9 \u{1F600}\nfunction ${name}()\nend\n`)
+            const first = indexer.indexDocumentWithResult(doc(1, 'first'), fileInfoIndex.markDocumentOpen(uri, 1))
+            await started.promise
+            const second = await indexer.indexDocumentWithResult(doc(2, 'second'), fileInfoIndex.markDocumentChanged(uri, 2))
+            assert.strictEqual(second.status, 'ok')
+            releaseOld.resolve()
+            assert.strictEqual((await first).status, 'stale')
+            releaseMvm.resolve()
+            await nextEventLoopTurn()
+            const entry = fileInfoIndex.getEntry(uri)
+            assert.strictEqual(entry?.indexedOpenVersion, 2)
+            assert.strictEqual(entry?.rawCodeInfo?.sections[0].name, 'Caf\u00e9 \u{1F600}')
+            assert.ok(entry?.codeInfo?.globalScopeInfo.functionScopes.has('second'))
+        })
+
+        it('indexes the normal MATLAB response when there is no early reply', async () => {
+            sinon.stub(matlabLifecycleManager, 'isLocalSession').get(() => true)
+            sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+            const mvm = getMockMvm()
+            mvm.isReady.returns(true)
+            mvm.feval.resolves({ result: [createRawCodeInfo('regular', 0)] })
+            indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+            const doc = TextDocument.create(uri, 'matlab', 1, 'function regular()\nend\n')
+            const result = await indexer.indexDocumentWithResult(doc, fileInfoIndex.markDocumentOpen(uri, 1))
+            assert.strictEqual(result.status, 'ok')
+            assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('regular'))
+        })
+    }
 
     it('returns fresh symbol ranges when documentSymbol immediately follows didOpen', async () => {
         fileInfoIndex.parseAndStoreCodeInfo(uri, createRawCodeInfo('oldFunction', 0))

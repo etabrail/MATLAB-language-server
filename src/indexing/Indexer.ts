@@ -6,6 +6,7 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo, IndexWriteToken } from './FileInfoIndex'
+import withLocalDocumentReply from './LocalDocumentReply'
 import ParseResultStore, { computeParserId } from './ParseResultStore'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MVM from '../mvm/impl/MVM'
@@ -264,7 +265,8 @@ export default class Indexer {
                 : { status: 'stale' }
         }
 
-        const parseResult = await this.parseCodeWithMvm(normalizedCode, textDocument.uri, analysisLimit)
+        const localReply = process.platform === 'win32' && this.matlabLifecycleManager.isLocalSession
+        const parseResult = await this.parseCodeWithMvm(normalizedCode, textDocument.uri, analysisLimit, localReply)
         if (parseResult.status === 'error') {
             const applied = this.fileInfoIndex.markFileFailed(textDocument.uri, parseResult.errorInfo, writeToken)
             return applied
@@ -879,17 +881,19 @@ export default class Indexer {
     private async parseCodeWithMvm (
         normalizedCode: string,
         uri: string,
-        analysisLimit: number
+        analysisLimit: number,
+        localReply = false
     ): Promise<{ status: 'ok', codeInfo: CodeInfo } | { status: 'error', errorInfo: string }> {
         const filePath = FileNameUtils.getFilePathFromUri(uri)
 
-        try {
-            const response = await this.mvm.feval(
-                'matlabls.handlers.indexing.parseInfoFromDocument',
-                1,
-                [normalizedCode, filePath, analysisLimit]
-            )
+        const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> => {
+            const args: unknown[] = [normalizedCode, filePath, analysisLimit]
+            if (replyId != null) args.push(replyId)
+            return await this.mvm.feval('matlabls.handlers.indexing.parseInfoFromDocument', 1, args)
+        }
 
+        try {
+            const response = localReply ? await withLocalDocumentReply(request) : await request()
             if (response == null || 'error' in response) {
                 const msg = response?.error?.msg != null ? String(response.error.msg) : 'MVM error while parsing file'
                 Logger.error('Error received while parsing file:')
@@ -897,7 +901,7 @@ export default class Indexer {
                 return { status: 'error', errorInfo: msg }
             }
 
-            const codeInfo = parse(response.result[0]) as CodeInfo
+            const codeInfo: CodeInfo = 'codeInfo' in response ? response.codeInfo : parse(response.result[0])
 
             if (codeInfo.errorInfo != null && codeInfo.errorInfo.length > 0) {
                 return { status: 'error', errorInfo: codeInfo.errorInfo }

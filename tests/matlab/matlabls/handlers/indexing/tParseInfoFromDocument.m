@@ -463,6 +463,30 @@ classdef tParseInfoFromDocument < matlab.unittest.TestCase
             testCase.assertNotEmpty(result.globalScope.functionScopes);
         end
 
+        function testLocalReplyKeepsStringArrays (testCase)
+            testCase.assumeTrue(ispc);
+            NET.addAssembly('System.Core');
+            id = char(java.util.UUID.randomUUID());
+            pipe = System.IO.Pipes.NamedPipeServerStream(['matlabls-index-' id], ...
+                System.IO.Pipes.PipeDirection.InOut, 1, ...
+                System.IO.Pipes.PipeTransmissionMode.Byte, ...
+                System.IO.Pipes.PipeOptions.Asynchronous, 65536, 65536);
+            cleanup = onCleanup(@() pipe.Dispose());
+            waiting = pipe.BeginWaitForConnection([], []);
+
+            filePath = fullfile(pwd, 'testData', '+package', 'sampleFunction.m');
+            code = fileread(filePath);
+            regular = matlabls.handlers.indexing.parseInfoFromDocument(code, filePath, 0, id);
+            testCase.assertTrue(waiting.AsyncWaitHandle.WaitOne(int32(2000)));
+            pipe.EndWaitForConnection(waiting);
+            reader = System.IO.StreamReader(pipe);
+            early = jsondecode(char(reader.ReadToEnd()));
+
+            testCase.verifyEqual(early.package, cellstr(regular.package));
+            testCase.verifyEqual(early.sections(1).name, cellstr(regular.sections{1}.name));
+            testCase.verifyEqual(early.globalScope.functionScopes(1).declarationNameId.name, 'sampleFunction');
+        end
+
         function testParsingEmptyFile (testCase)
             import matlab.unittest.constraints.HasField
 

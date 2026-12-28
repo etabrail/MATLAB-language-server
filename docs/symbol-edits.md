@@ -9,6 +9,8 @@ from `didChange` through the first result fell from **110.410 to
 gives reproduction commands, both launch orders, checks at smaller
 sizes and full catalog results.
 
+See the [live edit study](live-symbol-edits.md) for the cost of returning a fresh MATLAB parse.
+
 ## Why the previous comparison changed direction
 
 The [previous study](symbol-query-costs.md) observed that the first

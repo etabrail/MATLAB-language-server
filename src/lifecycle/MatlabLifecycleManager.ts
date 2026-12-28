@@ -5,7 +5,7 @@ import { EventEmitter } from 'events'
 import ConfigurationManager, { Argument, ConnectionTiming } from './ConfigurationManager'
 import LifecycleNotificationHelper from './LifecycleNotificationHelper'
 import { MatlabConnection } from './MatlabCommunicationManager'
-import MatlabSession, { ConnectionState, launchNewMatlab, connectToMatlab } from './MatlabSession'
+import MatlabSession, { ConnectionState, LocalMatlabSession, launchNewMatlab, connectToMatlab } from './MatlabSession'
 
 export default class MatlabLifecycleManager {
     eventEmitter = new EventEmitter()
@@ -154,6 +154,10 @@ export default class MatlabLifecycleManager {
      */
     hasEstablishedMatlabSession (): boolean {
         return this.matlabSession != null
+    }
+
+    get isLocalSession (): boolean {
+        return this.matlabSession instanceof LocalMatlabSession
     }
 
     /**
