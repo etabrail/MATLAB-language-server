@@ -1,5 +1,7 @@
 # Cold workspace indexing and live MATLAB parsing
 
+See the [large workspace study](large-workspace-indexing.md) for startup and grouped parsing trials.
+
 Serena now sends up to 100 normalized source texts in one MATLAB call.
 On the 200-file workspace the median initial index fell from 5265.5 to
 3465.5 ms. All six pairs improved. The smallest saving was 1442 ms.

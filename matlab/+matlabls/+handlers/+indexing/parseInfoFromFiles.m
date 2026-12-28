@@ -1,4 +1,4 @@
-function [results, handlerMs] = parseInfoFromFiles (filePaths, analysisLimit, sources)
+function [results, handlerMs, grouped] = parseInfoFromFiles (filePaths, analysisLimit, sources)
     % PARSEINFOFROMFILES Sequentially parses a list of MATLAB files in the MVM process.
     %
     % Runs sequentially in the MVM (never on backgroundPool, because computeCodeData.p
@@ -24,7 +24,9 @@ function [results, handlerMs] = parseInfoFromFiles (filePaths, analysisLimit, so
 
     % Copyright 2026 The MathWorks, Inc.
 
+    % The third output counts files parsed in groups.
     started = tic;
+    grouped = 0;
     if nargin < 2 || isempty(analysisLimit)
         analysisLimit = 0;
     end
@@ -44,9 +46,14 @@ function [results, handlerMs] = parseInfoFromFiles (filePaths, analysisLimit, so
     end
 
     numFiles = numel(filePathStrings);
-    results = cell(1, numFiles);
+    if nargin == 3 && analysisLimit == 0 && numFiles > 1
+        results = matlabls.handlers.indexing.parseFunctionGroups(filePathStrings, sources);
+        grouped = nnz(~cellfun(@isempty, results));
+    else
+        results = cell(1, numFiles);
+    end
 
-    for idx = 1:numFiles
+    for idx = find(cellfun(@isempty, results))
         filePath = char(filePathStrings(idx));
         try
             if nargin == 3

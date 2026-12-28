@@ -355,6 +355,7 @@ export default class Indexer {
         const skippedFiles: string[] = []
 
         let parsed = 0
+        let grouped = 0
         let batches = 0
         let matlabMs = 0
         let lookupMs = 0
@@ -494,7 +495,7 @@ export default class Indexer {
                 const parseStart = performance.now()
                 rawResponse = targetsToParse.length === 0
                     ? { result: [] }
-                    : await this.mvm.feval('matlabls.handlers.indexing.parseInfoFromFiles', 2, args)
+                    : await this.mvm.feval('matlabls.handlers.indexing.parseInfoFromFiles', 3, args)
                 if (targetsToParse.length > 0) {
                     const elapsed = performance.now() - parseStart
                     const handler = Number(parse(rawResponse?.result?.[1]) ?? 0)
@@ -506,6 +507,7 @@ export default class Indexer {
                     parsed += targetsToParse.length
                     matlabMs += elapsed
                     handlerMs += handler
+                    grouped += Number(parse(rawResponse?.result?.[2]) ?? 0)
                 }
             } catch (err) {
                 const fatalError = `Error caught while indexing file batch: ${String(err)}`
@@ -625,6 +627,7 @@ export default class Indexer {
 
         Logger.log(`Workspace parse counts ${JSON.stringify({
             parsed,
+            grouped,
             batches,
             matlabMs: Math.round(matlabMs),
             lookupMs: Math.round(lookupMs),
