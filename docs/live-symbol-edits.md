@@ -8,6 +8,8 @@ for the comparison. The updated local Windows path took **24.498 ms**
 at the median versus 91.552 ms with the same client. See the
 [paired results and commands](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_live_edits.md).
 
+See [opening and closing indexed files](file-visits.md) for disk changes and parse reuse.
+
 ## Locate the delay
 
 An immediate `matlab/querySymbols` request flushes pending edits before

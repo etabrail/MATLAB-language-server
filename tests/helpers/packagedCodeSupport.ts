@@ -4,6 +4,7 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import PackagedCodeReader from '../../src/indexing/PackagedCode'
+import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import { canonicalFileKey, toCanonicalFileUri } from '../../src/utils/CanonicalUriUtils'
 
 interface PackagedFile {
@@ -17,7 +18,7 @@ export class PackagedCodeFixture {
 
     constructor (private readonly rootDir: string) {}
 
-    readonly reader = new PackagedCodeReader({} as any, {
+    readonly reader = new PackagedCodeReader(new MatlabLifecycleManager(), {
         isReady: () => true,
         feval: async (functionName: string, _nargout: number, args: any[]) => ({
             result: [functionName.endsWith('.readPackagedCode')

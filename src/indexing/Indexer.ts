@@ -230,6 +230,8 @@ export async function discoverCodeFiles (
 }
 
 export default class Indexer {
+    private readonly parseContexts = new WeakMap<CodeInfo, { session: string | null, analysisLimit: number }>()
+
     constructor (
         private readonly matlabLifecycleManager: MatlabLifecycleManager,
         private readonly mvm: MVM,
@@ -265,8 +267,7 @@ export default class Indexer {
                 : { status: 'stale' }
         }
 
-        const localReply = process.platform === 'win32' && this.matlabLifecycleManager.isLocalSession
-        const parseResult = await this.parseCodeWithMvm(normalizedCode, textDocument.uri, analysisLimit, localReply)
+        const parseResult = await this.parseCode(normalizedCode, textDocument.uri, analysisLimit)
         if (parseResult.status === 'error') {
             const applied = this.fileInfoIndex.markFileFailed(textDocument.uri, parseResult.errorInfo, writeToken)
             return applied
@@ -349,6 +350,7 @@ export default class Indexer {
         }
 
         const { maxFileSizeForAnalysis: analysisLimit, workspaceIndexSourceBatchSize } = await ConfigurationManager.getConfiguration()
+        const context = { session: this.matlabLifecycleManager.getEstablishedSessionRevision(), analysisLimit }
         // Keep the disk reader's early size rejection when analysis is limited.
         const sourceBatchSize = analysisLimit === 0 ? workspaceIndexSourceBatchSize : undefined
         const batchSize = Math.max(1, options.batchSize ?? sourceBatchSize ?? DEFAULT_INDEX_BATCH_SIZE)
@@ -596,6 +598,7 @@ export default class Indexer {
                         item.rawByteSha256
                     )
                     if (committed != null) {
+                        this.parseContexts.set(item.codeData, context)
                         indexedFiles.push(file.uri)
                         if (targetsToParse.some(t => t.file === file)) {
                             await options.parseResults?.add({
@@ -774,7 +777,7 @@ export default class Indexer {
                 : { status: 'stale' }
         }
 
-        const parseResult = await this.parseCodeWithMvm(normalizedCode, uri, analysisLimit)
+        const parseResult = await this.parseCode(normalizedCode, uri, analysisLimit)
         if (parseResult.status === 'error') {
             const applied = this.fileInfoIndex.markFileFailed(uri, parseResult.errorInfo, token)
             return applied
@@ -875,17 +878,22 @@ export default class Indexer {
         await this.indexFileFromDisk(uri, writeToken)
     }
 
-    /**
-     * Retrieves data about classes, functions, and variables from the given normalized code.
-     */
-    private async parseCodeWithMvm (
+    /** Reuse only the raw MATLAB result. The caller commits the current source and generation. */
+    private async parseCode (
         normalizedCode: string,
         uri: string,
-        analysisLimit: number,
-        localReply = false
+        analysisLimit: number
     ): Promise<{ status: 'ok', codeInfo: CodeInfo } | { status: 'error', errorInfo: string }> {
-        const filePath = FileNameUtils.getFilePathFromUri(uri)
+        const session = this.matlabLifecycleManager.getEstablishedSessionRevision()
+        const entry = this.fileInfoIndex.getEntry(uri)
+        const context = entry?.rawCodeInfo != null ? this.parseContexts.get(entry.rawCodeInfo) : undefined
+        if (entry?.status === 'ok' && entry.rawCodeInfo != null &&
+            context?.session === session && context.analysisLimit === analysisLimit &&
+            entry.normalizedSourceText === normalizedCode && entry.codeInfo?.uri === toCanonicalFileUri(uri)) {
+            return { status: 'ok', codeInfo: entry.rawCodeInfo }
+        }
 
+        const filePath = FileNameUtils.getFilePathFromUri(uri)
         const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> => {
             const args: unknown[] = [normalizedCode, filePath, analysisLimit]
             if (replyId != null) args.push(replyId)
@@ -893,6 +901,7 @@ export default class Indexer {
         }
 
         try {
+            const localReply = process.platform === 'win32' && this.matlabLifecycleManager.isLocalSession
             const response = localReply ? await withLocalDocumentReply(request) : await request()
             if (response == null || 'error' in response) {
                 const msg = response?.error?.msg != null ? String(response.error.msg) : 'MVM error while parsing file'
@@ -907,6 +916,7 @@ export default class Indexer {
                 return { status: 'error', errorInfo: codeInfo.errorInfo }
             }
 
+            this.parseContexts.set(codeInfo, { session, analysisLimit })
             return { status: 'ok', codeInfo }
         } catch (err) {
             const msg = String(err)

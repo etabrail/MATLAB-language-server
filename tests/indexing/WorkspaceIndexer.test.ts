@@ -521,6 +521,52 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(fileInfoIndex.hasCodeInfo(uriA), false)
     })
 
+    it('reuses the indexed parse across an unchanged visit and reads the disk again on close', async () => {
+        const root = await createTempWorkspace()
+        const file = path.join(root, 'visit.m')
+        const source = 'function visit()\nend\n'
+        const uri = await writeTextFile(file, '\uFEFF' + source.replace(/\n/g, '\r\n'))
+        mockMvm.feval.onFirstCall().resolves({ result: [createRawCodeInfo('visit')] })
+        mockMvm.feval.onSecondCall().resolves({ result: [createRawCodeInfo('changed')] })
+        assert.strictEqual((await indexer.indexFileFromDisk(uri)).status, 'ok')
+
+        const doc = TextDocument.create(uri, 'matlab', 3, source)
+        documentIndexer.handleDocumentOpened(doc)
+        assert.ok(await documentIndexer.ensureDocumentIndexIsUpdated(doc))
+        assert.strictEqual(fileInfoIndex.getEntry(uri)?.indexedOpenVersion, 3)
+        assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('visit'))
+        assert.strictEqual((await documentIndexer.handleDocumentClosed(uri)).status, 'ok')
+        assert.strictEqual(fileInfoIndex.getEntry(uri)?.lifecycleState, 'closed')
+        assert.strictEqual(mockMvm.feval.callCount, 1)
+
+        documentIndexer.handleDocumentOpened(doc)
+        await documentIndexer.ensureDocumentIndexIsUpdated(doc)
+        await writeTextFile(file, 'function changed()\nend\n')
+        assert.strictEqual((await documentIndexer.handleDocumentClosed(uri)).status, 'ok')
+        assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('changed'))
+        assert.strictEqual(mockMvm.feval.callCount, 2)
+    })
+
+    it('parses identical text again after a session or analysis limit change', async () => {
+        const root = await createTempWorkspace()
+        const uri = await writeTextFile(path.join(root, 'visit.m'), 'function visit()\nend\n')
+        mockMvm.feval.callsFake(async () => ({ result: [createRawCodeInfo('visit')] }))
+        const session = sinon.stub(lifecycleManager, 'getEstablishedSessionRevision').returns('first')
+        assert.strictEqual((await indexer.indexFileFromDisk(uri)).status, 'ok')
+
+        session.returns('second')
+        assert.strictEqual((await indexer.indexFileFromDisk(uri)).status, 'ok')
+        assert.strictEqual(mockMvm.feval.callCount, 2)
+
+        currentSettings = createSettings({ maxFileSizeForAnalysis: 100 })
+        assert.strictEqual((await indexer.indexFileFromDisk(uri)).status, 'ok')
+        assert.strictEqual(mockMvm.feval.callCount, 3)
+
+        currentSettings = createSettings({ maxFileSizeForAnalysis: 10 })
+        assert.strictEqual((await indexer.indexFileFromDisk(uri)).status, 'skippedSizeLimit')
+        assert.strictEqual(mockMvm.feval.callCount, 3)
+    })
+
     it('enforces UTF-16 maxFileSizeForAnalysis with single BOM strip and CRLF normalization before MVM parsing', async () => {
         const root = await createTempWorkspace()
         // BOM (3 bytes) + CRLF (2 bytes -> 1 LF) + non-BMP 🚀 (4 bytes -> 2 UTF-16 units)

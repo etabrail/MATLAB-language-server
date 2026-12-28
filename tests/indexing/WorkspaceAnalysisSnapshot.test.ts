@@ -262,7 +262,7 @@ describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
                 isReady: () => true,
                 feval: sinon.stub().resolves({ result: [makeEmptyCodeInfo()] })
             } as unknown as MVM
-            const fakeLifecycle = {} as unknown as MatlabLifecycleManager
+            const fakeLifecycle = new MatlabLifecycleManager()
 
             sinon.stub(ConfigurationManager, 'getConfiguration').resolves({
                 installPath: '',
@@ -500,7 +500,7 @@ describe('WorkspaceAnalysisSnapshot (Wave 3.1 Hardening)', () => {
                 ignoredPathsBaseUri: ''
             })
 
-            const indexer = new Indexer({} as unknown as MatlabLifecycleManager, fakeMvm, fileInfoIndex)
+            const indexer = new Indexer(new MatlabLifecycleManager(), fakeMvm, fileInfoIndex)
             const batchRes = await indexer.indexFiles(files)
 
             assert.strictEqual(batchRes.status, 'partial')
