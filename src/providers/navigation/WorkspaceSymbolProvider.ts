@@ -13,9 +13,11 @@ import SymbolQueryAnalysisSession, {
 import WorkspaceSymbolCatalog from './WorkspaceSymbolCatalog'
 
 class WorkspaceSymbolProvider {
-    private readonly workspaceCatalog = new WorkspaceSymbolCatalog(this.services.fileInfoIndex)
+    private readonly workspaceCatalog: WorkspaceSymbolCatalog
 
-    constructor (private readonly services: SymbolQueryAnalysisServices) {}
+    constructor (private readonly services: SymbolQueryAnalysisServices) {
+        this.workspaceCatalog = new WorkspaceSymbolCatalog(services.fileInfoIndex)
+    }
 
     /**
      * Handles standard LSP `workspace/symbol` requests (e.g. VS Code Ctrl+T / Cmd+T).

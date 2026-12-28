@@ -1,5 +1,7 @@
 # Workspace symbol query performance
 
+See the [follow-up on queries after a file change](workspace-symbol-rebuilds.md).
+
 See [MATLAB startup, parsing and the first workspace index](matlab-startup-and-indexing.md) for measurements from a fresh process.
 
 On a 512-file workspace, the median time for a second exact lookup fell from

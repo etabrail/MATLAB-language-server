@@ -240,13 +240,12 @@ export function buildPhysicalFileSymbolTree (
         })
     }
 
-    const ownFileKey = canonicalFileKey(codeInfo.uri)
     codeInfo.globalScopeInfo.functionScopes.forEach(functionInfo => {
-        if (
-            functionInfo.functionScopeInfo != null &&
-            canonicalFileKey(getScopeUri(functionInfo.functionScopeInfo)) === ownFileKey
-        ) {
-            roots.push(createFunctionSymbolNode(functionInfo.functionScopeInfo))
+        const scope = functionInfo.functionScopeInfo
+        if (scope == null) return
+        const uri = getScopeUri(scope)
+        if (uri === codeInfo.uri || canonicalFileKey(uri) === canonicalFileKey(codeInfo.uri)) {
+            roots.push(createFunctionSymbolNode(scope))
         }
     })
 

@@ -2,12 +2,14 @@
 
 import { Range, SymbolInformation, SymbolKind } from 'vscode-languageserver'
 import { buildCommittedSource, matchesIndexedFile, SymbolSourceRecord } from './CommittedSource'
-import FileInfoIndex, { TrackedFileInfoView } from './FileInfoIndex'
+import FileInfoIndex, { FileIndexEntry, MatlabCodeInfo, TrackedFileInfoView } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
     buildPhysicalFileSymbolTree,
     CALLABLE_KINDS,
     MatlabPathContext,
+    PhysicalSymbolNode,
+    PhysicalSymbolPathInfo,
     parseMatlabPathContext,
     StructuredQualifiedSegments,
     SymbolPathSegment,
@@ -107,6 +109,17 @@ export interface ExecuteSymbolCatalogQueryOptions {
     readonly depth: number
     /** When set (e.g. file-scoped logical class query), only declarations physically in this canonical key may match as roots. */
     readonly rootFileKey?: string
+}
+
+interface FileDeclaration {
+    readonly node: PhysicalSymbolNode
+    readonly path: PhysicalSymbolPathInfo
+    readonly parent?: number
+}
+
+interface FileDeclarations {
+    readonly ctx: MatlabPathContext
+    readonly nodes: readonly FileDeclaration[]
 }
 
 interface InternalCatalogRecord {
@@ -334,6 +347,7 @@ export function matchesNamedSelector (
  * prototype-to-implementation linking, exact selector matching, and file diagnostics.
  */
 export default class MatlabSymbolCatalog {
+    private static readonly declarations = new WeakMap<MatlabCodeInfo, FileDeclarations>()
     private readonly records: readonly InternalCatalogRecord[]
     private readonly recordById: ReadonlyMap<string, InternalCatalogRecord>
     private readonly recordsByFile = new Map<string, InternalCatalogRecord[]>()
@@ -355,6 +369,33 @@ export default class MatlabSymbolCatalog {
         }
         this.failedFiles = failedFiles
         this.skippedFiles = skippedFiles
+    }
+
+    private static fileDeclarations (
+        codeInfo: MatlabCodeInfo,
+        entry: Readonly<FileIndexEntry>,
+        uri: string
+    ): FileDeclarations {
+        const cached = this.declarations.get(codeInfo)
+        if (cached != null) return cached
+
+        const text = entry.normalizedSourceText
+        const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
+        const sourceIndex = classdef != null && classdef.eventsBlocks.length > 0 && text != null && text.length > 0
+            ? SourceIndex.forNormalizedText(entry, text)
+            : null
+        const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
+        const ctx = parseMatlabPathContext(uri)
+        const nodes: FileDeclaration[] = []
+        visitPhysicalSymbolTree<number>(tree, ctx, (node, path, parent) => {
+            nodes.push({ node, path, parent })
+            return nodes.length - 1
+        })
+
+        // Class aggregates can link declarations across files. Only reuse independent parses.
+        const file = { ctx, nodes }
+        if (codeInfo.associatedClassInfo == null) this.declarations.set(codeInfo, file)
+        return file
     }
 
     static build (input: BuildMatlabSymbolCatalogInput): MatlabSymbolCatalog {
@@ -394,23 +435,12 @@ export default class MatlabSymbolCatalog {
                 continue
             }
 
-            const committedText = entry.normalizedSourceText
-            const classdef = codeInfo.globalScopeInfo.classScope?.classdefInfo
-            const needsSourceIndex =
-                classdef != null &&
-                classdef.eventsBlocks.length > 0 &&
-                committedText != null &&
-                committedText.length > 0
-            const sourceIndex = needsSourceIndex && committedText != null
-                ? SourceIndex.forNormalizedText(entry, committedText)
-                : null
-
-            const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
-            const ctx = parseMatlabPathContext(sourceRecord.uri)
+            const { ctx, nodes } = this.fileDeclarations(codeInfo, entry, sourceRecord.uri)
             const fsPath = ctx.classFolder == null ? null : tryGetNormalizedFsPath(sourceRecord.uri)
             const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
+            const offset = rawRecords.length
 
-            visitPhysicalSymbolTree<InternalCatalogRecord>(tree, ctx, (node, path, parentRecord) => {
+            for (const { node, path, parent } of nodes) {
                 const record: InternalCatalogRecord = {
                     id: '',
                     canonicalKey: entry.canonicalKey,
@@ -432,11 +462,10 @@ export default class MatlabSymbolCatalog {
                     allLexicalChildIds: []
                 }
                 rawRecords.push(record)
-                if (parentRecord != null) {
-                    parentRecordByChild.set(record, parentRecord)
+                if (parent != null) {
+                    parentRecordByChild.set(record, rawRecords[offset + parent])
                 }
-                return record
-            })
+            }
         }
 
         // Assign deterministic response-local IDs in canonical sorted order.

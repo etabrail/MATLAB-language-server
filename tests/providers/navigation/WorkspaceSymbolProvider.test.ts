@@ -568,6 +568,28 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         assert.strictEqual(allSymbols(edited)[0].selectionRange.start.line, 1)
     })
 
+    it('keeps nested declarations linked when an earlier file leaves the catalog', async () => {
+        const query = {
+            scope: { kind: 'workspace' }, view: 'physical', depth: 1,
+            selector: { kind: 'qualifiedName', qualifiedPath: 'aa.scenario.compile', matchMode: 'exact' }
+        }
+        const earlier = 'file:///repo/matlab/src/+a/first.m'
+        storeClosedFixture(earlier, createCodeInfo({}, [
+            createRawFunction('first', [0, 9, 0, 14], [0, 0, 1, 3])
+        ]), 'function first()\nend\n')
+        eligibleKeys.add(canonicalFileKey(earlier))
+
+        for (const present of [true, false]) {
+            if (!present) eligibleKeys.delete(canonicalFileKey(earlier))
+            const result = await provider.handleQuerySymbolsRequest(query, documentManager)
+            assertCleanAnalysis(result)
+            const symbols = allSymbols(result)
+            assert.deepStrictEqual(symbols.map(s => s.name), ['compile', 'inner'])
+            assert.deepStrictEqual(result.matchedRootIds, [symbols[0].id])
+            assert.deepStrictEqual(symbols[0].childIds, [symbols[1].id])
+        }
+    })
+
     it('applies current failure and size diagnostics to the same eligible files', async () => {
         const query = {
             scope: { kind: 'workspace' }, view: 'logical', depth: 0,
