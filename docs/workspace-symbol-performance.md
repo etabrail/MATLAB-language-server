@@ -1,5 +1,7 @@
 # Workspace symbol query performance
 
+See [MATLAB startup, parsing and the first workspace index](matlab-startup-and-indexing.md) for measurements from a fresh process.
+
 On a 512-file workspace, the median time for a second exact lookup fell from
 14.162 ms to 1.594 ms. The query used a different package name each time.
 The largest saving came from reusing the declarations across selectors.

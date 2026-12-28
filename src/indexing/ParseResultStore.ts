@@ -60,10 +60,19 @@ export default class ParseResultStore {
         private readonly identifyParser: () => Promise<string>
     ) {}
 
-    /** Finds the result for a file with the given content. */
-    async find (filePath: string, rawByteSha256: string): Promise<FileParseResult | undefined> {
+    /** Read the source only when there is a saved result to verify. */
+    async find (filePath: string): Promise<FileParseResult | undefined> {
         const result = (await this.getResults()).get(canonicalFileKey(filePath))
-        return result?.filePath === filePath && result.rawByteSha256 === rawByteSha256 ? result : undefined
+        if (result?.filePath !== filePath) {
+            return undefined
+        }
+        let content: Buffer
+        try {
+            content = await fs.readFile(filePath)
+        } catch {
+            return undefined
+        }
+        return result.rawByteSha256 === computeSha256(content) ? result : undefined
     }
 
     async add (result: FileParseResult): Promise<void> {

@@ -180,6 +180,11 @@ export default class MatlabLifecycleManager {
         return this.matlabSession == null ? null : this.matlabSession.getMatlabRelease()
     }
 
+    /** Full version of the active local session. Remote sessions do not supply launch data. */
+    getMatlabVersion (): string | undefined {
+        return this.matlabSession?.matlabVersion
+    }
+
     /**
      * Starts a new session with a locally installed MATLAB instance.
      *

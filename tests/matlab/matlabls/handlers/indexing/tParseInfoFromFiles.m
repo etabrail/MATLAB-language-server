@@ -17,6 +17,26 @@ classdef tParseInfoFromFiles < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function testUnlimitedAndLimitedFiles (testCase)
+            file = fullfile(testCase.TempDir, 'limit.m');
+            missing = fullfile(testCase.TempDir, 'missing.m');
+            writeBytes(file, uint8(sprintf('x = 1;\r\n')));
+            expected = sprintf('x = 1;\n');
+
+            for limit = [0, numel(expected)]
+                results = matlabls.handlers.indexing.parseInfoFromFiles({file, missing}, limit);
+                testCase.verifyEqual(results{1}.status, 'ok');
+                testCase.verifyEqual(results{1}.normalizedSource, expected);
+                testCase.verifyEqual(results{2}.status, 'error');
+                testCase.verifyEqual(results{2}.errorInfo, sprintf('File not found: %s', missing));
+            end
+
+            for limit = [1, numel(expected) - 1]
+                results = matlabls.handlers.indexing.parseInfoFromFiles({file}, limit);
+                testCase.verifyEqual(results{1}.status, 'skippedSizeLimit');
+            end
+        end
+
         function testRawByteSha256KnownVectorsAndNormalization (testCase)
             % 1. Empty file -> NIST SHA-256('')
             emptyPath = fullfile(testCase.TempDir, 'empty.m');

@@ -1,4 +1,4 @@
-function initmatlabls (outFile)
+function initmatlabls (outFile, projectNotifications)
     % Initializes a MATLAB® session to talk to a MATLAB language server.
     % Writes connection info to the outFile specified by the client
 
@@ -15,8 +15,10 @@ function initmatlabls (outFile)
         % Shadow necessary functions
         matlabls.setupShadows(folder);
 
-        % Initialize project event manager
-        matlabls.internal.project.ProjectEventManager.setupListeners();
+        % Headless clients can opt out of project open and close events.
+        if nargin < 2 || projectNotifications
+            matlabls.internal.project.ProjectEventManager.setupListeners();
+        end
         
         try
             % Disable specific settings which may cause editor windows to open
@@ -36,7 +38,7 @@ function initmatlabls (outFile)
         % Initialize Variable Viewer pub/sub service
         matlabls.variableviewer.VariableViewerService.setupListeners();
 
-        if nargin == 1
+        if nargin >= 1
             logConnectionData(outFile)
         end
 
@@ -60,6 +62,7 @@ end
 
 function logConnectionData (outFile)
     data.pid = feature('getpid');
+    data.version = version;
     data.port = matlabls.internal.CommunicationManager.getSecurePort();
     data.certFile = matlabls.internal.CommunicationManager.getCertificateLocation();
     try

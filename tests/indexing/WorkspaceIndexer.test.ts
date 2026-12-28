@@ -216,6 +216,34 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
             assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
         })
 
+        it('reuses the same cache with a local launch version and detects an update within the release', async () => {
+            const version = sinon.stub(lifecycleManager, 'getMatlabVersion').returns(matlabVersion)
+            assert.deepStrictEqual(await indexInNewSession(), [])
+            version.returns('26.2.0.2 (R2026b)')
+            assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+            assert.deepStrictEqual(await indexInNewSession(), [])
+        })
+
+        it('combines stored and fresh sources across batches in a new session', async () => {
+            const names = Array.from({ length: 60 }, (_, i) => `item${String(i).padStart(2, '0')}`)
+            for (const name of names) {
+                await writeTextFile(path.join(root, `${name}.m`), sourceOf(name))
+            }
+            assert.deepStrictEqual(await indexInNewSession(), names)
+
+            const changed = ['item01', 'item30', 'item59']
+            for (const name of changed) {
+                await writeTextFile(path.join(root, `${name}.m`), sourceOf(name, '% edited'))
+            }
+            assert.deepStrictEqual(await indexInNewSession(), changed)
+            for (const name of names) {
+                const uri = URI.file(path.join(root, `${name}.m`)).toString()
+                const expected = sourceOf(name, changed.includes(name) ? '% edited' : '')
+                assert.strictEqual(fileInfoIndex.getEntry(uri)?.normalizedSourceText, expected)
+            }
+            assert.deepStrictEqual(await indexInNewSession(), [])
+        })
+
         it('parses only new and changed files in a later session', async () => {
             const getEntry = (name: string): any => fileInfoIndex.getEntry(URI.file(path.join(root, `${name}.m`)).toString())
             const { rawCodeInfo, normalizedSourceText, rawByteSha256 } = getEntry('a')

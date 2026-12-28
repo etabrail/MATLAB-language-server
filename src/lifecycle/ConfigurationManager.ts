@@ -44,6 +44,8 @@ export interface Settings {
     /** The folder which keeps the parsed code of the workspace between sessions; it is not kept if this is not set. */
     indexCacheFolder?: string
     signIn: boolean
+    /** Subscribe to MATLAB project open and close events on launch. Defaults to true. */
+    projectNotifications?: boolean
     prewarmGraphics: boolean
     defaultEditor: boolean
     [otherKey: string]: unknown // Other settings not explicitly used by the language server

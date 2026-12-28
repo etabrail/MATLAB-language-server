@@ -1,7 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
-import { spawn } from 'child_process'
+import { ChildProcess, spawn } from 'child_process'
 import { EventEmitter } from 'events'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -43,6 +43,45 @@ describe('LocalMatlabSession & MatlabLifecycleManager bounded shutdown', () => {
 
     afterEach(() => {
         sinon.restore()
+    })
+
+    it('enables MATLAB project events unless the client opts out at launch', async () => {
+        sinon.stub(ClientConnection, 'getConnection').returns({} as ReturnType<typeof ClientConnection.getConnection>)
+        sinon.stub(ClientCapabilitiesManager, 'hasWorkspaceFolders').returns(false)
+        sinon.stub(ConfigurationManager, 'getArgument').returns('')
+        const settings = sinon.stub(ConfigurationManager, 'getConfiguration')
+        const launch = sinon.stub(MatlabCommunicationManager, 'launchNewMatlab').throws(new Error('Captured launch'))
+        for (const projectNotifications of [undefined, false, true]) {
+            settings.resolves({
+                installPath: '', signIn: false, projectNotifications
+            } as Awaited<ReturnType<typeof ConfigurationManager.getConfiguration>>)
+            await assert.rejects(new MatlabLifecycleManager().connectToMatlab(), /Captured launch/)
+            const args = launch.lastCall.args[1]
+            const command = args[args.indexOf('-r') + 1]
+            assert.ok(command.endsWith(projectNotifications === false ? ', false)' : ', true)'))
+        }
+    })
+
+    it('makes a local session ready only after the transport acknowledges a subscription', async () => {
+        let acknowledge!: () => void
+        const pending = new Promise<void>(resolve => { acknowledge = resolve })
+        const connection = createStubConnection()
+        connection.subscribe = sinon.stub().returns(pending)
+        const unsubscribe = sinon.stub()
+        connection.unsubscribe = unsubscribe
+        const session = new LocalMatlabSession()
+        session.initialize(connection, new ChildProcess())
+
+        const connected = sinon.spy()
+        const startup = session.startConnection(1234, 'cert', 123, 'R2026b', '26.2.0.1 (R2026b)').then(connected)
+        await new Promise(resolve => setImmediate(resolve))
+        sinon.assert.notCalled(connected)
+
+        acknowledge()
+        await startup
+        sinon.assert.calledOnce(connected)
+        assert.strictEqual(session.matlabVersion, '26.2.0.1 (R2026b)')
+        sinon.assert.calledOnceWithExactly(unsubscribe, pending)
     })
 
     it('awaits graceful child process exit cleanly in shutdownAndWait even if status notification throws', async function () {

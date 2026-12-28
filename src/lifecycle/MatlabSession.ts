@@ -30,6 +30,7 @@ interface MatlabStartupInfo {
     pid: number
     port: number
     release: string
+    version: string
     certFile: string
     sessionKey: string
 }
@@ -218,7 +219,7 @@ async function startMatlabSession (
 
                     // Read startup info from file
                     const connectionInfo = await readStartupInfo(outFile)
-                    const { pid, release, port, certFile, sessionKey } = connectionInfo
+                    const { pid, release, version, port, certFile, sessionKey } = connectionInfo
 
                     // If shutdown arrived while reading startup info, record the spawned MATLAB PID and abort immediately
                     if (!matlabSession.isActive()) {
@@ -235,7 +236,7 @@ async function startMatlabSession (
                     // outFile is no longer needed - delete
                     void fsPromises.rm(outFile, { force: true })
 
-                    await matlabSession.startConnection(port, certFile, pid, release)
+                    await matlabSession.startConnection(port, certFile, pid, release, version)
                     if (!matlabSession.isActive()) {
                         await matlabSession.shutdownAndWait()
                         rejectOnce(new Error('MATLAB startup cancelled'))
@@ -423,6 +424,9 @@ export default interface MatlabSession {
      */
     getMatlabRelease: () => string | null
 
+    /** Full version from the local MATLAB launch, including the update number. */
+    readonly matlabVersion?: string
+
     /**
      * Terminates the session
      */
@@ -512,6 +516,7 @@ async function forceKillProcessTree (pid: number, timeoutMs: number = DEFAULT_SH
  * Represents a session with a locally installed MATLAB.
  */
 export class LocalMatlabSession extends AbstractMatlabSession {
+    matlabVersion?: string
     private matlabProcess?: ChildProcess
     private matlabPid?: number
     private processExited = false
@@ -552,17 +557,25 @@ export class LocalMatlabSession extends AbstractMatlabSession {
      * @param certFile The file location for MATLAB's self-signed certificate
      * @param matlabPid MATLAB's process ID
      * @param matlabRelease The MATLAB release
+     * @param matlabVersion The full version reported by MATLAB
      */
-    async startConnection (port: number, certFile: string, matlabPid: number, matlabRelease: string): Promise<void> {
+    async startConnection (port: number, certFile: string, matlabPid: number, matlabRelease: string, matlabVersion: string): Promise<void> {
         this.matlabPid = matlabPid
         this.matlabRelease = matlabRelease
+        this.matlabVersion = matlabVersion
 
         if (this.matlabConnection == null) {
             Logger.error('Attempting to start connection to MATLAB without first initializing')
             return await Promise.reject(new Error('LocalMatlabSession not initialized'))
         }
 
-        return await this.matlabConnection.initialize(port, certFile)
+        await this.matlabConnection.initialize(port, certFile)
+
+        // initialize creates the client. Wait for the first subscription acknowledgement
+        // before MVM sends its attach request, or the first request can time out.
+        const ready = this.matlabConnection.subscribe('/matlabls/connection/ready', () => undefined)
+        await ready
+        this.matlabConnection.unsubscribe(ready)
     }
 
     shutdown (shutdownMessage?: string, suppressStatusNotification: boolean = false): void {
@@ -853,7 +866,7 @@ async function getMatlabLaunchCommand (outFile: string, launchDirectory: string 
         '-memmgr', 'release', // Memory manager
         '-noAppIcon', // Hide MATLAB application icon in taskbar/dock, if applicable
         '-nosplash', // Hide splash screen
-        '-r', getMatlabStartupCommand(outFile), // Startup command
+        '-r', getMatlabStartupCommand(outFile, configuration.projectNotifications !== false), // Startup command
         '-nodesktop' // Hide the MATLAB desktop
     ]
 
@@ -995,14 +1008,15 @@ async function getMatlabExecutablePath (matlabroot: string): Promise<string> {
  * with double single-quotes.
  *
  * @param outFile The file in which MATLAB should output connection details
+ * @param projectNotifications Whether MATLAB should report project open and close events
  * @returns The MATLAB startup command
  */
-function getMatlabStartupCommand (outFile: string): string {
+function getMatlabStartupCommand (outFile: string, projectNotifications: boolean): string {
     // Sanitize file paths for MATLAB:
     // Replace single-quotes in the file path with double single-quotes
     // to preserve the quote when used within a MATLAB character vector.
     const extensionInstallationDir = __dirname.replace(/'/g, "''")
     const outFilePath = outFile.replace(/'/g, "''")
 
-    return `addpath(fullfile('${extensionInstallationDir}', '..', 'matlab')); initmatlabls('${outFilePath}')`
+    return `addpath(fullfile('${extensionInstallationDir}', '..', 'matlab')); initmatlabls('${outFilePath}', ${String(projectNotifications)})`
 }
