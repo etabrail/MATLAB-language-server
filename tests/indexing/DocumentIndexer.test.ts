@@ -168,6 +168,35 @@ describe('DocumentIndexer', () => {
         sinon.assert.calledOnce(mvm.feval)
     })
 
+    it('replaces assignments and calls inside a branch and keeps the previous snapshot', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const original = source.replace('end\nend', 'if v > 0\n  v = v + 1;\nend\nend\nend')
+        const parsed = updateFunctionParse(raw, source, original)
+        assert.ok(parsed)
+        const saved = structuredClone(parsed)
+
+        const single = original.replace('v + 1;', 'abs(v);')
+        const called = updateFunctionParse(parsed, original, single)
+        assert.ok(called)
+        const child = called.globalScope.functionScopes[0].nestedScopes[0]
+        assert.deepStrictEqual(child.functionOrUnboundReferences, [{
+            name: 'abs', firstArgIdName: 'v', range: [5, 6, 5, 9], components: [{ name: 'abs', range: [5, 6, 5, 9] }]
+        }])
+        assert.deepStrictEqual(child.variableReferences.map(ref => ref.range), [[4, 3, 4, 4], [5, 2, 5, 3], [5, 10, 5, 11]])
+
+        const pair = single.replace('abs(v);', 'v * 2;\n  v = sin(v);')
+        const changed = updateFunctionParse(called, single, pair)
+        assert.ok(changed)
+        const scope = changed.globalScope.functionScopes[0].nestedScopes[0]
+        assert.deepStrictEqual(scope.functionOrUnboundReferences.map(call => call.name), ['sin'])
+        assert.deepStrictEqual(scope.variableDefinitions.map(ref => ref.range), [[5, 2, 5, 3], [6, 2, 6, 3]])
+        assert.deepStrictEqual(changed.conditionalBlocks[0].endKeywordRange, [7, 0, 7, 3])
+        assert.deepStrictEqual(updateFunctionParse(changed, pair, original), saved)
+        assert.deepStrictEqual(parsed, saved)
+        assert.strictEqual(updateFunctionParse(called, single, single.replace('v = abs(v);', 't = v;\n  v = t;')), undefined)
+    })
+
     it('moves nested symbols and calls across full-line comments and indentation without changing the old parse', () => {
         const raw = nestedParse()
         raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })

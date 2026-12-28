@@ -20,7 +20,7 @@ interface LineMove {
 }
 
 /** Match code lines exactly apart from indentation and whole lines of ordinary comments or whitespace. */
-function planLayoutEdit (data: CodeInfo, before: string[], after: string[]): Map<number, LineMove> | undefined {
+function planLayoutEdit (data: CodeInfo, before: string[], after: string[], first: number): Map<number, LineMove> | undefined {
     // Preserve the endpoints of the implicit section. A final newline has its own empty line.
     const last = before.length - 1
     const end = after.length - 1
@@ -29,8 +29,7 @@ function planLayoutEdit (data: CodeInfo, before: string[], after: string[]): Map
 
     const padding = /^[ \t]*(?:%(?:[ \t].*)?)?$/
     const moves = new Map<number, LineMove>()
-    let i = 1
-    while (i < last && i < end && before[i] === after[i]) i++
+    let i = Math.min(first, last, end)
     let j = i
     while (i < last || j < end) {
         if (i < last && padding.test(before[i])) {
@@ -63,26 +62,26 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
 
     const oldLines = before.split('\n')
     const newLines = after.split('\n')
-    const layout = planLayoutEdit(data, oldLines, newLines)
+    let first = 0
+    while (first < oldLines.length && oldLines[first] === newLines[first]) first++
+    if (first === oldLines.length && first === newLines.length) return data
+    const layout = planLayoutEdit(data, oldLines, newLines, first)
     if (layout?.size === 0) return data
-    let edit: ReturnType<typeof planStatementEdit>
-    if (layout == null && oldLines.length !== newLines.length) {
-        edit = planStatementEdit(data, oldLines, newLines, RESERVED)
-        if (edit == null) return
-        // Align the unchanged lines for the token comparison below.
-        if (edit.delta > 0) newLines.splice(edit.start, edit.delta)
-        else newLines.splice(edit.start, 0, ...oldLines.slice(edit.start, edit.start - edit.delta))
-    }
+    const edit = layout == null ? planStatementEdit(data, oldLines, newLines, first, RESERVED) : undefined
+    if (edit == null && layout == null && oldLines.length !== newLines.length) return
 
     let rename: { from: string, to: string } | undefined
     const shifts = new Map<number, Array<{ end: number, delta: number }>>()
     const tokenLines = layout == null ? oldLines.length : 0
-    for (let line = 0; line < tokenLines; line++) {
-        if (oldLines[line] === newLines[line]) continue
+    for (let line = first; line < tokenLines; line++) {
+        // The statement pass checked the replaced lines. Compare the suffix in its new coordinates.
+        if (edit != null && line >= edit.start && line < edit.end) continue
+        const nextLine = edit != null && line >= edit.end ? line + edit.delta : line
+        if (oldLines[line] === newLines[nextLine]) continue
         // Keep separators intact. Exclude quoted text, comments and command escapes on edited lines.
         if (/['"%!]|[^\t\x20-\x7E]/.test(oldLines[line])) return
         const old = oldLines[line].split(/(\w+)/)
-        const next = newLines[line].split(/(\w+)/)
+        const next = newLines[nextLine].split(/(\w+)/)
         if (old.length !== next.length) return
 
         let end = 0
@@ -165,11 +164,8 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         const result: T[] = []
         let i = 0
         while (i < items.length && items[i].range[edge] < edit.start) result.push(transform(items[i++]))
-        if (edit.delta > 0) {
-            for (const item of added) result.push(item)
-        } else {
-            while (i < items.length && items[i].range[edge] < edit.start - edit.delta) i++
-        }
+        while (i < items.length && items[i].range[edge] < edit.end) i++
+        for (const item of added) result.push(item)
         while (i < items.length) result.push(transform(items[i++]))
         return result
     }

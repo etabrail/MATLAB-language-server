@@ -12,6 +12,8 @@ Toggling a `for` loop still required MATLAB. That test gave no consistent
 gain. See the [workloads and results](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_structural_edits.md)
 and [individual observations](https://github.com/etabrail/serena/blob/main/docs/_static/matlab-structural-edits.csv).
 
+See [replacing assignments](assignment-edits.md) for changes to existing expressions.
+
 ## Does the old structure repeat?
 
 We kept `calc0.m` open. Each change renamed a nested function and its

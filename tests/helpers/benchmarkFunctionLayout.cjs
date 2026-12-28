@@ -10,6 +10,8 @@ const { join, resolve } = require('node:path')
 
 const source = 'function y = trial(x)\n    y = x;\n' + '    y = y + x;\n'.repeat(500) + '    y = y + 1;\nend\n'
 const cases = {
+    replace: source.replace('y + 1;', 'abs(x);'),
+    span: source.replace('y + 1;', 'sin(x);\n    y = abs(y);\n    y = y - x;'),
     digit: source.replace('y + 1;', 'y + 2;'),
     declaration: source.replace('end\n', '    function z = local(v)\n        z = v;\n    end\nend\n'),
     note: source.replace('    y = y + 1;', '    % Offset the result.\n    y = y + 1;'),

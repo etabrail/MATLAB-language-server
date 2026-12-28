@@ -105,6 +105,32 @@ for (const body of [
     sequences.push([original, moved, original])
 }
 
+// Replace whole statements in either direction, including calls and complete branches.
+const replacements = [
+    'y = y + 1;',
+    'y = abs(x);',
+    'y = sin(x);',
+    'y = y - x;',
+    'y = x + 2;\n    y = abs(y);\n    y = y + x;',
+    'y = sin(y);',
+    'if y > 0\n        y = abs(y);\n    end',
+    'y = x * 3;',
+    'x = x + 10;\n    y = x;',
+    'y = y + 1;'
+]
+for (const context of [
+    'y = CALL(x);\n    HERE',
+    'HERE\n    y = CALL(y);',
+    'y = CALL(x);\n    if x > 0\n        HERE\n    else\n        y = 0;\n    end',
+    'y = CALL(x);\n    HERE\n    if y > 1\n        y = abs(y);\n    end',
+    'y = CALL(x);\n    HERE\n    function z = other(v)\n        z = abs(v);\n    end',
+    'y = CALL(x);\n' + '    y = y + x;\n'.repeat(500) + '    HERE'
+]) {
+    sequences.push(replacements.map(body => source('step9', 9, context.replace('HERE', body))))
+}
+sequences.push(replacements.map(body => source('step9', 9, 'y = CALL(x);')
+    .replace('z = v + 9;', body.replace(/\by\b/g, 'z').replace(/\bx\b/g, 'v'))))
+
 const versions = sequences.flat()
 
 const folder = mkdtempSync(join(tmpdir(), 'matlab-edits-'))

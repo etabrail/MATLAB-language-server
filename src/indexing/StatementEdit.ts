@@ -9,6 +9,7 @@ type Block = CodeInfo['conditionalBlocks'][number]
 interface StatementEdit {
     scope: Scope
     start: number
+    end: number // First retained line in the old source.
     delta: number
     definitions: Identifier[]
     references: Identifier[]
@@ -31,20 +32,39 @@ function atBoundary (scope: Scope, lines: string[], line: number, blocks: Block[
         ref.range[1] === lines[line].search(/\S/) && /^\s*[A-Za-z]\w*\s*=/.test(lines[line]))
 }
 
-/** Identify an insertion or deletion of complete assignments, optionally in one if block. */
-export function planStatementEdit (data: CodeInfo, before: string[], after: string[], reserved: Set<string>): StatementEdit | undefined {
+/** Identify a run of assignments or a complete if block in one function. */
+export function planStatementEdit (
+    data: CodeInfo, before: string[], after: string[], start: number, reserved: Set<string>
+): StatementEdit | undefined {
     if (data.sections.length !== 1 || data.sections[0].isExplicit) return
     const delta = after.length - before.length
-    const longer = delta > 0 ? after : before
     const shorter = delta > 0 ? before : after
+    const longer = delta > 0 ? after : before
 
-    // Locate the splice across renames and numeric edits. The token pass checks each change.
+    // An exact prefix and suffix delimit a replacement. Check both sides for changes to bindings.
+    let end = before.length
+    while (end > start && end + delta > start && before[end - 1] === after[end + delta - 1]) end--
+    // Leave a single line of digit changes to the token pass. It can reuse all identifiers.
+    if (delta === 0 && end === start + 1 &&
+        before[start].replace(/\b\d+\b/g, '#') === after[start].replace(/\b\d+\b/g, '#')) return
+    if (end > start && end + delta > start) {
+        const replacement = planSplice(data, before, after, start, end, reserved)
+        if (replacement != null) return replacement
+    }
+    if (delta === 0) return
+
+    // Locate an insertion or deletion across renames and digit changes. The token pass checks each change.
     const pattern = (line: string): string => line.replace(/\w+(?=\()|\b\d+\b/g, '#')
-    let start = 0
     while (start < shorter.length && (shorter[start] === longer[start] ||
         pattern(shorter[start]) === pattern(longer[start]))) start++
-    const next = start + Math.max(0, -delta)
-    const contains = (candidate: Scope): boolean => candidate.range[0] < start && next <= candidate.range[2]
+    return planSplice(data, before, after, start, start + Math.max(0, -delta), reserved)
+}
+
+function planSplice (
+    data: CodeInfo, before: string[], after: string[], start: number, end: number, reserved: Set<string>
+): StatementEdit | undefined {
+    const delta = after.length - before.length
+    const contains = (candidate: Scope): boolean => candidate.range[0] < start && end <= candidate.range[2]
     const enclosing: Scope[] = []
     let scopes = data.globalScope.functionScopes
     for (let owner = scopes.find(contains); owner != null; owner = scopes.find(contains)) {
@@ -52,36 +72,46 @@ export function planStatementEdit (data: CodeInfo, before: string[], after: stri
         scopes = owner.nestedScopes
     }
     const scope = enclosing[enclosing.length - 1]
-    if (scope == null || !atBoundary(scope, before, next, data.conditionalBlocks)) return
+    // For a deletion, use the first retained statement as the anchor.
+    const boundary = end + delta === start ? end : start
+    if (scope == null || !atBoundary(scope, before, boundary, data.conditionalBlocks)) return
 
-    const edit: StatementEdit = { scope, start, delta, definitions: [], references: [], calls: [], blocks: [] }
+    const edit: StatementEdit = { scope, start, end, delta, definitions: [], references: [], calls: [], blocks: [] }
     // Input and output parameters keep their bindings when the statements disappear.
     const parameters = new Set([...scope.inputArgs, ...scope.outputArgs])
-    let first = start
-    let last = start + Math.abs(delta) - 1
-    const condition = /^\s*if\s+([A-Za-z]\w*)\s*(?:[<>]=?|==|~=)\s*-?\d+\s*$/.exec(longer[first])
+    if (end > start && !readStatements(before, start, end, parameters, enclosing, reserved)) return
+    if (end + delta > start && !readStatements(after, start, end + delta, parameters, enclosing, reserved, edit)) return
+    return edit
+}
+
+// Only the new statements contribute records to the next parse.
+function readStatements (
+    lines: string[], first: number, end: number, parameters: Set<string>, enclosing: Scope[], reserved: Set<string>, edit?: StatementEdit
+): boolean {
+    let last = end - 1
+    const condition = /^\s*if\s+([A-Za-z]\w*)\s*(?:[<>]=?|==|~=)\s*-?\d+\s*$/.exec(lines[first])
     if (condition != null) {
-        if (!parameters.has(condition[1]) || !/^\s*end\s*$/.test(longer[last]) || last < first + 2) return
-        const a = longer[first].indexOf('if')
-        const b = longer[last].indexOf('end')
-        edit.blocks.push({
+        if (!parameters.has(condition[1]) || !/^\s*end\s*$/.test(lines[last]) || last < first + 2) return false
+        const a = lines[first].indexOf('if')
+        const b = lines[last].indexOf('end')
+        edit?.blocks.push({
             range: [first, a, last, b + 3],
             startKeywordRange: [first, a, first, a + 2],
             endKeywordRange: [last, b, last, b + 3],
             middleKeywordRanges: []
         })
-        edit.references.push(identifier(first, longer[first], condition[1], a + 2))
+        edit?.references.push(identifier(first, lines[first], condition[1], a + 2))
         first++
         last--
     }
 
     for (let line = first; line <= last; line++) {
-        const text = longer[line]
+        const text = lines[line]
         const assign = /^\s*([A-Za-z]\w*)\s*=\s*(.*?)\s*;\s*$/.exec(text)
-        if (assign == null || !parameters.has(assign[1])) return
+        if (assign == null || !parameters.has(assign[1])) return false
         const target = identifier(line, text, assign[1], 0)
-        edit.definitions.push(target)
-        edit.references.push(target)
+        edit?.definitions.push(target)
+        edit?.references.push(target)
         const rhs = assign[2]
         const offset = text.indexOf('=') + 1
         const call = /^([A-Za-z]\w{0,62})\(\s*([A-Za-z]\w*)\s*\)$/.exec(rhs)
@@ -89,19 +119,19 @@ export function planStatementEdit (data: CodeInfo, before: string[], after: stri
             const [, name, arg] = call
             if (!parameters.has(arg) || reserved.has(name) ||
                 enclosing.some(s => s.variableDefinitions.some(ref => ref.name === name) ||
-                    s.variableReferences.some(ref => ref.name === name))) return
-            edit.calls.push({ ...identifier(line, text, name, offset), firstArgIdName: arg })
-            edit.references.push(identifier(line, text, arg, text.indexOf('(') + 1))
+                    s.variableReferences.some(ref => ref.name === name))) return false
+            edit?.calls.push({ ...identifier(line, text, name, offset), firstArgIdName: arg })
+            edit?.references.push(identifier(line, text, arg, text.indexOf('(') + 1))
         } else {
-            if (!/^(?:[A-Za-z]\w*|\d+)(?:\s*[-+*/]\s*(?:[A-Za-z]\w*|\d+))?$/.test(rhs)) return
+            if (!/^(?:[A-Za-z]\w*|\d+)(?:\s*[-+*/]\s*(?:[A-Za-z]\w*|\d+))?$/.test(rhs)) return false
             let col = offset
             for (const name of rhs.match(/[A-Za-z]\w*/g) ?? []) {
-                if (!parameters.has(name)) return
+                if (!parameters.has(name)) return false
                 const ref = identifier(line, text, name, col)
-                edit.references.push(ref)
+                edit?.references.push(ref)
                 col = ref.range[3]
             }
         }
     }
-    return edit
+    return true
 }
