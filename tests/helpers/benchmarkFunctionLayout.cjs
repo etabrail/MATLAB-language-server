@@ -8,8 +8,13 @@ const { createRequire } = require('node:module')
 const { tmpdir } = require('node:os')
 const { join, resolve } = require('node:path')
 
-const source = 'function y = trial(x)\n    y = x;\n' + '    y = y + x;\n'.repeat(500) + '    y = y + 1;\nend\n'
+const source = 'function y = trial(x)\n    y = x;\n    % Apply the step.\n' + '    y = y + x;\n'.repeat(500) + '    y = y + 1;\nend\n'
 const cases = {
+    local: source.replace('y = y + 1;', 'offset = x + 1;\n    y = y - offset;'),
+    documented: source.replace('y = y + 1;', 'step = abs(x);\n    y = y + step;'),
+    chain: source.replace('y = y + 1;', 'offset = x + 1;\n    adjusted = abs(offset);\n    y = y - adjusted;'),
+    many: source.replace('y = y + 1;', Array.from({ length: 32 }, (_, i) =>
+        'temp' + i + ' = x + ' + i + ';\n    y = y + temp' + i + ';').join('\n    ')),
     replace: source.replace('y + 1;', 'abs(x);'),
     span: source.replace('y + 1;', 'sin(x);\n    y = abs(y);\n    y = y - x;'),
     digit: source.replace('y + 1;', 'y + 2;'),

@@ -194,7 +194,14 @@ describe('DocumentIndexer', () => {
         assert.deepStrictEqual(changed.conditionalBlocks[0].endKeywordRange, [7, 0, 7, 3])
         assert.deepStrictEqual(updateFunctionParse(changed, pair, original), saved)
         assert.deepStrictEqual(parsed, saved)
-        assert.strictEqual(updateFunctionParse(called, single, single.replace('v = abs(v);', 't = v;\n  v = t;')), undefined)
+        const extracted = single.replace('v = abs(v);', 't = v;\n  v = t;')
+        const local = updateFunctionParse(called, single, extracted)
+        assert.ok(local)
+        const nested = local.globalScope.functionScopes[0].nestedScopes[0]
+        assert.deepStrictEqual(nested.variableDefinitions.map(ref => ref.name), ['t', 'v'])
+        assert.deepStrictEqual(nested.variableReferences.filter(ref => ref.name === 't').map(ref => ref.range),
+            [[5, 2, 5, 3], [6, 6, 6, 7]])
+        assert.deepStrictEqual(updateFunctionParse(local, extracted, single), called)
     })
 
     it('moves nested symbols and calls across full-line comments and indentation without changing the old parse', () => {
@@ -222,12 +229,22 @@ describe('DocumentIndexer', () => {
         }
     })
 
-    it('leaves new bindings, variable indexing and loop declarations to MATLAB', () => {
+    it('leaves retained uses of a local in the same or a nested scope to MATLAB', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const body = source.replace('disp(v);', 'disp(t);')
+        const inside = body.replace('end\nend', 't = v;\nend\nend')
+        const outer = body.replace('function f1', 't = 1;\nfunction f1')
+        assert.strictEqual(updateFunctionParse(raw, body, inside), undefined)
+        assert.strictEqual(updateFunctionParse(raw, body, outer), undefined)
+    })
+
+    it('leaves variable indexing and loop declarations to MATLAB', () => {
         const raw = nestedParse()
         raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
         const child = raw.globalScope.functionScopes[0].nestedScopes[0]
         child.variableDefinitions.push({ name: 'v', range: [2, 12, 2, 13], components: [{ name: 'v', range: [2, 12, 2, 13] }] })
-        for (const statement of ['t = v;', 'v = v(v);', 'for i = 1:3\nv = v + i;\nend']) {
+        for (const statement of ['t = v;\nv = t(v);', 'v = v(v);', 'for i = 1:3\nv = v + i;\nend']) {
             const after = source.replace('end\nend', statement + '\nend\nend')
             assert.strictEqual(updateFunctionParse(raw, source, after), undefined, statement)
         }

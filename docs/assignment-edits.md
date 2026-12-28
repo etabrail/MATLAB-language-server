@@ -18,6 +18,8 @@ gives both launch orders, the controls and the live commands.
 The [individual timings](https://github.com/etabrail/serena/blob/main/docs/_static/matlab-assignment-edits.csv)
 include the initial run, the pilot and the final trials.
 
+The [local variable study](local-edits.md) tests adding and removing bindings.
+
 ## Which edits can avoid the MATLAB call?
 
 1. **Replace one line.** The pilot required exactly one changed line.

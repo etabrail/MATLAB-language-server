@@ -77,21 +77,46 @@ function planSplice (
     if (scope == null || !atBoundary(scope, before, boundary, data.conditionalBlocks)) return
 
     const edit: StatementEdit = { scope, start, end, delta, definitions: [], references: [], calls: [], blocks: [] }
-    // Input and output parameters keep their bindings when the statements disappear.
-    const parameters = new Set([...scope.inputArgs, ...scope.outputArgs])
-    if (end > start && !readStatements(before, start, end, parameters, enclosing, reserved)) return
-    if (end + delta > start && !readStatements(after, start, end + delta, parameters, enclosing, reserved, edit)) return
+    if (end > start && !readStatements(before, start, end, enclosing, reserved)) return
+    if (end + delta > start && !readStatements(after, start, end + delta, enclosing, reserved, edit)) return
     return edit
+}
+
+// A new binding can change a call to indexing, including in a nested function.
+// Check all retained lines once, even when the edit introduces several names.
+function statementVariables (
+    scope: Scope, lines: string[], first: number, end: number, reserved: Set<string>
+): Set<string> | undefined {
+    const variables = new Set([...scope.inputArgs, ...scope.outputArgs])
+    const locals: string[] = []
+    for (let line = first; line < end; line++) {
+        const name = /^\s*([A-Za-z]\w*)\s*=/.exec(lines[line])?.[1]
+        if (name == null || variables.has(name)) continue
+        if (name.length > 63 || reserved.has(name)) return
+        locals.push(name)
+        variables.add(name)
+    }
+    if (locals.length > 0) {
+        const word = new RegExp('\\b(?:' + locals.join('|') + ')\\b')
+        if (lines.some((text, i) => (i < first || i >= end) && word.test(text) && !/^[ \t]*%/.test(text))) return
+    }
+    return variables
 }
 
 // Only the new statements contribute records to the next parse.
 function readStatements (
-    lines: string[], first: number, end: number, parameters: Set<string>, enclosing: Scope[], reserved: Set<string>, edit?: StatementEdit
+    lines: string[], first: number, end: number, enclosing: Scope[], reserved: Set<string>, edit?: StatementEdit
 ): boolean {
+    const scope = enclosing[enclosing.length - 1]
+    const variables = statementVariables(scope, lines, first, end, reserved)
+    if (variables == null) return false
+    const canRead = (name: string): boolean => variables.has(name) ||
+        scope.variableDefinitions.some(def => def.range[0] < first && def.name === name)
+
     let last = end - 1
     const condition = /^\s*if\s+([A-Za-z]\w*)\s*(?:[<>]=?|==|~=)\s*-?\d+\s*$/.exec(lines[first])
     if (condition != null) {
-        if (!parameters.has(condition[1]) || !/^\s*end\s*$/.test(lines[last]) || last < first + 2) return false
+        if (!canRead(condition[1]) || !/^\s*end\s*$/.test(lines[last]) || last < first + 2) return false
         const a = lines[first].indexOf('if')
         const b = lines[last].indexOf('end')
         edit?.blocks.push({
@@ -108,7 +133,7 @@ function readStatements (
     for (let line = first; line <= last; line++) {
         const text = lines[line]
         const assign = /^\s*([A-Za-z]\w*)\s*=\s*(.*?)\s*;\s*$/.exec(text)
-        if (assign == null || !parameters.has(assign[1])) return false
+        if (assign == null || !variables.has(assign[1])) return false
         const target = identifier(line, text, assign[1], 0)
         edit?.definitions.push(target)
         edit?.references.push(target)
@@ -117,7 +142,7 @@ function readStatements (
         const call = /^([A-Za-z]\w{0,62})\(\s*([A-Za-z]\w*)\s*\)$/.exec(rhs)
         if (call != null) {
             const [, name, arg] = call
-            if (!parameters.has(arg) || reserved.has(name) ||
+            if (!canRead(arg) || variables.has(name) || reserved.has(name) ||
                 enclosing.some(s => s.variableDefinitions.some(ref => ref.name === name) ||
                     s.variableReferences.some(ref => ref.name === name))) return false
             edit?.calls.push({ ...identifier(line, text, name, offset), firstArgIdName: arg })
@@ -126,7 +151,7 @@ function readStatements (
             if (!/^(?:[A-Za-z]\w*|\d+)(?:\s*[-+*/]\s*(?:[A-Za-z]\w*|\d+))?$/.test(rhs)) return false
             let col = offset
             for (const name of rhs.match(/[A-Za-z]\w*/g) ?? []) {
-                if (!parameters.has(name)) return false
+                if (!canRead(name)) return false
                 const ref = identifier(line, text, name, col)
                 edit?.references.push(ref)
                 col = ref.range[3]

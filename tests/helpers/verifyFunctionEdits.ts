@@ -131,7 +131,49 @@ for (const context of [
 sequences.push(replacements.map(body => source('step9', 9, 'y = CALL(x);')
     .replace('z = v + 9;', body.replace(/\by\b/g, 'z').replace(/\bx\b/g, 'v'))))
 
-const versions = sequences.flat()
+// Extract and inline temporaries, then repeat the operation in a nested function.
+const localChanges = [
+    'offset = x + 1;\n    y = y - offset;',
+    'offset = abs(x);\n    y = sin(offset);',
+    'offset = x + 2;\n    adjusted = abs(offset);\n    y = y - adjusted;',
+    'offset = x;\n    offset = offset + x;\n    y = offset;',
+    'y = offset + x;\n    offset = x;',
+    'if x > 0\n        step = x + 1;\n        y = abs(step);\n    end'
+]
+for (const frame of [
+    'HERE\n    y = CALL(y);',
+    'y = CALL(x);\n    HERE',
+    'y = CALL(x);\n    % Apply the offset and step.\n    HERE',
+    'y = CALL(x);\n    if x > 0\n        HERE\n    else\n        y = 0;\n    end',
+    'y = CALL(x);\n    HERE\n    if x > 0\n        y = abs(y);\n    end',
+    'y = CALL(x);\n' + '    y = y + x;\n'.repeat(500) + '    HERE'
+]) {
+    const render = (body: string): string => source('step9', 9, frame.replace('HERE', body))
+    const initial = render('y = abs(x);')
+    sequences.push([initial, ...localChanges.flatMap(change => [render(change), initial])])
+}
+const withoutLocal = source('step9', 9, 'y = CALL(x);')
+sequences.push([withoutLocal, ...localChanges.flatMap(change => [
+    withoutLocal.replace('z = v + 9;', change.replace(/\by\b/g, 'z').replace(/\bx\b/g, 'v')), withoutLocal
+])])
+const fromLocal = source('step9', 9, 'y = CALL(x);\n    scale = x + 1;\n    y = sin(y);')
+sequences.push([fromLocal, fromLocal.replace('y = sin(y);', 'offset = scale + 2;\n    y = y - offset;'), fromLocal])
+const insert = source('step9', 9, 'y = CALL(x);\n    y = y + x;')
+sequences.push([insert, insert.replace('y = y + x;', 'offset = abs(x);\n    y = y - offset;\n    y = y + x;'), insert])
+
+// Grow the set of bindings without revisiting a previous buffer, then remove them in reverse.
+const growing = ['function y = trial(x)\n    y = x;\nend\n']
+for (let i = 1; i <= 24; i++) {
+    const name = 'term' + i
+    const block = '    ' + name + ' = x + ' + i + ';\n    y = y + ' + name + ';\n'
+    growing.push(growing[i - 1].replace('end\n', block + 'end\n'))
+}
+sequences.push([...growing, ...growing.slice(0, -1).reverse()])
+
+// The same retained expression changes from a direct call to variable indexing.
+const unbound = 'function y = trial(x)\n    y = inner(x);\n    function z = inner(v)\n        z = abs(v);\n    end\nend\n'
+const bound = unbound.replace('    y = inner(x);', '    abs = x;\n    y = inner(x);')
+const versions = [...sequences.flat(), unbound, bound]
 
 const folder = mkdtempSync(join(tmpdir(), 'matlab-edits-'))
 try {
@@ -157,6 +199,14 @@ try {
         }
         start += sequence.length
     }
+    const [without, withLocal] = results.slice(start)
+    const inner = (data: CodeInfo): CodeInfo['globalScope']['functionScopes'][number] =>
+        data.globalScope.functionScopes[0].nestedScopes[0]
+    assert.ok(inner(without).functionOrUnboundReferences.some(ref => ref.name === 'abs'))
+    assert.ok(inner(withLocal).variableReferences.some(ref => ref.name === 'abs'))
+    assert.equal(updateFunctionParse(without, unbound, bound), undefined)
+    assert.equal(updateFunctionParse(withLocal, bound, unbound), undefined)
+    console.log('MATLAB resolves the retained call and index differently. Both edits require MATLAB.')
     console.log(`All ${compared} incremental results match the MATLAB handler.`)
 } finally {
     rmSync(folder, { recursive: true, force: true })
