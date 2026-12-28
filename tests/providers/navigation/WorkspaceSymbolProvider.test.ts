@@ -538,6 +538,63 @@ describe('WorkspaceSymbolProvider & matlab/querySymbols', () => {
         })
     })
 
+    it('refreshes both workspace views after a same-size membership change and a new parse', async () => {
+        const query = {
+            scope: { kind: 'workspace' }, view: 'logical', depth: 0,
+            selector: { kind: 'namePath', segments: [{ name: 'compile' }], matchMode: 'exact' }
+        }
+        eligibleKeys.delete(canonicalFileKey(CODEC_URI))
+        const initial = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(initial)
+        assert.deepStrictEqual(allSymbols(initial).map(s => s.qualifiedName), ['aa.scenario.compile'])
+
+        eligibleKeys.delete(canonicalFileKey(COMPILE_URI))
+        eligibleKeys.add(canonicalFileKey(CODEC_URI))
+        const standard = await provider.handleWorkspaceSymbolRequest({ query: 'typedJsonCodec' }, documentManager)
+        assert.ok(standard.some(s => s.name === 'testutil.typedJsonCodec'))
+        const filtered = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(filtered)
+        assert.deepStrictEqual(filtered.matchedRootIds, [])
+
+        eligibleKeys.add(canonicalFileKey(COMPILE_URI))
+        const restored = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(restored)
+        assert.deepStrictEqual(allSymbols(restored).map(s => s.qualifiedName), ['aa.scenario.compile'])
+        storeClosedFixture(COMPILE_URI, createCodeInfo({}, [
+            createRawFunction('compile', [1, 9, 1, 16], [1, 0, 2, 3])
+        ]), '% updated\nfunction compile()\nend\n')
+        const edited = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(edited)
+        assert.strictEqual(allSymbols(edited)[0].selectionRange.start.line, 1)
+    })
+
+    it('applies current failure and size diagnostics to the same eligible files', async () => {
+        const query = {
+            scope: { kind: 'workspace' }, view: 'logical', depth: 0,
+            selector: { kind: 'namePath', segments: [{ name: 'compile' }], matchMode: 'exact' }
+        }
+        const state = workspaceIndexer.getState()
+        const initial = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assertCleanAnalysis(initial)
+        assert.strictEqual(initial.matchedRootIds.length, 1)
+
+        state.failedFiles = [COMPILE_URI]
+        const failed = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assert.ok(failed.outcome === 'analyzed')
+        assert.deepStrictEqual(failed.failedFiles.map(uri => canonicalFileKey(uri)), [canonicalFileKey(COMPILE_URI)])
+        assert.deepStrictEqual(failed.files, [])
+
+        state.failedFiles = []
+        state.skippedFiles = [COMPILE_URI]
+        const skipped = await provider.handleQuerySymbolsRequest(query, documentManager)
+        assert.ok(skipped.outcome === 'analyzed')
+        assert.deepStrictEqual(skipped.skippedFiles.map(uri => canonicalFileKey(uri)), [canonicalFileKey(COMPILE_URI)])
+        assert.deepStrictEqual(skipped.files, [])
+
+        state.skippedFiles = []
+        assert.deepStrictEqual(await provider.handleQuerySymbolsRequest(query, documentManager), initial)
+    })
+
     it('standard workspace/symbol is strictly passive and never triggers MATLAB launch when disconnected', async () => {
         ;(matlabLifecycleManager.isMatlabConnected as sinon.SinonStub).returns(false)
         const getConnStub = matlabLifecycleManager.getMatlabConnection as sinon.SinonStub

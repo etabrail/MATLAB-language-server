@@ -2,7 +2,7 @@
 
 import { SymbolInformation, TextDocuments, WorkspaceSymbolParams } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
-import MatlabSymbolCatalog, { SymbolQueryResult } from '../../indexing/MatlabSymbolCatalog'
+import { SymbolQueryResult } from '../../indexing/MatlabSymbolCatalog'
 import { collectEligibleWorkspaceKeys } from '../../indexing/WorkspaceAnalysisSnapshot'
 import ConfigurationManager from '../../lifecycle/ConfigurationManager'
 import { parseSymbolQueryParams } from './MatlabNavigationProtocol'
@@ -10,8 +10,11 @@ import SymbolQueryAnalysisSession, {
     SymbolQueryAnalysisServices,
     SymbolQueryOptions
 } from './SymbolQueryAnalysisSession'
+import WorkspaceSymbolCatalog from './WorkspaceSymbolCatalog'
 
 class WorkspaceSymbolProvider {
+    private readonly workspaceCatalog = new WorkspaceSymbolCatalog(this.services.fileInfoIndex)
+
     constructor (private readonly services: SymbolQueryAnalysisServices) {}
 
     /**
@@ -44,11 +47,10 @@ class WorkspaceSymbolProvider {
             workspaceIndexer: this.services.workspaceIndexer
         })
 
-        const catalog = MatlabSymbolCatalog.build({
+        const catalog = this.workspaceCatalog.get({
             eligibleKeys: eligible.keysToIndex,
             failedFiles: eligible.failedFiles,
-            skippedFiles: eligible.skippedFiles,
-            fileInfoIndex: this.services.fileInfoIndex
+            skippedFiles: eligible.skippedFiles
         })
 
         return catalog.queryForStandardWorkspaceSymbol(params.query ?? '')
@@ -66,7 +68,7 @@ class WorkspaceSymbolProvider {
         options?: SymbolQueryOptions
     ): Promise<SymbolQueryResult> {
         const params = parseSymbolQueryParams(rawParams)
-        const session = new SymbolQueryAnalysisSession(this.services, params, documentManager, options)
+        const session = new SymbolQueryAnalysisSession(this.services, params, documentManager, this.workspaceCatalog, options)
         return await session.run()
     }
 }

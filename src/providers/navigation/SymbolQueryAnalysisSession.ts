@@ -14,7 +14,6 @@ import FileInfoIndex from '../../indexing/FileInfoIndex'
 import Indexer from '../../indexing/Indexer'
 import MatlabSymbolCatalog, {
     AnalyzedSymbolQueryResult,
-    BuildMatlabSymbolCatalogInput,
     SymbolQueryLimitation,
     SymbolQueryParams,
     SymbolQueryResult,
@@ -44,6 +43,7 @@ import {
 } from '../../utils/CanonicalUriUtils'
 import * as FileNameUtils from '../../utils/FileNameUtils'
 import PathResolver from './PathResolver'
+import WorkspaceSymbolCatalog, { WorkspaceCatalogFiles } from './WorkspaceSymbolCatalog'
 
 export type SymbolQueryDocumentIndexer = Pick<
 DocumentIndexer,
@@ -112,6 +112,7 @@ export default class SymbolQueryAnalysisSession {
         private readonly services: SymbolQueryAnalysisServices,
         private readonly params: SymbolQueryParams,
         private readonly documents: TextDocuments<TextDocument>,
+        private readonly workspaceCatalog: WorkspaceSymbolCatalog,
         private readonly options?: SymbolQueryOptions
     ) {}
 
@@ -170,11 +171,13 @@ export default class SymbolQueryAnalysisSession {
     }
 
     private query (
-        files: Omit<BuildMatlabSymbolCatalogInput, 'fileInfoIndex'>,
+        files: WorkspaceCatalogFiles,
         limitations?: ReadonlySet<SymbolQueryLimitation>
     ): AnalyzedSymbolQueryResult {
         const { scope, view, selector, includeKinds, excludeKinds, depth } = this.params
-        const catalog = MatlabSymbolCatalog.build({ ...files, fileInfoIndex: this.services.fileInfoIndex })
+        const catalog = scope.kind === 'workspace'
+            ? this.workspaceCatalog.get(files)
+            : MatlabSymbolCatalog.build({ ...files, fileInfoIndex: this.services.fileInfoIndex })
         return catalog.query({
             scopeKind: scope.kind,
             view,

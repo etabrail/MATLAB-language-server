@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import type { FileIndexEntry } from './FileInfoIndex'
+import type { FileIndexEntry, MatlabCodeInfo } from './FileInfoIndex'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
 export interface OpenSymbolSourceRecord {
@@ -25,14 +25,23 @@ export function matchesIndexedFile (entry: Readonly<FileIndexEntry>, expectedKey
     return entry.canonicalKey === expectedKey && canonicalFileKey(entry.uri) === expectedKey
 }
 
+// The parse owns an immutable URI. The entry's lifecycle and version can still change.
+const parsedFiles = new WeakMap<MatlabCodeInfo, { key: string, uri: string }>()
+
 /** Capture the revision that produced this parse. Never substitute live text or disk bytes. */
 export function buildCommittedSource (
     entry: Readonly<FileIndexEntry> | undefined,
     expectedKey: string
 ): SymbolSourceRecord | null {
-    if (entry?.status !== 'ok' || entry.codeInfo == null ||
-        !matchesIndexedFile(entry, expectedKey) ||
-        canonicalFileKey(entry.codeInfo.uri) !== expectedKey) {
+    if (entry?.status !== 'ok' || entry.codeInfo == null || entry.canonicalKey !== expectedKey) {
+        return null
+    }
+    let file = parsedFiles.get(entry.codeInfo)
+    if (file == null) {
+        file = { key: canonicalFileKey(entry.codeInfo.uri), uri: toCanonicalFileUri(entry.codeInfo.uri) }
+        parsedFiles.set(entry.codeInfo, file)
+    }
+    if (file.key !== expectedKey || (entry.uri !== entry.codeInfo.uri && !matchesIndexedFile(entry, expectedKey))) {
         return null
     }
 
@@ -41,7 +50,7 @@ export function buildCommittedSource (
         return null
     }
 
-    const uri = toCanonicalFileUri(entry.codeInfo.uri)
+    const { uri } = file
     if (entry.lifecycleState === 'open') {
         const version = entry.indexedOpenVersion
         if (typeof version !== 'number' || !Number.isInteger(version) ||

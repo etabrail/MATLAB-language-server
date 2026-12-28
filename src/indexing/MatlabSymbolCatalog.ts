@@ -372,7 +372,8 @@ export default class MatlabSymbolCatalog {
             const entry = input.trackedView != null
                 ? input.trackedView.getEntryByCanonicalKey(key)
                 : input.fileInfoIndex.getEntryByCanonicalKey(key)
-            if (entry == null || !matchesIndexedFile(entry, key)) {
+            const sourceRecord = buildCommittedSource(entry, key)
+            if (entry == null || (sourceRecord == null && !matchesIndexedFile(entry, key))) {
                 const rawTarget = key.startsWith('file:')
                     ? key.slice('file:'.length)
                     : key.startsWith('uri:')
@@ -388,7 +389,6 @@ export default class MatlabSymbolCatalog {
                 continue
             }
             const codeInfo = entry.codeInfo
-            const sourceRecord = buildCommittedSource(entry, key)
             if (sourceRecord == null || codeInfo == null) {
                 failed.set(key, entry.uri)
                 continue
@@ -407,7 +407,7 @@ export default class MatlabSymbolCatalog {
 
             const tree = buildPhysicalFileSymbolTree(codeInfo, sourceIndex)
             const ctx = parseMatlabPathContext(sourceRecord.uri)
-            const fsPath = tryGetNormalizedFsPath(sourceRecord.uri)
+            const fsPath = ctx.classFolder == null ? null : tryGetNormalizedFsPath(sourceRecord.uri)
             const dirKey = fsPath != null ? normalizeDirKey(dirnameNormalizedPath(fsPath)) : null
 
             visitPhysicalSymbolTree<InternalCatalogRecord>(tree, ctx, (node, path, parentRecord) => {
