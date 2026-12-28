@@ -136,6 +136,49 @@ describe('DocumentIndexer', () => {
         sinon.assert.calledTwice(mvm.feval)
     })
 
+    it('indexes a new if block in a nested function and restores the original ranges on removal', async () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const original = structuredClone(raw)
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+        const mvm = getMockMvm()
+        mvm.isReady.returns(true)
+        mvm.feval.resolves({ result: [raw] })
+        indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+        const doc = (v: number, text: string): TextDocument => TextDocument.create(uri, 'matlab', v, text)
+        const inserted = source.replace('end\nend', 'if v > 0\n  v = abs(v);\nend\nend\nend')
+        await indexer.indexDocumentWithResult(doc(1, source), fileInfoIndex.markDocumentOpen(uri, 1))
+        await indexer.indexDocumentWithResult(doc(2, inserted), fileInfoIndex.markDocumentChanged(uri, 2))
+        const updated = fileInfoIndex.getEntry(uri)?.rawCodeInfo
+        const child = updated?.globalScope.functionScopes[0].nestedScopes[0]
+        assert.deepStrictEqual(child?.range, [2, 0, 7, 3])
+        assert.deepStrictEqual(child?.variableDefinitions.map(ref => ref.range), [[5, 2, 5, 3]])
+        assert.deepStrictEqual(child?.variableReferences.map(ref => ref.range), [[4, 3, 4, 4], [5, 2, 5, 3], [5, 10, 5, 11]])
+        assert.deepStrictEqual(child?.functionOrUnboundReferences, [{
+            name: 'abs', firstArgIdName: 'v', range: [5, 6, 5, 9], components: [{ name: 'abs', range: [5, 6, 5, 9] }]
+        }])
+        assert.deepStrictEqual(updated?.conditionalBlocks[0].range, [4, 0, 6, 3])
+        assert.deepStrictEqual(updated?.sections[0].range, [0, 0, 9, 0])
+        assert.deepStrictEqual(raw, original)
+
+        await indexer.indexDocumentWithResult(doc(3, source), fileInfoIndex.markDocumentChanged(uri, 3))
+        const entry = fileInfoIndex.getEntry(uri)
+        assert.strictEqual(entry?.indexedOpenVersion, 3)
+        assert.deepStrictEqual(entry.rawCodeInfo, original)
+        sinon.assert.calledOnce(mvm.feval)
+    })
+
+    it('leaves new bindings, variable indexing and loop declarations to MATLAB', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const child = raw.globalScope.functionScopes[0].nestedScopes[0]
+        child.variableDefinitions.push({ name: 'v', range: [2, 12, 2, 13], components: [{ name: 'v', range: [2, 12, 2, 13] }] })
+        for (const statement of ['t = v;', 'v = v(v);', 'for i = 1:3\nv = v + i;\nend']) {
+            const after = source.replace('end\nend', statement + '\nend\nend')
+            assert.strictEqual(updateFunctionParse(raw, source, after), undefined, statement)
+        }
+    })
+
     it('leaves partial renames, existing names and changes to syntax to MATLAB', () => {
         const raw = nestedParse()
         for (const after of [

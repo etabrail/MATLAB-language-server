@@ -7,6 +7,8 @@ server finished first in 100 of 100 paired rounds. These times cover
 successive edits to the same open function. MATLAB still parses the
 initial addition of a nested function.
 
+See [inserting and removing statements](structural-edits.md) for the follow-up study.
+
 See the [paired measurements and commands](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_fresh_edits.md)
 and [raw observations](https://github.com/etabrail/serena/blob/main/docs/_static/matlab-fresh-edits.csv).
 

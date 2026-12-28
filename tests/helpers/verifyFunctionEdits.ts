@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import type { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import updateFunctionParse from '../../src/indexing/UpdateFunctionParse'
 
-const versions: string[] = []
+const sequences: string[][] = []
 const bodies = [
     'y = CALL(x);',
     'y = CALL(CALL(x));',
@@ -40,11 +40,48 @@ function source (name: string, value: number, body: string): string {
 
 // Include successive edits so range changes must compose in both directions.
 for (const body of bodies) {
+    const sequence: string[] = []
     for (const [name, value] of [['step9', 9], ['step10', 10], ['calculate', 123], ['f', 2],
         ['f', 1234], ['f', 1235], ['g', 1236], ['step9', 9]] as const) {
-        versions.push(source(name, value, body))
+        sequence.push(source(name, value, body))
     }
+    sequences.push(sequence)
 }
+
+const structuralBodies = [
+    'y = abs(y);',
+    'y = x + 1;',
+    'y = y - x;',
+    'y = x * 5;\n    y = y / 2;',
+    'y = 10;\n    x = sin(y);\n    y = x;',
+    'if y > 0\n        y = abs(y);\n    end',
+    'if x <= -1\n        y = x;\n        y = sin(y);\n    end'
+]
+const contexts = [
+    'y = CALL(x);\nHERE',
+    'y = CALL(x);\nHERE    y = y + 1;',
+    'if x > 0\nHERE        y = CALL(x);\n    else\n        y = 0;\n    end',
+    'y = CALL(x);\nHERE    if y > 1\n        y = abs(y);\n    end',
+    'y = CALL(x);\n' + '    y = y + x;\n'.repeat(500) + 'HERE'
+]
+for (const context of contexts) {
+    const sequence = [source('f9', 9, context.replace('HERE', '').trimEnd())]
+    for (const body of structuralBodies) {
+        const inserted = context.replace('HERE', '    ' + body + '\n').trimEnd()
+        sequence.push(source('advance10', 10, inserted), sequence[0])
+    }
+    sequences.push(sequence)
+}
+
+// Change the name, the numeric value and the number of inner assignments together.
+const nested: string[] = []
+for (let n = 0; n <= 12; n++) {
+    const extra = '        z = z + 1;\n'.repeat(n)
+    nested.push(source('step' + n, n, 'y = CALL(x);').replace('    end\nend', extra + '    end\nend'))
+}
+sequences.push([...nested, ...nested.slice(0, -1).reverse()])
+
+const versions = sequences.flat()
 
 const folder = mkdtempSync(join(tmpdir(), 'matlab-edits-'))
 try {
@@ -54,12 +91,12 @@ try {
         stdio: 'inherit'
     })
     const results: CodeInfo[] = JSON.parse(readFileSync(join(folder, 'results.json'), 'utf8'))
-    const count = versions.length / bodies.length
+    let start = 0
     let compared = 0
-    for (let start = 0; start < versions.length; start += count) {
+    for (const sequence of sequences) {
         let current = results[start]
         assert.ok(!current.errorInfo, current.errorInfo)
-        for (let i = start + 1; i < start + count; i++) {
+        for (let i = start + 1; i < start + sequence.length; i++) {
             const copy = structuredClone(current)
             const updated = updateFunctionParse(current, versions[i - 1], versions[i])
             assert.deepEqual(current, copy)
@@ -68,6 +105,7 @@ try {
             current = updated
             compared++
         }
+        start += sequence.length
     }
     console.log(`All ${compared} incremental results match the MATLAB handler.`)
 } finally {

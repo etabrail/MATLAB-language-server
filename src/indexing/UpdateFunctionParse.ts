@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import type { CodeInfo } from './FileInfoIndex'
+import { planStatementEdit } from './StatementEdit'
 
 type Scope = CodeInfo['globalScope']['functionScopes'][number]
 type Span = Scope['range']
@@ -13,14 +14,21 @@ const RESERVED = new Set([
     'return', 'spmd', 'switch', 'try', 'while'
 ])
 
-/** Update decimal digits and a consistent nested function rename. Leave other edits to MATLAB. */
+/** Update statements, decimal digits and a nested rename in the coordinates of the old parse. */
 export default function updateFunctionParse (data: CodeInfo, before: string, after: string): CodeInfo | undefined {
     if (data.hasClassInfo || data.globalScope.functionScopes.length === 0 ||
         !/^\s*function\b/.test(before) || /\.\.\.|^\s*%\{|\barguments\b/m.test(before)) return
 
     const oldLines = before.split('\n')
     const newLines = after.split('\n')
-    if (oldLines.length !== newLines.length) return
+    let edit: ReturnType<typeof planStatementEdit>
+    if (oldLines.length !== newLines.length) {
+        edit = planStatementEdit(data, oldLines, newLines, RESERVED)
+        if (edit == null) return
+        // Align the unchanged lines for the token comparison below.
+        if (edit.delta > 0) newLines.splice(edit.start, edit.delta)
+        else newLines.splice(edit.start, 0, ...oldLines.slice(edit.start, edit.start - edit.delta))
+    }
 
     let rename: { from: string, to: string } | undefined
     const shifts = new Map<number, Array<{ end: number, delta: number }>>()
@@ -57,7 +65,7 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         // A partial rename or a collision can change name resolution.
         if (new RegExp('\\b' + rename.to + '\\b').test(before) ||
             new RegExp('\\b' + rename.from + '\\b').test(after)) return
-    } else if (shifts.size === 0) {
+    } else if (shifts.size === 0 && edit == null) {
         return data
     }
 
@@ -71,10 +79,12 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         }
         return result
     }
+    const row = (line: number): number => edit != null && line >= edit.start ? line + edit.delta : line
     const move = (r: Span): Span => {
         const start = column(r[0], r[1])
         const end = column(r[2], r[3])
-        return start === r[1] && end === r[3] ? r : [r[0], start, r[2], end]
+        if (start === r[1] && end === r[3] && row(r[0]) === r[0] && row(r[2]) === r[2]) return r
+        return [row(r[0]), start, row(r[2]), end]
     }
 
     // Share unaffected identifiers with the previous generation. Never mutate its ranges.
@@ -83,7 +93,7 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         return range === item.range ? item : { ...item, range }
     }
     const identifier = <T extends Identifier>(ref: T): T => {
-        if (!shifts.has(ref.range[0])) return ref
+        if (!shifts.has(ref.range[0]) && row(ref.range[2]) === ref.range[2]) return ref
         return { ...ref, range: move(ref.range), components: ref.components.map(relocate) }
     }
     let calls = 0
@@ -96,8 +106,26 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         if (rename != null && ref.firstArgIdName === rename.from) result = { ...result, firstArgIdName: rename.to }
         return result
     }
+    // MATLAB emits blocks in closing order. Identifiers follow their starting positions.
+    const splice = <T extends { range: Span }>(
+        items: T[], transform: (item: T) => T, added?: T[], edge: 0 | 2 = 0
+    ): T[] => {
+        if (edit == null || added == null) return items.map(transform)
+        const result: T[] = []
+        let i = 0
+        while (i < items.length && items[i].range[edge] < edit.start) result.push(transform(items[i++]))
+        if (edit.delta > 0) {
+            for (const item of added) result.push(item)
+        } else {
+            while (i < items.length && items[i].range[edge] < edit.start - edit.delta) i++
+        }
+        while (i < items.length) result.push(transform(items[i++]))
+        return result
+    }
+
     let declarations = 0
     const visit = (scope: Scope, nested: boolean): Scope => {
+        const change = edit?.scope === scope ? edit : undefined
         let declarationNameId = relocate(scope.declarationNameId)
         if (nested && rename != null && declarationNameId.name === rename.from) {
             declarations++
@@ -107,9 +135,9 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
             ...scope,
             range: move(scope.range),
             declarationNameId,
-            variableDefinitions: scope.variableDefinitions.map(identifier),
-            variableReferences: scope.variableReferences.map(identifier),
-            functionOrUnboundReferences: scope.functionOrUnboundReferences.map(call),
+            variableDefinitions: splice(scope.variableDefinitions, identifier, change?.definitions),
+            variableReferences: splice(scope.variableReferences, identifier, change?.references),
+            functionOrUnboundReferences: splice(scope.functionOrUnboundReferences, call, change?.calls),
             nestedScopes: scope.nestedScopes.map(child => visit(child, true))
         }
     }
@@ -124,12 +152,12 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         globalScope: { ...data.globalScope, functionScopes },
         sections: data.sections.map(relocate),
         classReferences: data.classReferences.map(relocate),
-        conditionalBlocks: data.conditionalBlocks.map(block => ({
+        conditionalBlocks: splice(data.conditionalBlocks, block => ({
             ...block,
             range: move(block.range),
             startKeywordRange: move(block.startKeywordRange),
             endKeywordRange: move(block.endKeywordRange),
             middleKeywordRanges: block.middleKeywordRanges.map(move)
-        }))
+        }), edit?.blocks, 2)
     }
 }
