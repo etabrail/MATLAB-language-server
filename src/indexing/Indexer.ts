@@ -38,6 +38,11 @@ export interface IndexSingleResult {
     classDefFolder?: string
 }
 
+interface DiskSource {
+    normalizedSource: string
+    rawByteSha256: string
+}
+
 interface RawBatchFileParseResult {
     filePath: string
     status: 'ok' | 'skippedSizeLimit' | 'error'
@@ -320,7 +325,6 @@ export default class Indexer {
      */
     async indexFiles (files: DiscoveredFile[], options: IndexFilesOptions = {}): Promise<BatchIndexResult> {
         const isRunActive = options.isRunActive ?? (() => true)
-        const batchSize = Math.max(1, options.batchSize ?? DEFAULT_INDEX_BATCH_SIZE)
         const reuseUnchangedClosedFiles = options.reuseUnchangedClosedFiles !== false
 
         if (files.length === 0) {
@@ -342,7 +346,10 @@ export default class Indexer {
             }
         }
 
-        const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
+        const { maxFileSizeForAnalysis: analysisLimit, workspaceIndexSourceBatchSize } = await ConfigurationManager.getConfiguration()
+        // Keep the disk reader's early size rejection when analysis is limited.
+        const sourceBatchSize = analysisLimit === 0 ? workspaceIndexSourceBatchSize : undefined
+        const batchSize = Math.max(1, options.batchSize ?? sourceBatchSize ?? DEFAULT_INDEX_BATCH_SIZE)
         const indexedFiles: string[] = []
         const failedFiles: string[] = []
         const skippedFiles: string[] = []
@@ -351,6 +358,11 @@ export default class Indexer {
         let batches = 0
         let matlabMs = 0
         let lookupMs = 0
+        let sourceMs = 0
+        let handlerMs = 0
+        let firstBatchMs = 0
+        let firstHandlerMs = 0
+        let decodeMs = 0
         for (let start = 0; start < files.length; start += batchSize) {
             if (!isRunActive()) {
                 return {
@@ -442,6 +454,26 @@ export default class Indexer {
                 }))
                 lookupMs += performance.now() - lookupStart
             }
+            const sources = new Map<string, DiskSource>()
+            if (sourceBatchSize != null) {
+                const sourceStart = performance.now()
+                await Promise.all(closedTargets.map(async ({ file }) => {
+                    if (resultByKey.has(file.canonicalKey)) return
+                    try {
+                        sources.set(file.fsPath, this.diskSource(await fs.readFile(file.fsPath)))
+                    } catch (err) {
+                        resultByKey.set(file.canonicalKey, {
+                            filePath: file.fsPath,
+                            status: 'error',
+                            errorInfo: `Failed to read file ${file.fsPath}: ${String(err)}`
+                        })
+                    }
+                }))
+                sourceMs += performance.now() - sourceStart
+            }
+            if (!isRunActive()) {
+                return { status: 'cancelled', indexedFiles, failedFiles, skippedFiles }
+            }
             const targetsToParse = closedTargets.filter(t => !resultByKey.has(t.file.canonicalKey))
             const mdaFilePaths = {
                 mwtype: 'string',
@@ -449,20 +481,31 @@ export default class Indexer {
                 mwdata: targetsToParse.map(t => t.file.fsPath)
             }
 
+            const args: unknown[] = [mdaFilePaths, analysisLimit]
+            if (sourceBatchSize != null) {
+                args.push({
+                    ...mdaFilePaths,
+                    mwdata: mdaFilePaths.mwdata.map(filePath => sources.get(filePath)?.normalizedSource)
+                })
+            }
+
             let rawResponse: { result?: unknown[], error?: { msg?: unknown } } | null | undefined
             try {
                 const parseStart = performance.now()
                 rawResponse = targetsToParse.length === 0
                     ? { result: [] }
-                    : await this.mvm.feval(
-                        'matlabls.handlers.indexing.parseInfoFromFiles',
-                        1,
-                        [mdaFilePaths, analysisLimit]
-                    )
+                    : await this.mvm.feval('matlabls.handlers.indexing.parseInfoFromFiles', 2, args)
                 if (targetsToParse.length > 0) {
+                    const elapsed = performance.now() - parseStart
+                    const handler = Number(parse(rawResponse?.result?.[1]) ?? 0)
+                    if (batches === 0) {
+                        firstBatchMs = elapsed
+                        firstHandlerMs = handler
+                    }
                     batches++
                     parsed += targetsToParse.length
-                    matlabMs += performance.now() - parseStart
+                    matlabMs += elapsed
+                    handlerMs += handler
                 }
             } catch (err) {
                 const fatalError = `Error caught while indexing file batch: ${String(err)}`
@@ -499,14 +542,17 @@ export default class Indexer {
                 }
             }
 
+            const decodeStart = performance.now()
             const parsedPayload = parse(rawResponse.result?.[0])
+            decodeMs += performance.now() - decodeStart
             const batchResults: RawBatchFileParseResult[] = Array.isArray(parsedPayload)
                 ? parsedPayload
                 : (parsedPayload != null ? [parsedPayload] : [])
 
             for (const item of batchResults) {
                 if (item != null && typeof item.filePath === 'string') {
-                    resultByKey.set(canonicalFileKey(item.filePath), item)
+                    const source = sources.get(item.filePath)
+                    resultByKey.set(canonicalFileKey(item.filePath), source != null ? { ...item, ...source } : item)
                 }
             }
 
@@ -578,7 +624,15 @@ export default class Indexer {
         }
 
         Logger.log(`Workspace parse counts ${JSON.stringify({
-            parsed, batches, matlabMs: Math.round(matlabMs), lookupMs: Math.round(lookupMs)
+            parsed,
+            batches,
+            matlabMs: Math.round(matlabMs),
+            lookupMs: Math.round(lookupMs),
+            sourceMs: Math.round(sourceMs),
+            handlerMs: Math.round(handlerMs),
+            decodeMs: Math.round(decodeMs),
+            firstBatchMs: Math.round(firstBatchMs),
+            firstHandlerMs: Math.round(firstHandlerMs)
         })}`)
         const status = (failedFiles.length > 0 || skippedFiles.length > 0) ? 'partial' : 'complete'
         return {
@@ -662,6 +716,12 @@ export default class Indexer {
         })
     }
 
+    private diskSource (buffer: Buffer): DiskSource {
+        const rawByteSha256 = computeRawByteSha256(buffer)
+        const normalizedCode = normalizeMatlabSourceText(buffer.toString('utf8'))
+        return { rawByteSha256, normalizedSource: normalizedCode }
+    }
+
     /**
      * Indexes a single closed file from disk with UTF-8/BOM/LF normalization and
      * generation-checked commits. Deletes the cache entry only if the token is still current.
@@ -698,8 +758,7 @@ export default class Indexer {
             return { status: 'unavailable' }
         }
 
-        const rawByteSha256 = computeRawByteSha256(buffer)
-        const normalizedCode = normalizeMatlabSourceText(buffer.toString('utf8'))
+        const { rawByteSha256, normalizedSource: normalizedCode } = this.diskSource(buffer)
         const analysisLimit = (await ConfigurationManager.getConfiguration()).maxFileSizeForAnalysis
 
         if (analysisLimit > 0 && normalizedCode.length > analysisLimit) {

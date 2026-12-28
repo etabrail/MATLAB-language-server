@@ -1,5 +1,5 @@
 function times = benchmarkWorkspaceParsing (varargin)
-    % Measure file parsers and the in-memory document parser in milliseconds.
+    % Measure disk, prepared-source and direct document parsing in milliseconds.
     % Pass additional file parser handles to compare variants on the same inputs.
     % Copyright 2026 The MathWorks, Inc.
 
@@ -16,7 +16,8 @@ function times = benchmarkWorkspaceParsing (varargin)
     end
 
     parsers = [varargin, {@matlabls.handlers.indexing.parseInfoFromFiles}];
-    count = numel(parsers) + 1;
+    sources = string(texts);
+    count = numel(parsers) + 2;
     times = zeros(12, count);
     t = tic;
     reference = parsers{1}(paths, 0);
@@ -33,6 +34,8 @@ function times = benchmarkWorkspaceParsing (varargin)
                 for k = 1:numel(paths)
                     documents{k} = matlabls.handlers.indexing.parseInfoFromDocument(texts{k}, char(paths(k)), 0);
                 end
+            elseif j == count - 1
+                entries = matlabls.handlers.indexing.parseInfoFromFiles(paths, 0, sources);
             else
                 entries = parsers{j}(paths, 0);
             end
@@ -45,12 +48,18 @@ function times = benchmarkWorkspaceParsing (varargin)
                 for k = 1:numel(paths)
                     assert(isequaln(rmfield(documents{k}, 'timeToIndex'), reference{k}.codeData));
                 end
+            elseif j == count - 1
+                entries = omitTimings(entries);
+                for k = 1:numel(paths)
+                    assert(strcmp(entries{k}.filePath, reference{k}.filePath));
+                    assert(isequaln(entries{k}.codeData, reference{k}.codeData));
+                end
             else
                 assert(isequaln(omitTimings(entries), reference));
             end
         end
     end
-    disp([cellfun(@func2str, parsers, 'UniformOutput', false), {'parseInfoFromDocument'}]);
+    disp([cellfun(@func2str, parsers, 'UniformOutput', false), {'preparedSources', 'parseInfoFromDocument'}]);
     disp(median(times));
 end
 

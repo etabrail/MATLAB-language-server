@@ -41,6 +41,8 @@ export interface Settings {
     telemetry: boolean
     maxFileSizeForAnalysis: number
     workspaceIndexTimeoutMs?: number
+    /** Send up to this many normalized sources per call. Omit to have MATLAB read the files. */
+    workspaceIndexSourceBatchSize?: number
     /** The folder which keeps the parsed code of the workspace between sessions; it is not kept if this is not set. */
     indexCacheFolder?: string
     signIn: boolean

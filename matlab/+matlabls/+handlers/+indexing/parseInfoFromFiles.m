@@ -1,4 +1,4 @@
-function results = parseInfoFromFiles (filePaths, analysisLimit)
+function [results, handlerMs] = parseInfoFromFiles (filePaths, analysisLimit, sources)
     % PARSEINFOFROMFILES Sequentially parses a list of MATLAB files in the MVM process.
     %
     % Runs sequentially in the MVM (never on backgroundPool, because computeCodeData.p
@@ -10,16 +10,21 @@ function results = parseInfoFromFiles (filePaths, analysisLimit)
     % BOM (U+FEFF), normalized to LF line endings, and pre-checked in UTF-16 code units
     % against analysisLimit before calling computeCodeData.p.
     %
+    % With a third argument, the caller supplies normalized source strings in
+    % file order and keeps the corresponding source revisions. The second output
+    % measures handler time in milliseconds, excluding MVM scheduling and transfer.
+    %
     % Returns a 1xN cell array of structs with fields:
     %   filePath         - char path
     %   status           - 'ok' | 'skippedSizeLimit' | 'error'
     %   codeData         - CodeInfo struct (only when status == 'ok')
-    %   normalizedSource - char normalized UTF-16 source text (only when status == 'ok')
-    %   rawByteSha256    - char lowercase hex SHA-256 of raw disk bytes (only when status == 'ok')
+    %   normalizedSource - char normalized UTF-16 source text (disk reads only)
+    %   rawByteSha256    - char lowercase hex SHA-256 of raw disk bytes (disk reads only)
     %   errorInfo        - char message (when status == 'error' or 'skippedSizeLimit')
 
     % Copyright 2026 The MathWorks, Inc.
 
+    started = tic;
     if nargin < 2 || isempty(analysisLimit)
         analysisLimit = 0;
     end
@@ -27,6 +32,7 @@ function results = parseInfoFromFiles (filePaths, analysisLimit)
 
     if isempty(filePaths)
         results = cell(1, 0);
+        handlerMs = 1000 * toc(started);
         return;
     end
 
@@ -42,13 +48,32 @@ function results = parseInfoFromFiles (filePaths, analysisLimit)
 
     for idx = 1:numFiles
         filePath = char(filePathStrings(idx));
-        results{idx} = parseSingleFile(filePath, analysisLimit);
+        try
+            if nargin == 3
+                results{idx} = parseSource(filePath, char(sources(idx)), analysisLimit);
+            else
+                results{idx} = parseSingleFile(filePath, analysisLimit);
+            end
+        catch ME
+            results{idx} = struct('filePath', filePath, 'status', 'error', 'errorInfo', char(ME.message));
+        end
     end
+    handlerMs = 1000 * toc(started);
 end
 
 function entry = parseSingleFile (filePath, analysisLimit)
-    try
-        if ~isfile(filePath)
+    if ~isfile(filePath)
+        entry = struct( ...
+            'filePath', filePath, ...
+            'status', 'error', ...
+            'errorInfo', sprintf('File not found: %s', filePath) ...
+        );
+        return;
+    end
+
+    if analysisLimit > 0
+        info = dir(filePath);
+        if isempty(info) || info(1).isdir
             entry = struct( ...
                 'filePath', filePath, ...
                 'status', 'error', ...
@@ -57,36 +82,11 @@ function entry = parseSingleFile (filePath, analysisLimit)
             return;
         end
 
-        if analysisLimit > 0
-            info = dir(filePath);
-            if isempty(info) || info(1).isdir
-                entry = struct( ...
-                    'filePath', filePath, ...
-                    'status', 'error', ...
-                    'errorInfo', sprintf('File not found: %s', filePath) ...
-                );
-                return;
-            end
+        diskBytes = double(info(1).bytes);
 
-            diskBytes = double(info(1).bytes);
-
-            % Fast-path upper-bound rejection for very large files:
-            % Every UTF-16 code unit encodes to at most 4 UTF-8 bytes (+3 for an optional BOM).
-            if diskBytes > (4 * analysisLimit + 3)
-                entry = struct( ...
-                    'filePath', filePath, ...
-                    'status', 'skippedSizeLimit', ...
-                    'errorInfo', sprintf('File exceeds maxFileSizeForAnalysis (%d UTF-16 code units).', analysisLimit) ...
-                );
-                return;
-            end
-        end
-
-        [code, rawByteSha256] = readNormalizedUtf8File(filePath);
-
-        % Enforce exact UTF-16 code unit limit after BOM stripping and CRLF/CR -> LF
-        % normalization, BEFORE calling computeCodeData.p (avoiding diskBytes TOCTOU).
-        if analysisLimit > 0 && numel(code) > analysisLimit
+        % Fast-path upper-bound rejection for very large files:
+        % Every UTF-16 code unit encodes to at most 4 UTF-8 bytes (+3 for an optional BOM).
+        if diskBytes > (4 * analysisLimit + 3)
             entry = struct( ...
                 'filePath', filePath, ...
                 'status', 'skippedSizeLimit', ...
@@ -94,32 +94,40 @@ function entry = parseSingleFile (filePath, analysisLimit)
             );
             return;
         end
+    end
 
-        codeData = matlabls.handlers.indexing.parseInfoFromDocument(code, filePath, analysisLimit);
+    [code, rawByteSha256] = readNormalizedUtf8File(filePath);
 
-        if isstruct(codeData) && isfield(codeData, 'errorInfo') && ~isempty(codeData.errorInfo)
-            entry = struct( ...
-                'filePath', filePath, ...
-                'status', 'error', ...
-                'errorInfo', char(string(codeData.errorInfo)) ...
-            );
-            return;
-        end
+    entry = parseSource(filePath, code, analysisLimit);
+    if strcmp(entry.status, 'ok')
+        entry.normalizedSource = code;
+        entry.rawByteSha256 = rawByteSha256;
+    end
+end
 
+function entry = parseSource (filePath, code, analysisLimit)
+    % Enforce the exact limit after source normalization.
+    if analysisLimit > 0 && numel(code) > analysisLimit
         entry = struct( ...
             'filePath', filePath, ...
-            'status', 'ok', ...
-            'codeData', codeData, ...
-            'normalizedSource', code, ...
-            'rawByteSha256', rawByteSha256 ...
+            'status', 'skippedSizeLimit', ...
+            'errorInfo', sprintf('File exceeds maxFileSizeForAnalysis (%d UTF-16 code units).', analysisLimit) ...
         );
-    catch ME
+        return;
+    end
+
+    codeData = matlabls.handlers.indexing.parseInfoFromDocument(code, filePath, analysisLimit);
+
+    if isstruct(codeData) && isfield(codeData, 'errorInfo') && ~isempty(codeData.errorInfo)
         entry = struct( ...
             'filePath', filePath, ...
             'status', 'error', ...
-            'errorInfo', char(ME.message) ...
+            'errorInfo', char(string(codeData.errorInfo)) ...
         );
+        return;
     end
+
+    entry = struct('filePath', filePath, 'status', 'ok', 'codeData', codeData);
 end
 
 function [code, rawByteSha256] = readNormalizedUtf8File (filePath)

@@ -17,6 +17,37 @@ classdef tParseInfoFromFiles < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function testPreparedSourcesMatchDiskResults (testCase)
+            folder = fullfile(fileparts(mfilename('fullpath')), 'testData');
+            paths = [fullfile(folder, "SampleClass.m"), fullfile(folder, "sampleScript.m"), ...
+                fullfile(folder, "+package", "sampleFunction.m"), ...
+                fullfile(folder, "@FolderClass", "FolderClass.m"), ...
+                fullfile(folder, "@FolderClass", "folderFunction.m")];
+            disk = matlabls.handlers.indexing.parseInfoFromFiles(paths, 0);
+            sources = strings(size(paths));
+            for idx = 1:numel(paths)
+                testCase.assertEqual(disk{idx}.status, 'ok');
+                sources(idx) = disk{idx}.normalizedSource;
+            end
+
+            [prepared, handlerMs] = matlabls.handlers.indexing.parseInfoFromFiles(paths, 0, sources);
+            testCase.verifyGreaterThanOrEqual(handlerMs, 0);
+            for idx = 1:numel(paths)
+                testCase.verifyEqual(prepared{idx}.filePath, disk{idx}.filePath);
+                testCase.assertEqual(prepared{idx}.status, 'ok');
+                testCase.verifyEqual(rmfield(prepared{idx}.codeData, 'timeToIndex'), ...
+                    rmfield(disk{idx}.codeData, 'timeToIndex'));
+            end
+        end
+
+        function testSingleEmptySource (testCase)
+            file = fullfile(testCase.TempDir, 'emptySource.m');
+            writeBytes(file, uint8('x = 1;'));
+            results = matlabls.handlers.indexing.parseInfoFromFiles(file, 0, "");
+            testCase.assertEqual(results{1}.status, 'ok');
+            testCase.verifyEmpty(results{1}.codeData.globalScope.variableDefinitions);
+        end
+
         function testUnlimitedAndLimitedFiles (testCase)
             file = fullfile(testCase.TempDir, 'limit.m');
             missing = fullfile(testCase.TempDir, 'missing.m');

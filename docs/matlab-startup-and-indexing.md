@@ -1,5 +1,7 @@
 # Local MATLAB startup, parsing and initial indexing
 
+The [cold index follow-up](matlab-cold-workspace-indexing.md) repeats the 1.2% comparison and measures each batch.
+
 The primary measure was the time from construction of Serena's MATLAB
 adapter to a complete workspace symbol result. Readiness alone excludes
 most of the first index. The control used server `f77c60d` and the adapter

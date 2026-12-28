@@ -182,7 +182,13 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 const paths: string[] = args[0].mwdata
                 parsedFiles.push(...paths.map(p => path.basename(p, '.m')))
                 return {
-                    result: [makeMdaCell(await Promise.all(paths.map(async p => {
+                    result: [makeMdaCell(await Promise.all(paths.map(async (p, i) => {
+                        if (args[2] != null) {
+                            const code: string = args[2].mwdata[i]
+                            const name = code.match(/^function (\w+)\(\)\n/)?.[1]
+                            assert.ok(name != null)
+                            return { filePath: p, status: 'ok', codeData: createRawCodeInfo(name) }
+                        }
                         const source = await fs.readFile(p, 'utf8')
                         return {
                             filePath: p,
@@ -214,6 +220,22 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
                 await writeTextFile(path.join(root, `${name}.m`), sourceOf(name))
             }
             assert.deepStrictEqual(await indexInNewSession(), ['a', 'b', 'c'])
+        })
+
+        it('keeps the source and declaration together across fresh, cached and edited files', async () => {
+            currentSettings.workspaceIndexSourceBatchSize = 3
+            const changed = ['a', 'c', 'd']
+            for (const name of changed) {
+                const text = '\uFEFF' + sourceOf(name, '% edited').replace('\n', '\r\n').replace('end\n', 'end\r')
+                await writeTextFile(path.join(root, name + '.m'), text)
+            }
+            assert.deepStrictEqual(await indexInNewSession(), changed)
+            for (const name of ['a', 'b', 'c', 'd']) {
+                const entry = fileInfoIndex.getEntry(URI.file(path.join(root, name + '.m')).toString())
+                assert.strictEqual(entry?.normalizedSourceText, sourceOf(name, name === 'b' ? '' : '% edited'))
+                assert.strictEqual(entry?.rawCodeInfo?.globalScope.functionScopes[0].declarationNameId.name, name)
+            }
+            assert.deepStrictEqual(await indexInNewSession(), [])
         })
 
         it('reuses the same cache with a local launch version and detects an update within the release', async () => {
