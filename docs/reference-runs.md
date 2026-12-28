@@ -1,5 +1,7 @@
 # Reduce latency for MATLAB reference searches
 
+See [the follow-up study](reference-collection.md) for collection and lookup costs.
+
 The 5,120-site search took **61.574 ms at p95** with the new pair.
 The control took **141.991 ms**. These are warm requests through the
 production server and MATLAB R2026b. Each build ran four sessions of

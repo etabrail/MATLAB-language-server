@@ -6,7 +6,7 @@ import { ErrorCodes, Location, Position, ResponseError } from 'vscode-languagese
 import { MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from './FileInfoIndex'
 import { ReferenceOccurrenceCollector, referenceLocationKey } from './ReferenceOccurrences'
 import MatlabRunResolver, { BARE_SCRIPT_NAME_RE } from './MatlabRunResolver'
-import { isDirectoryPath, prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import { ExpressionRequest, isDirectoryPath, prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import { canonicalFileKey, isInPrivateFolder, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 import {
     ActiveImportsSnapshot,
@@ -1467,10 +1467,19 @@ export async function verifyAndScanEntries (
         )
     }
 
-    await prefetchExpressions(allCandidates.flatMap((candidate, i) => {
-        if (candidate.directSameFileMatch || (i > 0 && sameLookup(allCandidates[i - 1], candidate))) return []
-        return candidate.resolveExpressions.map(expression => ({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey }))
-    }), deps.pathResolver)
+    // Prefetch once per adjacent lookup and reuse the same boundaries for verification.
+    const requests: ExpressionRequest[] = []
+    const starts: number[] = []
+    for (let i = 0; i < allCandidates.length; i++) {
+        const candidate = allCandidates[i]
+        if (i > 0 && sameLookup(allCandidates[i - 1], candidate)) continue
+        starts.push(i)
+        if (candidate.directSameFileMatch) continue
+        for (const expression of candidate.resolveExpressions) {
+            requests.push({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey })
+        }
+    }
+    await prefetchExpressions(requests, deps.pathResolver)
 
     // Resolve each call in its own scope, but inspect each resulting path once per scan.
     const directories = new Map<string, boolean>()
@@ -1481,29 +1490,29 @@ export async function verifyAndScanEntries (
         directories.set(fsPath, result)
         return result
     }
-    let previous: CandidateToVerify | undefined
-    let resolution: Awaited<ReturnType<typeof resolveCandidate>> = 'unresolved'
-    for (const candidate of allCandidates) {
-        if (previous == null || !sameLookup(previous, candidate)) {
-            resolution = await resolveCandidate(candidate, target, deps, checkDirectory)
-            previous = candidate
-        }
+    for (let i = 0; i < starts.length; i++) {
+        const start = starts[i]
+        const end = starts[i + 1] ?? allCandidates.length
+        const resolution = await resolveCandidate(allCandidates[start], target, deps, checkDirectory)
         if (resolution === 'other') continue
 
-        if (resolution === 'match') {
-            if (candidate.ambiguousReason == null || candidate.includeMatchWhenAmbiguous) {
-                recordMatchedCandidate(candidate)
+        for (let j = start; j < end; j++) {
+            const candidate = allCandidates[j]
+            if (resolution === 'match') {
+                if (candidate.ambiguousReason == null || candidate.includeMatchWhenAmbiguous) {
+                    recordMatchedCandidate(candidate)
+                }
+                if (candidate.ambiguousReason == null) continue
             }
-            if (candidate.ambiguousReason == null) continue
+            unresolvedCandidates.push({
+                causeCode: candidate.ambiguousReason != null ? 'ambiguous_reference' : 'unverified_reference',
+                uri: candidate.uri,
+                range: candidate.range,
+                expression: candidate.rawExpression,
+                reason: candidate.ambiguousReason ??
+                    `Candidate "${candidate.rawExpression}" could not be resolved on the MATLAB path.`
+            })
         }
-        unresolvedCandidates.push({
-            causeCode: candidate.ambiguousReason != null ? 'ambiguous_reference' : 'unverified_reference',
-            uri: candidate.uri,
-            range: candidate.range,
-            expression: candidate.rawExpression,
-            reason: candidate.ambiguousReason ??
-                `Candidate "${candidate.rawExpression}" could not be resolved on the MATLAB path.`
-        })
     }
 
     for (const pending of capturedInvocations.values()) unresolvedCandidates.push(...pending)

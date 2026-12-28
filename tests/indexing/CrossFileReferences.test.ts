@@ -5719,6 +5719,30 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         ])
     })
 
+    it('preserves discovery order when later passes revisit interleaved files and declarations', () => {
+        const collector = new ReferenceOccurrenceCollector()
+        const caller = 'file:///ws/caller.m'
+        const first = Location.create(caller, r([1, 4, 1, 10]))
+        const other = Location.create('file:///ws/other.m', first.range)
+        const second = Location.create(caller, r([1, 14, 1, 20]))
+        const earlier = Location.create(caller, r([0, 1, 0, 7]))
+
+        for (const location of [first, other, second, earlier]) {
+            collector.record({ location, role: 'identifier' })
+        }
+        collector.record({ location: first, role: 'string_dispatch', expression: "feval('callee')" })
+        collector.record({ location: first, role: 'identifier' })
+        collector.record({ location: second, role: 'import' })
+
+        const matches = collector.finalize([second]).filter({ includeDeclaration: true })
+        assert.deepStrictEqual(matches, [
+            identified({ location: first, role: 'string_dispatch', expression: "feval('callee')" }),
+            identified({ location: other, role: 'identifier' }),
+            identified({ location: second, role: 'declaration' }),
+            identified({ location: earlier, role: 'identifier' })
+        ])
+    })
+
     it('deduplicates URI aliases onto one stable keyed occurrence for every projection', () => {
         const collector = new ReferenceOccurrenceCollector()
         const encoded = Location.create('file:///ws/caller%20a.m', r([1, 4, 1, 20]))

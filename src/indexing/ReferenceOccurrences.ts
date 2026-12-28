@@ -109,7 +109,9 @@ const ROLE_SPECIFICITY: Record<RecordedReferenceOccurrence['role'], number> = {
  * beat generic identifiers regardless of discovery order.
  */
 export class ReferenceOccurrenceCollector {
-    private readonly byKey = new Map<string, ConfirmedReferenceOccurrence>()
+    private readonly ordered: ConfirmedReferenceOccurrence[] = []
+    private readonly lastByFile = new Map<string, ConfirmedReferenceOccurrence>()
+    private byKey?: Map<string, ConfirmedReferenceOccurrence>
     private readonly filesByInputUri = new Map<string, PreparedReferenceFile>()
 
     private prepareFile (uri: string): PreparedReferenceFile {
@@ -126,26 +128,43 @@ export class ReferenceOccurrenceCollector {
         const { uri, range } = occurrence.location
         const { canonicalUri, fileKey } = this.prepareFile(uri)
         const key = formatReferenceKey(fileKey, range)
-        const existing = this.byKey.get(key)
-        if (existing?.role === 'declaration') {
-            return
-        }
-        if (existing != null && ROLE_SPECIFICITY[existing.role] >= ROLE_SPECIFICITY[occurrence.role]) {
-            return
-        }
         const location = uri === canonicalUri ? occurrence.location : Location.create(canonicalUri, range)
         const role = occurrence.role
-        this.byKey.set(key, role === 'string_dispatch' || role === 'run_script'
+        this.add(role === 'string_dispatch' || role === 'run_script'
             ? { key, fileKey, location, role, expression: occurrence.expression }
             : { key, fileKey, location, role })
+    }
+
+    private add (item: ConfirmedReferenceOccurrence): void {
+        // Strictly increasing ranges within each canonical file are already unique.
+        if (this.byKey == null) {
+            const last = this.lastByFile.get(item.fileKey)
+            if (last == null || compareKeyedReferences(last, item) < 0) {
+                this.ordered.push(item)
+                this.lastByFile.set(item.fileKey, item)
+                return
+            }
+
+            // Another pass can revisit any earlier site. Keep its original discovery order.
+            this.byKey = new Map()
+            for (const prior of this.ordered) this.byKey.set(prior.key, prior)
+            this.ordered.length = 0
+            this.lastByFile.clear()
+        }
+
+        const existing = this.byKey.get(item.key)
+        if (existing == null || item.role === 'declaration' ||
+            (existing.role !== 'declaration' && ROLE_SPECIFICITY[item.role] > ROLE_SPECIFICITY[existing.role])) {
+            this.byKey.set(item.key, item)
+        }
     }
 
     finalize (targetDeclarations: readonly Location[]): ReferenceOccurrences {
         for (const declaration of targetDeclarations) {
             const reference = keyPreparedReference(declaration, this.prepareFile(declaration.uri))
-            this.byKey.set(reference.key, { ...reference, role: 'declaration' })
+            this.add({ ...reference, role: 'declaration' })
         }
-        return new ReferenceOccurrences(Array.from(this.byKey.values()))
+        return new ReferenceOccurrences(this.byKey == null ? this.ordered.slice() : Array.from(this.byKey.values()))
     }
 }
 
