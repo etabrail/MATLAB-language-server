@@ -1,5 +1,7 @@
 # MATLAB reference collection and lookup groups
 
+See the [follow-up on sparse references and test impact](sparse-impact.md).
+
 The server returned 5,120 sites in a median **17.677 ms** over stdio
 in the 48-round comparison. The control took **20.039 ms**. The
 updated server won 35 of 48 rounds on RPC time and 29 on total time.

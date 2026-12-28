@@ -14,7 +14,7 @@ import {
     isTestPathRestore
 } from './DynamicDispatchAnalyzer'
 import { fixtureDirectoryVisit } from './ScopedExecution'
-import { prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import { ExpressionRequest, prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import type { EligibleWorkspaceFilesResult } from './WorkspaceAnalysisSnapshot'
 import type { CrossFileReferencesDependencies } from './ReferenceSearchTypes'
 
@@ -39,6 +39,12 @@ export interface PreparedFile {
 // Each independent parse owns its source, scopes and dispatch analysis.
 // Path shadows, class aggregates and target-specific clears stay request-local.
 const preparedFiles = new WeakMap<MatlabCodeInfo, PreparedFile>()
+
+function cachedFile (entry: Readonly<FileIndexEntry>): PreparedFile | undefined {
+    if (entry.status !== 'ok' || entry.codeInfo == null) return
+    const cached = preparedFiles.get(entry.codeInfo)
+    return cached != null && cached.uri === entry.uri && cached.sourceIndex?.text === entry.normalizedSourceText ? cached : undefined
+}
 const NO_CLEARS: ReadonlySet<string> = new Set()
 const PATH_EVAL_BUILTINS = ['mfilename', 'fileparts', 'fullfile', 'string', 'pwd', 'which', 'onCleanup', 'path',
     'tempname', 'mkdir', 'rmfield', 'struct', 'restoredefaultpath', 'addpath', 'runtests'] as const
@@ -123,7 +129,7 @@ export async function prepareReferenceFiles (
     const workspace = deps.referenceWorkspace?.eligible.keysToIndex === entryKeySet ? deps.referenceWorkspace : undefined
     const preparedByKey = workspace?.files ?? new Map<string, PreparedFile>()
     const keys = workspace?.keysToPrepare ?? entryKeySet
-    const dispatchFiles = workspace?.dispatchFiles ?? preparedByKey
+    const dispatchFiles = workspace?.dispatchFiles ?? new Map<string, PreparedFile>()
     if (keys.size === 0) return { preparedByKey, dispatchFiles, extraFailedFiles }
     let matlabRootLoaded = false
     let trustedShippedBuiltinKeysByName: Map<string, ReadonlySet<string>> | null = null
@@ -211,19 +217,35 @@ export async function prepareReferenceFiles (
         : deps.fileInfoIndex.getEntryByCanonicalKey(key)
 
     const record = (file: PreparedFile, usesPathBuiltins: boolean): void => {
-        if (workspace == null) preparedByKey.set(file.key, file)
-        else workspace.record(file, usesPathBuiltins)
+        if (workspace != null) {
+            workspace.record(file, usesPathBuiltins)
+        } else {
+            preparedByKey.set(file.key, file)
+            if (file.dynamic.runCalls.length > 0 || needsDispatchScan(file)) dispatchFiles.set(file.key, file)
+        }
     }
 
-    await prefetchExpressions(Array.from(keys).flatMap(key => {
-        const entry = getEntry(key)
-        if (entry == null || (entry.codeInfo != null && preparedFiles.has(entry.codeInfo))) return []
-        const text = entry.normalizedSourceText ?? SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)?.text
-        if (text == null) return []
-        return findMentionedPathBuiltins(text).map(expression => ({ expression, contextUri: entry.uri, scopeKey: 'global' }))
-    }), deps.pathResolver)
-
+    // Record the warm prefix in scan order. Only the remaining files need a second visit after prefetch.
+    const remaining: string[] = []
+    const requests: ExpressionRequest[] = []
     for (const key of keys) {
+        const entry = getEntry(key)
+        const cached = entry == null ? undefined : cachedFile(entry)
+        if (remaining.length === 0 && cached != null) {
+            record(cached, false)
+            continue
+        }
+        remaining.push(key)
+        if (entry == null || cached != null) continue
+        const text = entry.normalizedSourceText ?? SourceIndex.forEntry(entry, deps.documentManager, deps.trackedView)?.text
+        if (text == null) continue
+        for (const expression of findMentionedPathBuiltins(text)) {
+            requests.push({ expression, contextUri: entry.uri, scopeKey: 'global' })
+        }
+    }
+    if (requests.length > 0) await prefetchExpressions(requests, deps.pathResolver)
+
+    for (const key of remaining) {
         const entry = getEntry(key)
         if (entry == null || entry.status !== 'ok' || entry.codeInfo == null) {
             workspace?.refreshKeys.add(key)
@@ -236,8 +258,8 @@ export async function prepareReferenceFiles (
         const uri = entry.uri
         const associatedClassKey = entry.associatedClassKey
         const codeInfo = entry.codeInfo
-        const cached = preparedFiles.get(codeInfo)
-        if (cached != null && cached.uri === uri && cached.sourceIndex?.text === entry.normalizedSourceText) {
+        const cached = cachedFile(entry)
+        if (cached != null) {
             record(cached, false)
             continue
         }

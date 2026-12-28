@@ -683,6 +683,42 @@ describe('TestImpactEngine & protocol validation', () => {
         }
     })
 
+    it('preserves dynamic gaps and literal test edges around an edited dispatch file', async () => {
+        const h = createHarness([
+            { relPath: 'helper.m', source: 'function y = helper(x)\n    y = x;\nend\n' },
+            { relPath: 'other.m', source: 'function y = other(x)\n    y = x;\nend\n' },
+            { relPath: 'test_a.m', source: "assert(feval('helper', 1) == 1);\n" },
+            { relPath: 'test_b.m', source: 'value = feval(getenv("ENTRY_POINT"), 1);\n' },
+            { relPath: 'test_c.m', source: "assert(feval('other', 1) == 1);\nassert(feval('helper', 1) == 1);\n" }
+        ])
+        try {
+            const trace = async (): Promise<TestImpactResult> => await h.provider.handleResolveTestImpactRequest({
+                sources: [h.sourceRecordFor('helper.m')],
+                seeds: [{ kind: 'file', sourceId: 0 }],
+                maxDepth: 4,
+                maxNodes: 16
+            }, h.documentManager)
+            const first = await trace()
+            assert.strictEqual(first.outcome, 'analyzed')
+            assert.deepStrictEqual(first.gaps, [
+                { stage: 'references', code: 'unresolved_candidate', uri: h.uriFor('test_b.m') }
+            ])
+            assert.strictEqual(first.selections.length, 2)
+            assert.deepStrictEqual(await trace(), first)
+
+            h.mutateDiskFile('test_b.m', "assert(feval('helper', 2) == 2);\n")
+            const revised = await trace()
+            assert.strictEqual(revised.outcome, 'analyzed')
+            assert.deepStrictEqual(revised.gaps, [])
+            const entities = entityById(revised)
+            assert.deepStrictEqual(revised.selections.map(s => entities.get(s.suiteId)?.uri), [
+                h.uriFor('test_a.m'), h.uriFor('test_b.m'), h.uriFor('test_c.m')
+            ])
+        } finally {
+            h.cleanup()
+        }
+    })
+
     it('follows the selected target across repeated searches and a changed indirect caller', async () => {
         const h = createHarness([
             { relPath: 'left.m', source: 'function y = left(x)\n    y = x;\nend\n' },

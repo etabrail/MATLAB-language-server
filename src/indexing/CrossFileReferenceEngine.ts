@@ -52,7 +52,7 @@ import type {
     ReferenceCoverage
 } from './ReferenceSearchTypes'
 import { findLocalFunctionOrMethodBinding } from './ReferenceBindings'
-import { inspectTargetLocally, resolveTargetDescriptor } from './ReferenceTargetResolver'
+import { inspectPrimaryDeclaration, inspectTargetLocally, resolveTargetDescriptor } from './ReferenceTargetResolver'
 import { inspectChainedOrDynamicReceiverAccess, skipForwardWsAndContinuations } from './ReceiverExpressions'
 import { StaticInheritanceContext, computeStaticInheritanceContext } from './StaticMethodInheritance'
 import { verifyAndScanEntries } from './WorkspaceReferenceScan'
@@ -1053,7 +1053,8 @@ export async function runSingleCrossFileReferencesAttempt (
         throw new ResponseError(LSPErrorCodes.RequestFailed, reason)
     }
 
-    const initialInspection = inspectTargetLocally(
+    const primary = deps.referenceWorkspace == null ? undefined : inspectPrimaryDeclaration(targetEntry.codeInfo, position, deps.requestType)
+    const initialInspection = primary ?? inspectTargetLocally(
         canonicalUri,
         position,
         deps.fileInfoIndex,
@@ -1275,7 +1276,11 @@ export async function runSingleCrossFileReferencesAttempt (
         scannedFileKeys: effectiveEligibleKeys
     })
 
-    const target = await resolveTargetDescriptor(canonicalUri, position, deps)
+    // A prepared traversal has no indexing, configuration or path waits between inspection and capture.
+    const target = preparedWorkspace != null && preparedConfig != null && preparedPathEpoch != null &&
+        initialInspection.kind !== 'external_usage'
+        ? initialInspection
+        : await resolveTargetDescriptor(canonicalUri, position, deps)
 
     if (target.kind === 'none' || target.kind === 'local_file' || target.kind === 'unsupported') {
         if (!isWorkspaceAnalysisSnapshotUnchanged(snapshot, deps)) {

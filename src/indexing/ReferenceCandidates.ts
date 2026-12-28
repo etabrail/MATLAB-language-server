@@ -1274,6 +1274,9 @@ export function buildStringDispatchCandidates (
         if (comps.length === 0) {
             continue
         }
+        // Only an exact import can replace the last component of a single-name call.
+        if (target.kind === 'public_function' && comps[comps.length - 1].name !== target.name &&
+            !(useImports && comps.length === 1 && activeImports.exactByAlias.has(comps[0].name))) continue
         const names = comps.map(c => c.name)
         const rawExpr = names.join('.')
         const candidateExprs = useImports

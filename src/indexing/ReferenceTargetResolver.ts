@@ -205,6 +205,21 @@ function buildPrimaryFunctionTarget (
     }
 }
 
+/** A reverse edge starts at a declaration. Public functions need no file-local reference projection. */
+export function inspectPrimaryDeclaration (
+    codeInfo: MatlabCodeInfo,
+    position: Position,
+    requestType: RequestType
+): TargetDescriptor | undefined {
+    if (requestType !== RequestType.References || codeInfo.associatedClassInfo != null) return
+    for (const fn of codeInfo.globalScopeInfo.functionScopes.values()) {
+        const scope = fn.functionScopeInfo
+        if (fn.isPublic && !fn.isMethod && scope != null && isPositionWithinRange(position, scope.declarationNameId.range)) {
+            return buildPrimaryFunctionTarget(codeInfo, scope, 'primary_function', requestType)
+        }
+    }
+}
+
 function classifyMethodTarget (
     methodInfo: MatlabFunctionInfo,
     methodName: string,

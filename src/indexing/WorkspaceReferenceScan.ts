@@ -980,6 +980,18 @@ export async function verifyAndScanEntries (
         const refs = prep.codeInfo.globalScopeInfo.functionOrUnboundReferences
         const hasClear = refs.has('clear') || refs.has('clearvars')
 
+        // String-only dispatch still reports dynamic calls. It needs no scope or mutation analysis.
+        const { dynamic } = prep
+        if (!hasClear && dynamic.evalCalls.length === 0 && dynamic.cdCalls.length === 0 &&
+            dynamic.pathMutations.length === 0 && dynamic.stringDispatchCalls.every(call => call.testSelection == null)) {
+            if (target.kind !== 'test_method') {
+                for (const call of dynamic.stringDispatchCalls) {
+                    buildStringDispatchCandidates(call, prep, target, staticMatchClasses, externalStaticMatchClasses, allCandidates, unresolvedCandidates)
+                }
+            }
+            continue
+        }
+
         const fileUri = prep.uri
         const { scopeCtxByKey, scopeKeyByFnScope, propagateUnresolvedTaintToParents } = buildPrepScopeHelpers(prep)
 
