@@ -75,6 +75,31 @@ function uriToNormalizedFsPathForPlatform (parsed: URI, platform: NodeJS.Platfor
     return stripTrailingSeparator(pathLib.normalize(parsed.path), platform)
 }
 
+interface FileUriParts {
+    readonly path: string
+    canonicalUri?: string
+}
+
+// Cache only lexical conversions for the host platform. Filesystem state belongs to the request.
+const fileUris = new Map<string, FileUriParts>()
+const MAX_FILE_URIS = 4096
+
+function fileUriParts (value: string, platform: NodeJS.Platform): FileUriParts | null {
+    if (platform === process.platform) {
+        const cached = fileUris.get(value)
+        if (cached != null) return cached
+    }
+
+    const parsed = URI.parse(value)
+    if (parsed.authority.length > 0 && parsed.path.length === 0) return null
+    const parts = { path: uriToNormalizedFsPathForPlatform(parsed, platform) }
+    if (platform === process.platform) {
+        if (fileUris.size >= MAX_FILE_URIS) fileUris.clear()
+        fileUris.set(value, parts)
+    }
+    return parts
+}
+
 /**
  * Extracts a normalized filesystem path for file: URIs or absolute filesystem paths.
  * Returns null for non-file URI schemes (e.g. untitled:) and bare non-absolute strings.
@@ -91,11 +116,7 @@ export function tryGetNormalizedFsPath (
     const pathLib = platform === 'win32' ? path.win32 : path.posix
 
     if (isFileUri(uriOrFsPath)) {
-        const parsed = URI.parse(uriOrFsPath)
-        if (parsed.authority.length > 0 && parsed.path.length === 0) {
-            return null
-        }
-        return uriToNormalizedFsPathForPlatform(parsed, platform)
+        return fileUriParts(uriOrFsPath, platform)?.path ?? null
     }
 
     if (platform !== 'win32' && uriOrFsPath.startsWith('//') && !uriOrFsPath.startsWith('///')) {
@@ -129,26 +150,13 @@ export function canonicalFileKey (
         return `uri:${uriOrFsPath}`
     }
 
-    if (isFileUri(uriOrFsPath)) {
-        const parsed = URI.parse(uriOrFsPath)
-        if (parsed.authority.length > 0 && parsed.path.length === 0) {
-            return `uri:${uriOrFsPath}`
-        }
-        const normalizedFsPath = uriToNormalizedFsPathForPlatform(parsed, platform)
-        if (platform !== 'win32' && parsed.authority.length > 0) {
-            return `file:${normalizedFsPath}`
-        }
-        const cased = platform === 'win32' ? normalizedFsPath.toLowerCase() : normalizedFsPath
-        return `file:${cased}`
-    }
-
     const normalizedFsPath = tryGetNormalizedFsPath(uriOrFsPath, platform)
     if (normalizedFsPath != null) {
         const cased = platform === 'win32' ? normalizedFsPath.toLowerCase() : normalizedFsPath
         return `file:${cased}`
     }
 
-    return `raw:${uriOrFsPath}`
+    return isFileUri(uriOrFsPath) ? `uri:${uriOrFsPath}` : `raw:${uriOrFsPath}`
 }
 
 export interface PreparedCanonicalFolderKey {
@@ -263,12 +271,10 @@ export function toCanonicalFileUri (
     }
 
     if (isFileUri(uriOrFsPath)) {
-        const parsed = URI.parse(uriOrFsPath)
-        if (parsed.authority.length > 0 && parsed.path.length === 0) {
-            return uriOrFsPath
-        }
-        const normalizedPath = uriToNormalizedFsPathForPlatform(parsed, platform)
-        return fsPathToCanonicalFileUri(normalizedPath, platform)
+        const parts = fileUriParts(uriOrFsPath, platform)
+        if (parts == null) return uriOrFsPath
+        parts.canonicalUri ??= fsPathToCanonicalFileUri(parts.path, platform)
+        return parts.canonicalUri
     }
 
     if (platform !== 'win32' && uriOrFsPath.startsWith('//') && !uriOrFsPath.startsWith('///')) {

@@ -393,6 +393,38 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.strictEqual(attempt.kind, 'invalidated')
     })
 
+    it('rechecks a directory that becomes the selected function between reference scans', async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ref-scan-'))
+        try {
+            const h = createHarness()
+            const file = path.join(dir, 'foo.m')
+            await fs.mkdir(file)
+            const raw = makeCodeInfo()
+            raw.globalScope.functionScopes.push(makeFn('foo', [0, 9, 0, 12], [0, 0, 1, 3]))
+            const src = 'function foo()\nend\n'
+            const target = h.addFile(file, raw, src)
+            const caller = makeCodeInfo()
+            caller.globalScope.functionScopes.push(makeFn('test', [0, 9, 0, 13], [0, 0, 3, 3], {
+                functionOrUnboundReferences: [makeRef(1, 0, 'foo'), makeRef(2, 0, 'foo')]
+            }))
+            const uri = h.addFile(path.join(dir, 'test.m'), caller, 'function test()\nfoo()\nfoo()\nend\n')
+            h.resolveMap.set('foo', { status: 'resolved', uri: target, canonicalKey: canonicalFileKey(target), fsPath: file })
+
+            const before = await h.query(target, 0, 10, false)
+            assert.strictEqual(before.status, 'partial')
+            await fs.rmdir(file)
+            await fs.writeFile(file, src)
+            const after = await h.query(target, 0, 10, false)
+            assert.strictEqual(after.status, 'complete')
+            assert.deepStrictEqual(after.locations, [
+                Location.create(uri, r([1, 0, 1, 3])),
+                Location.create(uri, r([2, 0, 2, 3]))
+            ])
+        } finally {
+            await fs.rm(dir, { recursive: true, force: true })
+        }
+    })
+
     it('finds exact cross-file references for primary functions, +package functions, named handles, and @() callbacks from both declaration and usage sites', async () => {
         const h = createHarness()
 

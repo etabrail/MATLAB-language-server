@@ -184,6 +184,7 @@ export interface NavigationStdioRenameProbeSpec {
 }
 
 export interface NavigationStdioFixture {
+    readonly recordStats?: boolean
     readonly workspaceRootUri: string
     readonly workspaceFolderUris?: readonly string[]
     readonly indexWorkspace: boolean
@@ -281,6 +282,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
     }
 
     const writeStats = (): void => {
+        if (fixture.recordStats === false) return
         fs.writeFileSync(options.statsPath, JSON.stringify(stats, null, 2), 'utf8')
     }
     writeStats()

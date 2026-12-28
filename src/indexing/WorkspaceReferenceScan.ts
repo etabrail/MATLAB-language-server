@@ -6,7 +6,7 @@ import { ErrorCodes, Location, Position, ResponseError } from 'vscode-languagese
 import { MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from './FileInfoIndex'
 import { ReferenceOccurrenceCollector, referenceLocationKey } from './ReferenceOccurrences'
 import MatlabRunResolver, { BARE_SCRIPT_NAME_RE } from './MatlabRunResolver'
-import { prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import { isDirectoryPath, prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
 import { canonicalFileKey, isInPrivateFolder, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 import {
     ActiveImportsSnapshot,
@@ -410,7 +410,8 @@ async function verifyTestPackageRoot (
 async function resolveCandidate (
     candidate: CandidateToVerify,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
-    deps: Pick<CrossFileReferencesDependencies, 'fileInfoIndex' | 'trackedView' | 'pathResolver'>
+    deps: Pick<CrossFileReferencesDependencies, 'fileInfoIndex' | 'trackedView' | 'pathResolver'>,
+    checkDirectory: typeof isDirectoryPath
 ): Promise<'match' | 'other' | 'unresolved'> {
     if (candidate.directSameFileMatch) return 'match'
 
@@ -422,7 +423,7 @@ async function resolveCandidate (
             return canonicalFileKey(helper.info.uri) === candidate.expectedTargetKey ? 'match' : 'other'
         }
 
-        const res = await resolveExpressionFileOnly(expr, candidate.uri, candidate.scopeKey, deps.pathResolver)
+        const res = await resolveExpressionFileOnly(expr, candidate.uri, candidate.scopeKey, deps.pathResolver, checkDirectory)
         if (res.status === 'error') {
             throw new ResponseError(
                 ErrorCodes.InternalError,
@@ -1458,8 +1459,17 @@ export async function verifyAndScanEntries (
         candidate.resolveExpressions.map(expression => ({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey }))
     ), deps.pathResolver)
 
+    // Resolve each call in its own scope, but inspect each resulting path once per scan.
+    const directories = new Map<string, boolean>()
+    const checkDirectory = async (fsPath: string): Promise<boolean> => {
+        const known = directories.get(fsPath)
+        if (known != null) return known
+        const result = await isDirectoryPath(fsPath)
+        directories.set(fsPath, result)
+        return result
+    }
     for (const candidate of allCandidates) {
-        const resolution = await resolveCandidate(candidate, target, deps)
+        const resolution = await resolveCandidate(candidate, target, deps, checkDirectory)
         if (resolution === 'other') continue
 
         if (resolution === 'match') {

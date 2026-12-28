@@ -18,6 +18,16 @@ import {
 } from '../../src/utils/CanonicalUriUtils'
 
 describe('CanonicalUriUtils', () => {
+    it('keeps platform-specific identities separate for repeated conversions of one URI', () => {
+        const uri = 'file:///C:/Work/Lead%20in/Foo.m'
+        for (const platform of ['win32', 'linux', 'win32', 'linux'] as const) {
+            const windows = platform === 'win32'
+            assert.strictEqual(tryGetNormalizedFsPath(uri, platform), windows ? 'C:\\Work\\Lead in\\Foo.m' : '/C:/Work/Lead in/Foo.m')
+            assert.strictEqual(canonicalFileKey(uri, platform), windows ? 'file:c:\\work\\lead in\\foo.m' : 'file:/C:/Work/Lead in/Foo.m')
+            assert.strictEqual(toCanonicalFileUri(uri, platform), windows ? 'file:///c%3A/Work/Lead%20in/Foo.m' : 'file:///C%3A/Work/Lead%20in/Foo.m')
+        }
+    })
+
     describe('#normalizeMatlabSourceText', () => {
         it('strips at most one leading UTF-8 BOM and normalizes CRLF and CR to LF', () => {
             assert.strictEqual(normalizeMatlabSourceText('\uFEFFfunction y = f()\r\n    y = 1;\r\nend\r'), 'function y = f()\n    y = 1;\nend\n')

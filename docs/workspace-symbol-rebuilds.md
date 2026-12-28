@@ -1,5 +1,7 @@
 # Workspace symbol queries after a file change
 
+See [MATLAB reference scans](reference-scan-performance.md) for searches across callers.
+
 A qualified lookup after one file changed took **4.53 ms** on 512
 packages. The previous pair took 10.90 ms. The new pair won all 32
 rounds. This measures the first query after the index commits a new
