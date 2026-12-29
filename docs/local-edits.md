@@ -1,5 +1,7 @@
 # Updating MATLAB locals after an edit
 
+The [nested binding study](nested-bindings.md) continues the capture experiment below.
+
 The [assignment study](assignment-edits.md) changed expressions that
 used parameters. On server `448f7cd`, adding or removing a temporary
 variable still sent the entire function to MATLAB. In the first run

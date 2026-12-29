@@ -173,6 +173,7 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
     let declarations = 0
     const visit = (scope: Scope, nested: boolean): Scope => {
         const change = edit?.scope === scope ? edit : undefined
+        const refs = edit?.captures.get(scope) ?? scope
         let declarationNameId = relocate(scope.declarationNameId)
         if (nested && rename != null && declarationNameId.name === rename.from) {
             declarations++
@@ -183,8 +184,8 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
             range: move(scope.range),
             declarationNameId,
             variableDefinitions: splice(scope.variableDefinitions, identifier, change?.definitions),
-            variableReferences: splice(scope.variableReferences, identifier, change?.references),
-            functionOrUnboundReferences: splice(scope.functionOrUnboundReferences, call, change?.calls),
+            variableReferences: splice(refs.variableReferences, identifier, change?.references),
+            functionOrUnboundReferences: splice(refs.functionOrUnboundReferences, call, change?.calls),
             nestedScopes: scope.nestedScopes.map(child => visit(child, true))
         }
     }

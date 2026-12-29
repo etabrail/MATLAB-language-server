@@ -173,7 +173,57 @@ sequences.push([...growing, ...growing.slice(0, -1).reverse()])
 // The same retained expression changes from a direct call to variable indexing.
 const unbound = 'function y = trial(x)\n    y = inner(x);\n    function z = inner(v)\n        z = abs(v);\n    end\nend\n'
 const bound = unbound.replace('    y = inner(x);', '    abs = x;\n    y = inner(x);')
-const versions = [...sequences.flat(), unbound, bound]
+const expressions = [
+    'abs(v)', 'abs(1)', 'abs', 'abs + v',
+    'abs(v) + abs(v)', 'v + abs(v)', 'abs(v, v)', 'abs(v+1)',
+    'abs(x)', 'sin(abs(v))', 'abs()', 'abs(v)+sin(v)',
+    'abs(v) + abs', 'abs(v) * 2', 'abs(v(1))', 'abs(v) + v + abs(v)',
+    'v', 'f(abs)', 'abs(v) + abs(1)', 'abs(1, v)',
+    'abs(end)', 'g((abs))', 'abs((v))', 'g((abs), x)',
+    'abs( (v), 1)', 'abs (v)', 'abs( v )', 'f( abs ,v)',
+    'f(abs + 2, v)', 'abs (v, abs(v))', 'abs(foo)', 'f((v),abs)',
+    'abs(1e3)', 'abs((1+v))', 'abs(v + 1,2)', 'abs(abs(v))',
+    'abs ( -v )', 'abs((v + 1),v)', 'abs(v) + exp( v )', 'abs(v) + 1i',
+    'abs(v)+2e+3', 'f(abs(1)) + abs(v)', 'abs(v) + 2*abs((v))', 'abs(v) + f((x))',
+    'abs(v) + g(x, abs)', 'abs(v) + f(x+1)', 'abs(v) + f(abs)', 'abs(v) + abs(end)',
+    'abs((v), x)', 'abs(foo(v))', 'abs ( foo )', 'abs(v,v(1))',
+    'abs(v) + i'
+]
+const unsupported = [
+    'abs(v).field', 'abs.v', 'abs(v); z = abs(v)', 'abs(v) % abs',
+    'abs([1 v])', 'abs(1:2)', 'abs(v)\n        z = z + abs(1)'
+]
+
+for (const expression of expressions) {
+    sequences.push([unbound, bound, unbound].map(text => text.replace('abs(v)', expression)))
+}
+
+// Switch both bindings at once. The outer call retains its spelling.
+const mixed = unbound.replace('abs(v)', 'abs(v) + sin(v) + apply(abs)')
+sequences.push(['abs', 'sin', 'abs', 'sin'].map(name => mixed.replace('    y = inner', '    ' + name + ' = x;\n    y = inner')))
+
+// Check siblings, grandchildren, an edit inside the middle scope and a declaration after a child.
+const sibling = unbound.replace('    end\nend', '    end\n    function t = other(w)\n        t = abs(w) + abs(1);\n    end\nend')
+const deep = unbound.replace('z = abs(v);', 'z = sub(v);\n        function t = sub(w)\n            t = abs(w);\n        end')
+for (const text of [sibling, deep, unbound.replace('abs(v);', 'abs(v);\n        z = z + abs(1);')]) {
+    const capture = text.replace('    y = inner', '    abs = x;\n    y = inner')
+    sequences.push([text, capture, text])
+}
+sequences.push([deep, deep.replace('z = sub(v);', 'abs = v;\n        z = sub(v);'), deep])
+const late = unbound.replace('    end\nend', '    end\n    y = x;\nend')
+sequences.push([late, late.replace('    y = x;', '    abs = x;'), late])
+
+// Keep editing the same snapshot. Every revision is new, even when the binding flips back.
+const changing = unbound.replace('    y = inner(x);', '    y = x;\n    HERE\n    y = inner(1);')
+sequences.push(Array.from({ length: 49 }, (_, n) =>
+    changing.replace('HERE', n % 2 === 0 ? 'y = x + ' + n + ';' : 'abs = x + ' + n + ';\n    y = y - abs;')))
+const originalControl = changing.replace('HERE', 'y = abs(x);')
+const shadow = changing.replace('HERE', 'abs = x + 1;\n    y = y - abs;')
+sequences.push([originalControl, shadow, originalControl, shadow, changing.replace('HERE', 'y = sin(y);')])
+
+// The field, array and compound expressions outside the accepted grammar still go to MATLAB.
+const deferred = unsupported.map(rhs => [unbound, bound].map(text => text.replace('abs(v)', rhs)))
+const versions = [...sequences.flat(), ...deferred.flat()]
 
 const folder = mkdtempSync(join(tmpdir(), 'matlab-edits-'))
 try {
@@ -199,14 +249,12 @@ try {
         }
         start += sequence.length
     }
-    const [without, withLocal] = results.slice(start)
-    const inner = (data: CodeInfo): CodeInfo['globalScope']['functionScopes'][number] =>
-        data.globalScope.functionScopes[0].nestedScopes[0]
-    assert.ok(inner(without).functionOrUnboundReferences.some(ref => ref.name === 'abs'))
-    assert.ok(inner(withLocal).variableReferences.some(ref => ref.name === 'abs'))
-    assert.equal(updateFunctionParse(without, unbound, bound), undefined)
-    assert.equal(updateFunctionParse(withLocal, bound, unbound), undefined)
-    console.log('MATLAB resolves the retained call and index differently. Both edits require MATLAB.')
+    for (const [before, after] of deferred) {
+        assert.equal(updateFunctionParse(results[start], before, after), undefined, before)
+        assert.equal(updateFunctionParse(results[start + 1], after, before), undefined, after)
+        start += 2
+    }
+    console.log('Deferred ' + 2 * deferred.length + ' edits to MATLAB.')
     console.log(`All ${compared} incremental results match the MATLAB handler.`)
 } finally {
     rmSync(folder, { recursive: true, force: true })

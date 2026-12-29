@@ -1,0 +1,121 @@
+statement_rhs,edit,direct_transfer,single_argument,final
+abs(v);,add,true,true,true
+abs(v);,remove,true,true,true
+abs(1);,add,true,true,true
+abs(1);,remove,true,true,true
+abs;,add,true,true,true
+abs;,remove,true,true,true
+abs + v;,add,true,true,true
+abs + v;,remove,true,true,true
+abs(v) + abs(v);,add,true,true,true
+abs(v) + abs(v);,remove,true,true,true
+v + abs(v);,add,true,true,true
+v + abs(v);,remove,true,true,true
+"abs(v, v);",add,true,decline,true
+"abs(v, v);",remove,true,decline,true
+abs(v+1);,add,true,decline,true
+abs(v+1);,remove,true,decline,true
+abs(x);,add,true,true,true
+abs(x);,remove,true,true,true
+sin(abs(v));,add,true,decline,true
+sin(abs(v));,remove,true,decline,true
+abs(v).field;,add,true,decline,decline
+abs(v).field;,remove,true,decline,decline
+abs();,add,true,decline,true
+abs();,remove,true,decline,true
+abs(v)+sin(v);,add,true,true,true
+abs(v)+sin(v);,remove,true,true,true
+abs(v) + abs;,add,true,true,true
+abs(v) + abs;,remove,true,true,true
+abs(v) * 2;,add,true,true,true
+abs(v) * 2;,remove,true,true,true
+abs(v(1));,add,true,decline,true
+abs(v(1));,remove,true,decline,true
+abs(v) + v + abs(v);,add,true,true,true
+abs(v) + v + abs(v);,remove,true,true,true
+v;,add,true,true,true
+v;,remove,true,true,true
+f(abs);,add,false,true,true
+f(abs);,remove,false,true,true
+abs.v;,add,false,decline,decline
+abs.v;,remove,false,decline,decline
+abs(v); z = abs(v);,add,true,decline,decline
+abs(v); z = abs(v);,remove,true,decline,decline
+abs(v) + abs(1);,add,true,true,true
+abs(v) + abs(1);,remove,true,true,true
+"abs(1, v);",add,true,decline,true
+"abs(1, v);",remove,true,decline,true
+abs(end);,add,true,true,true
+abs(end);,remove,false,true,true
+abs(v) % abs;,add,true,decline,decline
+abs(v) % abs;,remove,true,decline,decline
+g((abs));,add,,,true
+g((abs));,remove,,,true
+abs((v));,add,,,true
+abs((v));,remove,,,true
+"g((abs), x);",add,,,true
+"g((abs), x);",remove,,,true
+"abs( (v), 1);",add,,,true
+"abs( (v), 1);",remove,,,true
+abs (v);,add,,,true
+abs (v);,remove,,,true
+abs( v );,add,,,true
+abs( v );,remove,,,true
+"f( abs ,v);",add,,,true
+"f( abs ,v);",remove,,,true
+"f(abs + 2, v);",add,,,true
+"f(abs + 2, v);",remove,,,true
+"abs (v, abs(v));",add,,,true
+"abs (v, abs(v));",remove,,,true
+abs(foo);,add,,,true
+abs(foo);,remove,,,true
+"f((v),abs);",add,,,true
+"f((v),abs);",remove,,,true
+abs(1e3);,add,,,true
+abs(1e3);,remove,,,true
+abs((1+v));,add,,,true
+abs((1+v));,remove,,,true
+"abs(v + 1,2);",add,,,true
+"abs(v + 1,2);",remove,,,true
+abs(abs(v));,add,,,true
+abs(abs(v));,remove,,,true
+abs ( -v );,add,,,true
+abs ( -v );,remove,,,true
+"abs((v + 1),v);",add,,,true
+"abs((v + 1),v);",remove,,,true
+abs(v) + exp( v );,add,,,true
+abs(v) + exp( v );,remove,,,true
+abs([1 v]);,add,,,decline
+abs([1 v]);,remove,,,decline
+abs(v) + 1i;,add,,,true
+abs(v) + 1i;,remove,,,true
+abs(v)+2e+3;,add,,,true
+abs(v)+2e+3;,remove,,,true
+abs(1:2);,add,,,decline
+abs(1:2);,remove,,,decline
+f(abs(1)) + abs(v);,add,,,true
+f(abs(1)) + abs(v);,remove,,,true
+abs(v)\n        z = z + abs(1);,add,,,decline
+abs(v)\n        z = z + abs(1);,remove,,,decline
+abs(v) + 2*abs((v));,add,,,true
+abs(v) + 2*abs((v));,remove,,,true
+abs(v) + f((x));,add,,,true
+abs(v) + f((x));,remove,,,true
+"abs(v) + g(x, abs);",add,,,true
+"abs(v) + g(x, abs);",remove,,,true
+abs(v) + f(x+1);,add,,,true
+abs(v) + f(x+1);,remove,,,true
+abs(v) + f(abs);,add,,,true
+abs(v) + f(abs);,remove,,,true
+abs(v) + abs(end);,add,,,true
+abs(v) + abs(end);,remove,,,true
+"abs((v), x);",add,,,true
+"abs((v), x);",remove,,,true
+abs(foo(v));,add,,,true
+abs(foo(v));,remove,,,true
+abs ( foo );,add,,,true
+abs ( foo );,remove,,,true
+"abs(v,v(1));",add,,,true
+"abs(v,v(1));",remove,,,true
+abs(v) + i;,add,,,true
+abs(v) + i;,remove,,,true

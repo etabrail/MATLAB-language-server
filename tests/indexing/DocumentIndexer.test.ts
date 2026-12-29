@@ -229,7 +229,32 @@ describe('DocumentIndexer', () => {
         }
     })
 
-    it('leaves retained uses of a local in the same or a nested scope to MATLAB', () => {
+    it('updates the nested call, index and outer argument metadata across a parent edit', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const child = raw.globalScope.functionScopes[0].nestedScopes[0]
+        const ref = (name: string, col: number): typeof child.variableReferences[number] => {
+            const range: typeof child.range = [3, col, 3, col + name.length]
+            return { name, range, components: [{ name, range }] }
+        }
+        const text = source.replace('disp(v);', 'z = t(v) + f(t);')
+        child.variableDefinitions.push(ref('z', 0))
+        child.variableReferences.push(ref('z', 0), ref('v', 6))
+        child.functionOrUnboundReferences.push({ ...ref('t', 4), firstArgIdName: 'v' }, ref('f', 11), ref('t', 13))
+        const saved = structuredClone(raw)
+        const bound = text.replace('function f1', 't = 1;\nfunction f1')
+        const updated = updateFunctionParse(raw, text, bound)
+        assert.ok(updated)
+        const inner = updated.globalScope.functionScopes[0].nestedScopes[0]
+        assert.deepStrictEqual(inner.variableReferences.map(r => [r.name, ...r.range]), [
+            ['z', 4, 0, 4, 1], ['t', 4, 4, 4, 5], ['v', 4, 6, 4, 7], ['t', 4, 13, 4, 14]
+        ])
+        assert.deepStrictEqual(inner.functionOrUnboundReferences.map(r => [r.name, r.firstArgIdName]), [['f', 't']])
+        assert.deepStrictEqual(updateFunctionParse(updated, bound, text), saved)
+        assert.deepStrictEqual(raw, saved)
+    })
+
+    it('leaves retained uses in the same scope or nested command statements to MATLAB', () => {
         const raw = nestedParse()
         raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
         const body = source.replace('disp(v);', 'disp(t);')
