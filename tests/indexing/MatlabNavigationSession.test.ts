@@ -1577,6 +1577,40 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         ])
     })
 
+    it('reports the current local owner after an equal-length caller edit and a change to a script', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        h.seedClosed(target, 'function target()\nend\n')
+        h.pathMap.set('target', target)
+
+        const owner = async (): Promise<string> => {
+            const result = await h.session.resolveReferences({
+                target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 9) },
+                includeDeclaration: false,
+                includeImports: false
+            }, h.documentManager)
+            assertCompleteNavigation(result)
+            const file = result.files.find(group => group.revision.uri === caller)
+            assert.ok(file != null)
+            assert.deepStrictEqual(file.revision, sourceFor(h, caller))
+            assert.strictEqual(file.sites.length, 1)
+            const site = file.sites[0]
+            assert.ok('ownerId' in site)
+            const entity = file.entities.find(item => item.id === site.ownerId)
+            assert.ok(entity != null)
+            return entity.name
+        }
+
+        h.seedOpen(caller, 'function caller()\nend\nfunction alpha()\n    target();\nend\n', 1)
+        assert.strictEqual(await owner(), 'alpha')
+        assert.strictEqual(await owner(), 'alpha')
+        h.seedOpen(caller, 'function caller()\nend\nfunction bravo()\n    target();\nend\n', 2)
+        assert.strictEqual(await owner(), 'bravo')
+        h.seedOpen(caller, 'target();\n', 3)
+        assert.strictEqual(await owner(), 'caller')
+    })
+
     it('groups reference sites by indexed revision and preserves each physical owner', async () => {
         const h = createHarness()
         const target = toCanonicalFileUri('file:///ws/target.m')

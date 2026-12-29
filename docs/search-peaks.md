@@ -10,6 +10,9 @@ A first search could still wait for MATLAB to check 32 names.
 With 128 callers, the same search could send 128 copies of one
 name and receive the same path 128 times.
 
+The [owner study](physical-owners.md) measures the cost of rebuilding
+caller symbols on first visits and repeats.
+
 ## Trials with a fixed client
 
 Use Serena `54bf0b58` and server `f31973c` as the control.

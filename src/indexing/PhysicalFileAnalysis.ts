@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { SymbolKind } from 'vscode-languageserver'
+import { Range, SymbolKind } from 'vscode-languageserver'
 import type { MatlabClassInfo, MatlabCodeInfo } from './FileInfoIndex'
 import { SourceIndex } from './MatlabSourceRecovery'
 import {
@@ -14,9 +14,20 @@ import {
 import type { FileNavigationEntitySpec, NavigationDeclarationRole } from '../providers/navigation/MatlabNavigationProtocol'
 import { canonicalFileKey, toCanonicalFileUri } from '../utils/CanonicalUriUtils'
 
-/** Physical declarations and UTF-16 offsets for one pinned parse in a navigation attempt. */
+/** Physical declarations and UTF-16 offsets for one indexed parse. */
 export default class PhysicalFileAnalysis {
+    private static readonly analyses = new WeakMap<MatlabCodeInfo, PhysicalFileAnalysis>()
+
+    static forParse (codeInfo: MatlabCodeInfo, text: string): PhysicalFileAnalysis {
+        const previous = this.analyses.get(codeInfo)
+        if (previous?.text === text) return previous
+        const analysis = new PhysicalFileAnalysis(codeInfo, text)
+        this.analyses.set(codeInfo, analysis)
+        return analysis
+    }
+
     private nodes?: readonly FlattenedPhysicalNode[]
+    private extent?: Range
     private entity?: FileNavigationEntitySpec
 
     constructor (
@@ -25,7 +36,14 @@ export default class PhysicalFileAnalysis {
     ) {}
 
     get sourceIndex (): SourceIndex {
-        return SourceIndex.forNormalizedText(this, this.text)
+        return SourceIndex.forNormalizedText(this.codeInfo, this.text)
+    }
+
+    get fileRange (): Range {
+        // MATLAB excludes only the empty line introduced by the last newline.
+        const end = this.text.endsWith('\n') ? this.text.length - 1 : this.text.length
+        this.extent ??= this.sourceIndex.rangeFromOffsets(0, end)
+        return this.extent
     }
 
     get fileEntity (): FileNavigationEntitySpec {
@@ -36,9 +54,7 @@ export default class PhysicalFileAnalysis {
             const containerName = isPrivate
                 ? 'private'
                 : (isExternalClassMethodFile ? [...packageParts, classFolder].join('.') : packageParts.join('.'))
-            // MATLAB excludes only the empty line introduced by the last newline.
-            const end = this.text.endsWith('\n') ? this.text.length - 1 : this.text.length
-            const range = this.sourceIndex.rangeFromOffsets(0, end)
+            const range = this.fileRange
             this.entity = {
                 entityKind: 'file',
                 uri,

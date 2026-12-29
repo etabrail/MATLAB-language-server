@@ -125,7 +125,7 @@ export function createPhysicalOwnerResolver (
         return () => ({ kind: 'unresolved', issue: 'parse_error' })
     }
 
-    const file = analysis.fileEntity
+    const fileRange = analysis.fileRange
     const flattened = analysis.symbols
     let callableSymbols: typeof flattened | undefined
     let classSymbols: typeof flattened | undefined
@@ -139,7 +139,7 @@ export function createPhysicalOwnerResolver (
         if (existing != null) {
             return existing
         }
-        const entity: NavigationEntitySpec = node == null ? file : buildEntityFromFlattenedNode(canonicalUri, node)
+        const entity: NavigationEntitySpec = node == null ? analysis.fileEntity : buildEntityFromFlattenedNode(canonicalUri, node)
         const resolved: PhysicalOwnerResolution = { kind: 'entity', entity }
         resolvedByNode.set(node, resolved)
         return resolved
@@ -174,7 +174,7 @@ export function createPhysicalOwnerResolver (
     }
 
     return occRange => {
-        if (!containsFullRange(file.range, occRange)) {
+        if (!containsFullRange(fileRange, occRange)) {
             return { kind: 'unresolved', issue: 'out_of_bounds' }
         }
 
@@ -436,7 +436,7 @@ export class NavigationReadTracker implements TrackedFileInfoView {
         this.pinOrVerifyKey(key, canonicalUri)
         const pinned = this.pinnedByKey.get(key)
         if (pinned?.status !== 'ok' || pinned.codeInfo == null || pinned.normalizedSourceText == null) return undefined
-        pinned.analysis ??= new PhysicalFileAnalysis(pinned.codeInfo, pinned.normalizedSourceText)
+        pinned.analysis ??= PhysicalFileAnalysis.forParse(pinned.codeInfo, pinned.normalizedSourceText)
         return pinned.analysis
     }
 

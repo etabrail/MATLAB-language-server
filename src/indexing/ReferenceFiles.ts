@@ -66,7 +66,7 @@ class SimpleReferenceFile implements PreparedFile {
     ) {}
 
     get sourceIndex (): SourceIndex {
-        return SourceIndex.forNormalizedText(this, this.text)
+        return SourceIndex.forNormalizedText(this.codeInfo, this.text)
     }
 
     get ownedScopes (): ScopedVisitContext[] {
