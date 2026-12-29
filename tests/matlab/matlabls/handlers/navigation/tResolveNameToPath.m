@@ -11,6 +11,37 @@ classdef tResolveNameToPath < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function testBatchResolvesMissesInEachPackageRoot(testCase)
+            testCase.applyFixture(matlab.unittest.fixtures.WorkingFolderFixture);
+            current = pwd;
+            roots = {fullfile(current, 'left'), fullfile(current, 'right')};
+            for k = 1:2
+                mkdir(fullfile(roots{k}, '+pkg'));
+                f = fopen(fullfile(roots{k}, 'localGain.m'), 'w');
+                fprintf(f, 'function y = localGain(x)\ny = x;\nend\n');
+                fclose(f);
+            end
+            rehash;
+            left = fullfile(roots{1}, '+pkg', 'first.m');
+            right = fullfile(roots{2}, '+pkg', 'second.m');
+            first = fullfile(roots{1}, 'localGain.m');
+            second = fullfile(roots{2}, 'localGain.m');
+            batch = @matlabls.handlers.navigation.resolveNamesToPaths;
+
+            items = struct('name', 'localGain', 'contextFile', {right, left, right, ''});
+            result = jsondecode(batch(jsonencode(items)));
+            testCase.verifyEqual(result.paths(:), {second; first; second; ''});
+            testCase.verifyEqual(result.errors(:), repmat({''}, 4, 1));
+            testCase.verifyEqual(pwd, current);
+
+            items(2).name = 'parula';
+            items(4).name = 'noSuchBatchFunction';
+            result = jsondecode(batch(jsonencode(items)));
+            testCase.verifyEqual(result.paths(:), {second; which('parula'); second; ''});
+            testCase.verifyEqual(result.errors(:), repmat({''}, 4, 1));
+            testCase.verifyEqual(pwd, current);
+        end
+
         function testVerifiedNeighbors(testCase)
             testCase.applyFixture(matlab.unittest.fixtures.WorkingFolderFixture);
             for k = 1:130

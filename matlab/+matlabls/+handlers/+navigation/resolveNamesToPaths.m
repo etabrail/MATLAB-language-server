@@ -1,4 +1,4 @@
-function resultJson = resolveNamesToPaths(requestsJson)
+function resultJson = resolveNamesToPaths(requestsJson, replyId)
     % RESOLVENAMESTOPATHS Batch-resolves an array of {name, contextFile} requests
     % via matlabls.handlers.navigation.resolveNameToPath while deduplicating
     % current-path lookups and grouping package-root fallback cd operations per
@@ -19,40 +19,19 @@ function resultJson = resolveNamesToPaths(requestsJson)
     end
 
     n = numel(items);
-    paths = repmat({''}, 1, n);
-    errors = repmat({''}, 1, n);
-
-    % Step 1: Resolve each unique name once on the current MATLAB path.
-    globalCache = containers.Map('KeyType', 'char', 'ValueType', 'char');
-    globalErrs = containers.Map('KeyType', 'char', 'ValueType', 'char');
-    pendingByDir = containers.Map('KeyType', 'char', 'ValueType', 'any');
-
+    % Resolve once per name before retrying misses in the callers' package roots.
+    names = cell(1, n);
     for idx = 1:n
         item = getItem(items, idx);
-        nm = char(string(item.name));
-        cf = char(string(item.contextFile));
-
-        if isKey(globalErrs, nm)
-            errors{idx} = globalErrs(nm);
-            continue;
-        end
-        if isKey(globalCache, nm)
-            resolved = globalCache(nm);
-        else
-            try
-                resolved = char(string(matlabls.handlers.navigation.resolveNameToPath(nm, '')));
-                globalCache(nm) = resolved;
-            catch ME
-                globalErrs(nm) = ME.message;
-                errors{idx} = ME.message;
-                continue;
-            end
-        end
-
-        if ~isempty(resolved)
-            paths{idx} = resolved;
-        elseif ~isempty(cf)
-            targetDir = computePackageRootDir(cf);
+        names{idx} = char(string(item.name));
+    end
+    [paths, errors] = resolveOnPath(names);
+    retry = find(cellfun('isempty', paths) & cellfun('isempty', errors));
+    if ~isempty(retry)
+        pendingByDir = containers.Map('KeyType', 'char', 'ValueType', 'any');
+        for idx = retry
+            item = getItem(items, idx);
+            targetDir = computePackageRootDir(item.contextFile);
             if ~isempty(targetDir) && isfolder(targetDir)
                 if isKey(pendingByDir, targetDir)
                     list = pendingByDir(targetDir);
@@ -65,9 +44,8 @@ function resultJson = resolveNamesToPaths(requestsJson)
         end
     end
 
-    % Step 2: Visit each unique package-root directory at most once and resolve
-    % each unique still-unresolved name needed in that directory.
-    if ~isempty(pendingByDir)
+    % Visit each package root once and restore the directory before replying.
+    if ~isempty(retry) && ~isempty(pendingByDir)
         origDir = pwd;
         restoreCleanup = onCleanup(@() cd(origDir));
         dirKeys = keys(pendingByDir);
@@ -82,34 +60,31 @@ function resultJson = resolveNamesToPaths(requestsJson)
                 end
                 continue;
             end
-            dirCache = containers.Map('KeyType', 'char', 'ValueType', 'char');
-            dirErrs = containers.Map('KeyType', 'char', 'ValueType', 'char');
-            for j = 1:numel(indices)
-                idx = indices(j);
-                item = getItem(items, idx);
-                nm = char(string(item.name));
-                if isKey(dirErrs, nm)
-                    errors{idx} = dirErrs(nm);
-                    continue;
-                end
-                if isKey(dirCache, nm)
-                    paths{idx} = dirCache(nm);
-                else
-                    try
-                        resolved = char(string(matlabls.handlers.navigation.resolveNameToPath(nm, '')));
-                        dirCache(nm) = resolved;
-                        paths{idx} = resolved;
-                    catch ME
-                        dirErrs(nm) = ME.message;
-                        errors{idx} = ME.message;
-                    end
-                end
-            end
+            [paths(indices), errors(indices)] = resolveOnPath(names(indices));
         end
         clear restoreCleanup;
     end
 
     resultJson = jsonencode(struct('paths', {paths}, 'errors', {errors}));
+    if nargin == 2
+        matlabls.utils.sendLocalReply(replyId, resultJson);
+    end
+end
+
+function [paths, errors] = resolveOnPath(names)
+    [distinct, ~, positions] = unique(names, 'stable');
+    paths = repmat({''}, 1, numel(distinct));
+    errors = paths;
+    for k = 1:numel(distinct)
+        try
+            paths{k} = char(string(matlabls.handlers.navigation.resolveNameToPath(distinct{k}, '')));
+        catch ME
+            errors{k} = ME.message;
+        end
+    end
+    positions = positions(:).';
+    paths = paths(positions);
+    errors = errors(positions);
 end
 
 function item = getItem(items, idx)

@@ -249,11 +249,13 @@ class PathResolver {
                         return pendingPayloads.map(() => ({ status: 'error', message: syncErr.message }))
                     }
                     const wire = pendingPayloads.map(p => ({ name: p.name, contextFile: p.contextFile }))
-                    const response = await this.mvm.feval(
-                        'matlabls.handlers.navigation.resolveNamesToPaths',
-                        1,
-                        [JSON.stringify(wire)]
-                    )
+                    const payload = JSON.stringify(wire)
+                    const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> =>
+                        await this.mvm.feval('matlabls.handlers.navigation.resolveNamesToPaths', 1,
+                            replyId == null ? [payload] : [payload, replyId])
+                    const response = process.platform === 'win32' && this.session?.isLocalSession === true
+                        ? await withLocalReply(request, value => ({ result: [value] }))
+                        : await request()
                     const postSyncErr = this.pathSynchronizer?.getLastPathSyncError?.()
                     if (postSyncErr != null) {
                         return pendingPayloads.map(() => ({ status: 'error', message: postSyncErr.message }))

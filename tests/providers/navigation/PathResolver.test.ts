@@ -69,6 +69,36 @@ describe('PathResolver', () => {
             assert.deepStrictEqual(await resolver.resolvePath('failure', caller), { status: 'error', message: 'Path lookup failed' })
         })
 
+        it('uses the completed local batch in request order and retries only failed items', async () => {
+            const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
+            const target = 'C:\\repo\\caf\u00e9\\gain.m'
+            const caller = 'file:///C:/repo/caller.m'
+            const requests = ['gain', 'missing', 'failed', 'gain'].map(identifier => ({ identifier, contextFileUri: caller }))
+            let finish!: () => void
+            const regular = new Promise<void>(resolve => { finish = resolve })
+            mockMvm.feval.callsFake(async (_handler: string, _outputs: number, [input, id]: string[]) => {
+                const names = JSON.parse(input).map((item: { name: string }) => item.name)
+                if (names.length === 1) {
+                    assert.deepStrictEqual(names, ['failed'])
+                    return { result: [JSON.stringify({ paths: [target], errors: [''] })] }
+                }
+                assert.deepStrictEqual(names, ['gain', 'missing', 'failed'])
+                const reply = JSON.stringify({ paths: [target, '', ''], errors: ['', '', 'lookup failed'] })
+                connect('\\\\.\\pipe\\matlabls-index-' + id).end(JSON.stringify(reply))
+                await regular
+                return { result: [reply] }
+            })
+
+            const [found, missing, failed, duplicate] = await resolver.resolvePathsBatch(requests)
+            finish()
+            assert.strictEqual(found.status, 'resolved')
+            assert.strictEqual(found.fsPath, target)
+            assert.deepStrictEqual(duplicate, found)
+            assert.deepStrictEqual(missing, { status: 'not_found' })
+            assert.deepStrictEqual(failed, { status: 'error', message: 'lookup failed' })
+            assert.deepStrictEqual(await resolver.resolvePathsBatch(requests), [found, missing, found, found])
+        })
+
         it('reuses confirmed neighbors only in the original context and scope until a path change', async () => {
             const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
             const caller = 'file:///C:/repo/trial.m'

@@ -1,5 +1,7 @@
 # Consecutive MATLAB lookups
 
+See [first reference searches across many callers](reference-batches.md) for batched resolution.
+
 The [first-lookup study](first-lookups.md) measured 58.335 ms at
 p95 when a single worker visited a new function on every edit.
 On the same 53-file workload, the original server (`c6fb5b7`)
