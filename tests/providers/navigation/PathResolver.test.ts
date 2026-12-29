@@ -352,6 +352,51 @@ describe('PathResolver', () => {
         assert.ok(res.fsPath.startsWith(expectedPrefix))
     })
 
+    it('shares a sibling batch but keeps a cache entry per caller and scope', async () => {
+        const resolver = new PathResolver(mockMvm)
+        const requests = Array.from({ length: 128 }, (_, i) => ({
+            identifier: 'gain', contextFileUri: `file:///repo/run${i}.m`, scopeKey: 'main'
+        }))
+        const widths: number[] = []
+        mockMvm.feval.callsFake(async (_fn: string, _nargout: number, args: string[]) => {
+            const wire = JSON.parse(args[0]) as Array<{ name: string }>
+            widths.push(wire.length)
+            return { result: [JSON.stringify({ paths: wire.map(r => `/repo/${r.name}.m`) })] }
+        })
+
+        const results = await resolver.resolvePathsBatch(requests)
+        assert.strictEqual(results.length, requests.length)
+        const first = results[0]
+        assert.strictEqual(first.status, 'resolved')
+        assert.ok(results.every(r => r.status === 'resolved' && r.uri === first.uri))
+        resolver.invalidateCache('buffer')
+        assert.deepStrictEqual(await resolver.resolvePathsBatch(requests), results)
+        assert.deepStrictEqual(widths, [1])
+
+        await resolver.resolvePathsBatch([{ ...requests[0], scopeKey: 'inner' }])
+        await resolver.resolvePathsBatch([{ ...requests[0], contextFileUri: 'file:///repo/another.m' }])
+        resolver.invalidateCache()
+        assert.deepStrictEqual(await resolver.resolvePathsBatch(requests), results)
+        assert.deepStrictEqual(widths, [1, 1, 1, 1])
+    })
+
+    it('keeps distinct fallback folders and retries a shared error for both callers', async () => {
+        const resolver = new PathResolver(mockMvm)
+        const request = (file: string) => ({ identifier: 'gain', contextFileUri: `file:///repo/${file}.m` })
+        const siblings = [request('left/a'), request('left/b')]
+        const batch = (paths: string[], errors: string[] = []) => ({ result: [JSON.stringify({ paths, errors })] })
+        mockMvm.feval.onFirstCall().resolves(batch([''], ['unavailable']))
+        mockMvm.feval.onSecondCall().resolves(batch(['/repo/left/gain.m', '/repo/right/gain.m', '/repo/left/gain.m']))
+
+        const failed = await resolver.resolvePathsBatch(siblings)
+        assert.deepStrictEqual(failed, siblings.map(() => ({ status: 'error', message: 'unavailable' })))
+        const results = await resolver.resolvePathsBatch([siblings[0], request('right/a'), siblings[1]])
+        assert.strictEqual(results[0].status, 'resolved')
+        assert.strictEqual(results[1].status, 'resolved')
+        assert.notStrictEqual(results[0].uri, results[1].uri)
+        assert.deepStrictEqual(results[0], results[2])
+    })
+
     it('batch-resolves paths in one MVM call, populates cache for subsequent single lookups, and never caches per-item errors', async () => {
         let batchCalls = 0
         mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: any[]) => {

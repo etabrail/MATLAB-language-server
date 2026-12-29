@@ -6,6 +6,9 @@ repeat search. One caller still had long delays on new names. In the
 we measure both final revisions, including repeat searches, shuffled
 visits, and the 32- and 128-caller controls.
 
+The [follow-up](search-peaks.md) measures the slowest visits
+and the cost of resolving a name across 128 callers.
+
 ## Hypotheses
 
 The [lookup trace](lookup-stream.md) found long delays between

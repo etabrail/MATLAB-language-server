@@ -1527,9 +1527,12 @@ export async function verifyAndScanEntries (
         const names = [...context.scope.functionOrUnboundReferences.keys()]
         const index = names.indexOf(identifier)
         if (index < 0) return []
-        const first = Math.floor(index / width) * width
+        // Spread the checks across groups so a short final group reduces the work on earlier misses.
+        const groupCount = Math.ceil(names.length / width)
+        const size = Math.ceil(names.length / groupCount)
+        const first = Math.floor(index / size) * size
         const folder = path.dirname(caller)
-        return names.slice(first, first + width).filter(name =>
+        return names.slice(first, first + size).filter(name =>
             preparedByKey.has(canonicalFileKey(path.join(folder, name + '.m')))
         )
     })

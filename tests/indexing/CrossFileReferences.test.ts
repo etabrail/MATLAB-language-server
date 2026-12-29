@@ -393,6 +393,36 @@ describe('CrossFileReferenceEngine & SymbolSearchService (Phase 2)', () => {
         assert.strictEqual(attempt.kind, 'invalidated')
     })
 
+    it('splits sibling lookups across groups without losing calls at a boundary', async () => {
+        const h = createHarness()
+        const names = ['gain', 'bias', 'offset', 'scale', 'decay', 'rise', 'slope']
+        const targets = names.map(name => {
+            const raw = makeCodeInfo()
+            raw.globalScope.functionScopes.push(makeFn(name, [0, 9, 0, 9 + name.length], [0, 0, 1, 3]))
+            const uri = h.addFile(`file:///repo/${name}.m`, raw, `function ${name}()\nend\n`)
+            h.resolveMap.set(name, resolved(uri))
+            return uri
+        })
+        const caller = makeCodeInfo()
+        caller.globalScope.functionScopes.push(makeFn('runAll', [0, 9, 0, 15], [0, 0, 8, 3], {
+            functionOrUnboundReferences: names.map((name, i) => makeRef(i + 1, 0, name))
+        }))
+        const uri = h.addFile('file:///repo/runAll.m', caller, 'function runAll()\n' + names.join('()\n') + '()\nend\n')
+        const groups: ReadonlyArray<string>[] = []
+        h.pathResolver.resolvePathsBatch = async (requests, related) => {
+            assert.ok(related != null)
+            groups.push(related(5))
+            return requests.map(req => resolved(targets[names.indexOf(req.identifier)]))
+        }
+
+        for (const i of [3, 4, 6]) {
+            const result = await h.query(targets[i], 0, 10, false)
+            assert.strictEqual(result.status, 'complete')
+            assert.deepStrictEqual(result.locations, [Location.create(uri, r([i + 1, 0, i + 1, names[i].length]))])
+        }
+        assert.deepStrictEqual(groups, [names.slice(0, 4), names.slice(4), names.slice(4)])
+    })
+
     it('rechecks a directory that becomes the selected function between reference scans', async () => {
         const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ref-scan-'))
         try {

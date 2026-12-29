@@ -1,6 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
-import { basename } from 'node:path'
+import { basename, dirname } from 'node:path'
 import MVM from '../../mvm/impl/MVM'
 import withLocalReply from '../../mvm/LocalReply'
 import type MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -261,7 +261,12 @@ class PathResolver {
                     if (syncErr != null) {
                         return pendingPayloads.map(() => ({ status: 'error', message: syncErr.message }))
                     }
-                    const wire = pendingPayloads.map(p => ({ name: p.name, contextFile: p.contextFile }))
+                    // The batch handler uses the caller only to find a fallback folder.
+                    const first = pendingPayloads[0]
+                    const folder = dirname(first.contextFile)
+                    const shared = pendingPayloads.length > 1 && first.contextFile !== '' &&
+                        pendingPayloads.every(p => p.name === first.name && dirname(p.contextFile) === folder)
+                    const wire = (shared ? [first] : pendingPayloads).map(p => ({ name: p.name, contextFile: p.contextFile }))
                     const payload = JSON.stringify(wire)
                     const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> =>
                         await this.mvm.feval('matlabls.handlers.navigation.resolveNamesToPaths', 1,
@@ -293,12 +298,12 @@ class PathResolver {
                     const rawErrors = Array.isArray(decoded.errors)
                         ? decoded.errors
                         : (typeof decoded.errors === 'string' ? [decoded.errors] : [])
-                    if (rawPaths.length !== pendingPayloads.length) {
-                        const message = `Batch path resolver returned ${rawPaths.length} entries for ${pendingPayloads.length} requests.`
+                    if (rawPaths.length !== wire.length) {
+                        const message = `Batch path resolver returned ${rawPaths.length} entries for ${wire.length} requests.`
                         Logger.error(message)
                         return pendingPayloads.map(() => ({ status: 'error', message }))
                     }
-                    return pendingPayloads.map((_, idx): PathResolutionResult => {
+                    const resolved = wire.map((_, idx): PathResolutionResult => {
                         const errMsg = rawErrors[idx]
                         if (typeof errMsg === 'string' && errMsg.length > 0) {
                             return { status: 'error', message: errMsg }
@@ -309,6 +314,7 @@ class PathResolver {
                         }
                         return this.resolvedFile(resolvedFsPath)
                     })
+                    return shared ? pendingPayloads.map(() => resolved[0]) : resolved
                 } catch (err) {
                     const message = String(err)
                     Logger.error(`Error caught while batch-resolving paths: ${message}`)
