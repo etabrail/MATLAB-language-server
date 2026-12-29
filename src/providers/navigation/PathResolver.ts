@@ -19,16 +19,17 @@ export type PathResolutionResult =
  * - Executes through PathSynchronizer's serialized CWD/path queue when provided.
  * - Preserves MATLAB path-precedence shadowing (on-path roots override contextFile dir).
  * - Distinguishes genuine resolver errors from clean not_found ('').
- * - Invalidates cache on pathEpoch changes, watched Created/Changed/Deleted events,
- *   and open-document content changes, rejecting stale async completions from populating
- *   a newer epoch.
+ * - Unsaved text changes invalidate active reads but do not change MATLAB's disk paths.
+ *   Path changes, watched files, saves and dirty closes invalidate all entries.
  * - Does NOT resolve MATLAB import statements or @ClassFolder supplementary member names
  *   (e.g. 'AtClass.helper' returns ''); callers must use Scoped Import Recovery and
  *   classdef-owner identity for those cases.
  */
 class PathResolver {
+    private static readonly maxPathsAcrossEdits = 1024
     private cacheEpoch = 0
-    private readonly cache = new Map<string, PathResolutionResult>()
+    private readonly diskPaths = new Map<string, PathResolutionResult>()
+    private readonly revisionCache = new Map<string, PathResolutionResult>()
     private readonly builtinCache = new Map<string, boolean>()
 
     constructor (
@@ -40,14 +41,27 @@ class PathResolver {
         })
     }
 
-    /**
-     * Invalidates all cached resolution entries and bumps cacheEpoch so any
-     * in-flight resolution started before invalidation cannot repopulate the cache.
-     */
-    invalidateCache (): void {
+    /** Advance the read epoch even when an unsaved edit leaves disk paths intact. */
+    invalidateCache (cause: 'buffer' | 'path' = 'path'): void {
         this.cacheEpoch += 1
-        this.cache.clear()
         this.builtinCache.clear()
+        this.revisionCache.clear()
+        if (cause === 'path') this.diskPaths.clear()
+    }
+
+    private lookup (key: string): PathResolutionResult | undefined {
+        return this.diskPaths.get(key) ?? this.revisionCache.get(key)
+    }
+
+    private remember (key: string, result: PathResolutionResult, epoch: number): void {
+        if (result.status === 'error' || this.cacheEpoch !== epoch) return
+
+        // Keep misses and overflow available for the rest of the current scan.
+        if (result.status === 'resolved' && this.diskPaths.size < PathResolver.maxPathsAcrossEdits) {
+            this.diskPaths.set(key, result)
+        } else {
+            this.revisionCache.set(key, result)
+        }
     }
 
     getCacheEpoch (): number {
@@ -86,7 +100,7 @@ class PathResolver {
         const canonicalContextKey = contextFileUri.length > 0 ? canonicalFileKey(contextFileUri) : ''
         const cacheKey = `${pathEpoch}|${canonicalContextKey}|${scopeKey}|${identifier}`
 
-        const cached = this.cache.get(cacheKey)
+        const cached = this.lookup(cacheKey)
         if (cached != null) {
             return cached
         }
@@ -144,10 +158,7 @@ class PathResolver {
             ? await this.pathSynchronizer.runSerializedPathOp(executeResolve)
             : await executeResolve()
 
-        // Cache only resolved / not_found (never transient errors) and ONLY if epoch is unchanged
-        if (result.status !== 'error' && this.cacheEpoch === snapshotEpoch) {
-            this.cache.set(cacheKey, result)
-        }
+        this.remember(cacheKey, result, snapshotEpoch)
 
         return result
     }
@@ -191,7 +202,7 @@ class PathResolver {
             const req = requests[i]
             const canonicalContextKey = req.contextFileUri.length > 0 ? canonicalFileKey(req.contextFileUri) : ''
             const cacheKey = `${pathEpoch}|${canonicalContextKey}|${req.scopeKey ?? ''}|${req.identifier}`
-            const cached = this.cache.get(cacheKey)
+            const cached = this.lookup(cacheKey)
             if (cached != null) {
                 results[i] = cached
                 continue
@@ -281,9 +292,7 @@ class PathResolver {
             for (let j = 0; j < pendingPayloads.length; j++) {
                 const { cacheKey } = pendingPayloads[j]
                 const res = batchResults[j] ?? { status: 'error', message: 'Missing batch resolution result.' }
-                if (res.status !== 'error' && this.cacheEpoch === snapshotEpoch) {
-                    this.cache.set(cacheKey, res)
-                }
+                this.remember(cacheKey, res, snapshotEpoch)
                 const indices = pendingKeyToIndices.get(cacheKey) ?? []
                 for (const idx of indices) {
                     results[idx] = res

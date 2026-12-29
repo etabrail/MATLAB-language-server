@@ -1,5 +1,7 @@
 # Fourteen nested binding edits
 
+The [path lookup study](path-edits.md) follows the restored calls after binding removal.
+
 All 14 edits that the [nested binding study](nested-bindings.md)
 sent to MATLAB now use the incremental updater. Each result matched
 an independent MATLAB R2026b parse. The seven expressions below

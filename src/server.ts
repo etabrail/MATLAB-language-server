@@ -117,8 +117,8 @@ export async function startServer (): Promise<void> {
     )
     const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
 
-    const invalidateExternalCaches = (): void => {
-        pathResolver.invalidateCache()
+    const invalidateExternalCaches = (cause: 'buffer' | 'path' = 'path'): void => {
+        pathResolver.invalidateCache(cause)
         externalClassMetadataProvider.invalidateCache()
         externalHelpProvider.invalidateCache()
         renameEnvironmentService.invalidatePathCache()
@@ -722,7 +722,7 @@ export async function startServer (): Promise<void> {
         }
 
         cleanReadOnlyOpens.delete(canonicalFileKey(params.document.uri))
-        invalidateExternalCaches()
+        invalidateExternalCaches('buffer')
         lintingSupportProvider.notifyDocumentChanged(params.document)
         const isConnected = matlabLifecycleManager.isMatlabConnected()
         if (isConnected && !supportsPullDiagnostics) {

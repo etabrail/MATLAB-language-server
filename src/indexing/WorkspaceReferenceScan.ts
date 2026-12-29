@@ -431,7 +431,7 @@ async function resolveCandidate (
             return canonicalFileKey(helper.info.uri) === candidate.expectedTargetKey ? 'match' : 'other'
         }
 
-        const res = await resolveExpressionFileOnly(expr, candidate.uri, candidate.scopeKey, deps.pathResolver, checkDirectory)
+        const res = await resolveExpressionFileOnly(expr, candidate.uri, '', deps.pathResolver, checkDirectory)
         if (res.status === 'error') {
             throw new ResponseError(
                 ErrorCodes.InternalError,
@@ -1483,7 +1483,8 @@ export async function verifyAndScanEntries (
         )
     }
 
-    // Prefetch once per adjacent lookup and reuse the same boundaries for verification.
+    // Candidates already contain the expressions selected in each scope. Use the
+    // same file-level MATLAB path lookup as definition resolution for each expression.
     const requests: ExpressionRequest[] = []
     const starts: number[] = []
     for (let i = 0; i < allCandidates.length; i++) {
@@ -1492,7 +1493,7 @@ export async function verifyAndScanEntries (
         starts.push(i)
         if (candidate.directSameFileMatch) continue
         for (const expression of candidate.resolveExpressions) {
-            requests.push({ expression, contextUri: candidate.uri, scopeKey: candidate.scopeKey })
+            requests.push({ expression, contextUri: candidate.uri, scopeKey: '' })
         }
     }
     await prefetchExpressions(requests, deps.pathResolver)

@@ -86,6 +86,61 @@ describe('PathResolver', () => {
         assert.strictEqual(nfCalls.length, 1)
     })
 
+    it('keeps resolved paths across unsaved edits and refreshes them after a disk change', async () => {
+        const contextFileUri = 'file:///repo/trial.m'
+        let folder = 'original'
+        const calls: string[] = []
+        mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: string[]) => {
+            if (fn === 'matlabls.handlers.navigation.resolveNamesToPaths') {
+                return { result: [JSON.stringify({ paths: ['/original/gain.m', ''], errors: ['', ''] })] }
+            }
+            if (fn === 'matlabls.handlers.navigation.resolveNameToPath') {
+                calls.push(args[0])
+                return { result: ['/' + folder + '/' + args[0] + '.m'] }
+            }
+            return { result: [] }
+        })
+
+        const [gain, missing] = await pathResolver.resolvePathsBatch([
+            { identifier: 'gain', contextFileUri }, { identifier: 'offset', contextFileUri }
+        ])
+        assert.strictEqual(gain.status, 'resolved')
+        assert.strictEqual(missing.status, 'not_found')
+        const epoch = pathResolver.getCacheEpoch()
+        pathResolver.invalidateCache('buffer')
+        assert.ok(pathResolver.getCacheEpoch() > epoch)
+        assert.deepStrictEqual(await pathResolver.resolvePath('gain', contextFileUri), gain)
+        assert.strictEqual((await pathResolver.resolvePath('offset', contextFileUri)).status, 'resolved')
+        assert.deepStrictEqual(calls, ['offset'])
+
+        folder = 'replacement'
+        pathResolver.invalidateCache()
+        const next = await pathResolver.resolvePath('gain', contextFileUri)
+        assert.strictEqual(next.status, 'resolved')
+        assert.ok(next.fsPath.includes('replacement'))
+        assert.deepStrictEqual(calls, ['offset', 'gain'])
+    })
+
+    it('keeps a large batch for the whole revision and rechecks only overflow after an edit', async () => {
+        const sizes: number[] = []
+        mockMvm.feval.callsFake(async (fn: string, _nargout: number, args: string[]) => {
+            if (fn !== 'matlabls.handlers.navigation.resolveNamesToPaths') return { result: [] }
+            const requests = JSON.parse(args[0]) as Array<{ name: string }>
+            sizes.push(requests.length)
+            const paths = requests.map(({ name }) => '/repo/' + name + '.m')
+            return { result: [JSON.stringify({ paths })] }
+        })
+
+        const requests = Array.from({ length: 1025 }, (_, i) => ({
+            identifier: 'gain' + i, contextFileUri: 'file:///repo/trial.m'
+        }))
+        const paths = await pathResolver.resolvePathsBatch(requests)
+        assert.deepStrictEqual(await pathResolver.resolvePathsBatch(requests), paths)
+        pathResolver.invalidateCache('buffer')
+        assert.deepStrictEqual(await pathResolver.resolvePathsBatch(requests), paths)
+        assert.deepStrictEqual(sizes, [1025, 1])
+    })
+
     it('never caches genuine resolver errors and distinguishes them from not_found', async () => {
         let attempt = 0
         mockMvm.feval.callsFake(async (fn: string) => {
