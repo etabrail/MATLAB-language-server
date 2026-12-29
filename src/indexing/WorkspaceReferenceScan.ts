@@ -6,7 +6,8 @@ import { ErrorCodes, Location, Position, ResponseError } from 'vscode-languagese
 import { MatlabCodeInfo, MatlabFunctionScopeInfo, MatlabGlobalScopeInfo } from './FileInfoIndex'
 import { ReferenceOccurrenceCollector, referenceLocationKey } from './ReferenceOccurrences'
 import MatlabRunResolver, { BARE_SCRIPT_NAME_RE } from './MatlabRunResolver'
-import { ExpressionRequest, isDirectoryPath, prefetchExpressions, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import { isDirectoryPath, resolveExpressionFileOnly } from './ExpressionFileResolver'
+import type { PathResolutionResult } from '../providers/navigation/PathResolver'
 import { canonicalFileKey, isInPrivateFolder, tryGetNormalizedFsPath } from '../utils/CanonicalUriUtils'
 import {
     ActiveImportsSnapshot,
@@ -419,26 +420,42 @@ async function resolveCandidate (
     candidate: CandidateToVerify,
     target: WorkspaceTargetDescriptor | StaticMethodTargetDescriptor,
     deps: Pick<CrossFileReferencesDependencies, 'fileInfoIndex' | 'trackedView' | 'pathResolver'>,
-    checkDirectory: typeof isDirectoryPath
+    checkDirectory: typeof isDirectoryPath,
+    privateTargets: Map<string, string | null>,
+    batch: PathResolutionResult[] | undefined,
+    offset: number
 ): Promise<'match' | 'other' | 'unresolved'> {
     if (candidate.directSameFileMatch) return 'match'
 
     for (const expr of candidate.resolveExpressions) {
-        const helper = target.kind === 'public_function' && expr === target.name
-            ? indexedPrivateFunction(expr, candidate.uri, deps)
-            : undefined
-        if (helper != null) {
-            return canonicalFileKey(helper.info.uri) === candidate.expectedTargetKey ? 'match' : 'other'
+        if (target.kind === 'public_function' && expr === target.name) {
+            const caller = tryGetNormalizedFsPath(candidate.uri)
+            if (caller != null) {
+                const folder = path.dirname(caller)
+                let key = privateTargets.get(folder)
+                if (key === undefined) {
+                    const helper = indexedPrivateFunction(expr, candidate.uri, deps)
+                    key = helper != null ? canonicalFileKey(helper.info.uri) : null
+                    privateTargets.set(folder, key)
+                }
+                if (key != null) return key === candidate.expectedTargetKey ? 'match' : 'other'
+            }
         }
 
-        const res = await resolveExpressionFileOnly(expr, candidate.uri, '', deps.pathResolver, checkDirectory)
+        // Retry batch errors individually as before. A resolver without batching uses the same path.
+        const cached = batch?.[offset++]
+        const res = cached == null || cached.status === 'error'
+            ? await deps.pathResolver.resolvePath(expr, candidate.uri, '')
+            : cached
         if (res.status === 'error') {
             throw new ResponseError(
                 ErrorCodes.InternalError,
                 `PathResolver failed while verifying "${expr}" from "${candidate.uri}": ${res.message}`
             )
         }
-        if (res.status === 'resolved') return res.canonicalKey === candidate.expectedTargetKey ? 'match' : 'other'
+        if (res.status === 'resolved' && !await checkDirectory(res.fsPath)) {
+            return res.canonicalKey === candidate.expectedTargetKey ? 'match' : 'other'
+        }
     }
     return 'unresolved'
 }
@@ -1485,20 +1502,22 @@ export async function verifyAndScanEntries (
 
     // Candidates already contain the expressions selected in each scope. Use the
     // same file-level MATLAB path lookup as definition resolution for each expression.
-    const requests: ExpressionRequest[] = []
-    const starts: number[] = []
+    const requests: Array<{ identifier: string, contextFileUri: string }> = []
+    const groups: Array<{ start: number, offset: number }> = []
     for (let i = 0; i < allCandidates.length; i++) {
         const candidate = allCandidates[i]
         if (i > 0 && sameLookup(allCandidates[i - 1], candidate)) continue
-        starts.push(i)
+        // Save the batch position before resolution can stop at an earlier expression.
+        groups.push({ start: i, offset: requests.length })
         if (candidate.directSameFileMatch) continue
         for (const expression of candidate.resolveExpressions) {
-            requests.push({ expression, contextUri: candidate.uri, scopeKey: '' })
+            requests.push({ identifier: expression, contextFileUri: candidate.uri })
         }
     }
-    await prefetchExpressions(requests, deps.pathResolver)
+    const batch = await deps.pathResolver.resolvePathsBatch?.(requests)
 
     // Resolve each call in its own scope, but inspect each resulting path once per scan.
+    const privateTargets = new Map<string, string | null>()
     const directories = new Map<string, boolean>()
     const checkDirectory = async (fsPath: string): Promise<boolean> => {
         const known = directories.get(fsPath)
@@ -1507,10 +1526,10 @@ export async function verifyAndScanEntries (
         directories.set(fsPath, result)
         return result
     }
-    for (let i = 0; i < starts.length; i++) {
-        const start = starts[i]
-        const end = starts[i + 1] ?? allCandidates.length
-        const resolution = await resolveCandidate(allCandidates[start], target, deps, checkDirectory)
+    for (let i = 0; i < groups.length; i++) {
+        const { start, offset } = groups[i]
+        const end = groups[i + 1]?.start ?? allCandidates.length
+        const resolution = await resolveCandidate(allCandidates[start], target, deps, checkDirectory, privateTargets, batch, offset)
         if (resolution === 'other') continue
 
         for (let j = start; j < end; j++) {

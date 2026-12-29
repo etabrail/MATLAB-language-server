@@ -15,6 +15,10 @@ the separate client trials and commands. The baseline was server
 Serena at that revision. The final comparison also includes the
 Serena change. All times are in ms. Tables show median / inclusive p95.
 
+The [repeat-search study](reference-scan.md) retests the second
+pass in both launch orders. It also measures three changes to
+candidate selection and path lookup.
+
 ## Why test batches?
 
 The [single lookup study](lookup-stream.md) covered edits to one

@@ -510,8 +510,14 @@ export async function collectCandidatesForFile (
     // ------------------------------------------------------------------------
     // Pass 2: Scan every owned scope's `functionOrUnboundReferences` + Recovery
     // ------------------------------------------------------------------------
+    // A bare public function can only match its own leading identifier.
+    // Package names still need dotted recovery and import expansion.
+    const bare = target.kind === 'public_function' && target.qualifiedName === target.name ? target.name : undefined
     for (const ctx of ownedScopes) {
-        for (const refInfo of ctx.scope.functionOrUnboundReferences.values()) {
+        const references = ctx.scope.functionOrUnboundReferences
+        const direct = bare != null ? references.get(bare) : undefined
+        if (bare != null && direct == null) continue
+        for (const refInfo of direct != null ? [direct] : references.values()) {
             for (const ref of refInfo.references) {
                 const recovered = sourceIndex != null
                     ? recoverDottedChainAt(sourceIndex, ref.components)

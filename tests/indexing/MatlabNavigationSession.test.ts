@@ -75,6 +75,7 @@ interface SessionHarness {
     openDocs: Map<string, TextDocument>
     diskFiles: Map<string, Buffer>
     pathMap: Map<string, string>
+    pathResolver: PathResolver
     builtins: Set<string>
     externalMetadataMap: Map<string, ExternalClassMetadataResult>
     eligibleKeys: Set<string>
@@ -414,6 +415,7 @@ function createHarness (
         openDocs,
         diskFiles,
         pathMap,
+        pathResolver,
         builtins,
         externalMetadataMap,
         eligibleKeys,
@@ -1501,6 +1503,42 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(changed.outcome, 'analyzed')
         assert.deepStrictEqual(changed.unresolvedCandidates.map(item => [item.uri, item.causeCode]), [[second, 'dynamic_dispatch']])
         assert.deepStrictEqual(await query(), changed)
+    })
+
+    it('uses each caller batch result and checks private siblings again on the next search', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const shadow = toCanonicalFileUri('file:///ws/a/private/target.m')
+        const first = toCanonicalFileUri('file:///ws/a/first.m')
+        const second = toCanonicalFileUri('file:///ws/a/second.m')
+        const third = toCanonicalFileUri('file:///ws/b/third.m')
+        const fourth = toCanonicalFileUri('file:///ws/b/fourth.m')
+        h.seedClosed(target, 'function target()\nend\n')
+        for (const [uri, name] of [[first, 'first'], [second, 'second'], [third, 'third'], [fourth, 'fourth']]) {
+            h.seedClosed(uri, 'function ' + name + '()\n    unrelated();\n    target();\n    target();\nend\n')
+        }
+        h.pathMap.set('target', target)
+        const resolved = (uri: string): PathResolutionResult => ({
+            status: 'resolved', uri, canonicalKey: canonicalFileKey(uri), fsPath: tryGetNormalizedFsPath(uri) as string
+        })
+        h.pathResolver.resolvePathsBatch = async requests => requests.map(request => {
+            if (request.contextFileUri === third) return resolved(toCanonicalFileUri('file:///elsewhere/target.m'))
+            if (request.contextFileUri === fourth) return { status: 'error', message: 'retry individually' }
+            return resolved(target)
+        })
+        const callers = async (): Promise<string[]> => {
+            const result = await h.session.resolveReferences({
+                target: { kind: 'position', source: sourceFor(h, target), position: Position.create(0, 9) },
+                includeDeclaration: false,
+                includeImports: false
+            }, h.documentManager)
+            assertCompleteNavigation(result)
+            return result.files.flatMap(file => file.sites.map(() => file.revision.uri))
+        }
+
+        assert.deepStrictEqual(await callers(), [first, first, second, second, fourth, fourth])
+        h.seedClosed(shadow, 'function target()\nend\n')
+        assert.deepStrictEqual(await callers(), [fourth, fourth])
     })
 
     it('keeps repeated reference sites separate across private shadows and path changes', async () => {
