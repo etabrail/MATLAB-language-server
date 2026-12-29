@@ -55,7 +55,7 @@ function planLayoutEdit (data: CodeInfo, before: string[], after: string[], firs
     return moves
 }
 
-/** Update layout, statements, decimal digits or a nested rename in the coordinates of the old parse. */
+/** Update layout, statements, decimal digits or a direct call rename in the coordinates of the old parse. */
 export default function updateFunctionParse (data: CodeInfo, before: string, after: string): CodeInfo | undefined {
     if (data.hasClassInfo || data.globalScope.functionScopes.length === 0 ||
         !/^\s*function\b/.test(before) || /\.\.\.|^\s*%\{|\barguments\b/m.test(before)) return
@@ -191,9 +191,10 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
     }
 
     const functionScopes = data.globalScope.functionScopes.map(scope => visit(scope, false))
-    // Account for every occurrence using the previous parser's declaration and direct calls.
-    if (rename != null && (declarations !== 1 ||
-        before.match(new RegExp('\\b' + rename.from + '\\b', 'g'))?.length !== calls + 1)) return
+    // A nested function has one declaration here. A call to another file has none.
+    // Every other occurrence must be a direct call recorded by the previous parse.
+    if (rename != null && (declarations > 1 ||
+        before.match(new RegExp('\\b' + rename.from + '\\b', 'g'))?.length !== calls + declarations)) return
 
     return {
         ...data,

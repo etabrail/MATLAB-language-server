@@ -94,7 +94,7 @@ export async function startServer (): Promise<void> {
     const pathSynchronizer = new PathSynchronizer(matlabLifecycleManager, mvm)
     pathSynchronizer.initialize()
 
-    const pathResolver = new PathResolver(mvm, pathSynchronizer)
+    const pathResolver = new PathResolver(mvm, pathSynchronizer, matlabLifecycleManager)
     const fileInfoIndex = new FileInfoIndex()
     const indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
     const workspaceIndexer = new WorkspaceIndexer(indexer, fileInfoIndex)

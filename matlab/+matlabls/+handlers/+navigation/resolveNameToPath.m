@@ -1,4 +1,4 @@
-function resolvedPath = resolveNameToPath(name, contextFile)
+function resolvedPath = resolveNameToPath(name, contextFile, replyId)
     % RESOLVENAMETOPATH Resolves a name (e.g. "plot") to the respective file path which
     % corresponds to the definition of that name.
     %
@@ -20,6 +20,9 @@ function resolvedPath = resolveNameToPath(name, contextFile)
             clear cleanupObj;
         end
     end
+    if nargin == 3
+        matlabls.utils.sendLocalReply(replyId, resolvedPath);
+    end
 end
 
 function resolvedPath = resolvePath (name, contextFile)
@@ -35,6 +38,15 @@ function resolvedPath = resolvePath (name, contextFile)
         [isFound, resolvedPath] = matlab.lang.internal.introspective.resolveFile(name, ec);
     else
         % For usage in R2024b and later
+        % Accept only an exact, unqualified M-file in MATLAB's current directory.
+        % Leave packages, built-ins and other search path entries to resolveFile.
+        if isvarname(name)
+            candidate = builtin('which', char(name));
+            if strcmp(candidate, [pwd filesep char(name) '.m'])
+                resolvedPath = candidate;
+                return;
+            end
+        end
         ic = matlab.lang.internal.introspective.IntrospectiveContext.caller;
         [isFound, resolvedPath] = matlab.lang.internal.introspective.resolveFile(name, ic);
     end

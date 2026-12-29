@@ -1,6 +1,8 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import MVM from '../../mvm/impl/MVM'
+import withLocalReply from '../../mvm/LocalReply'
+import type MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import Logger from '../../logging/Logger'
 import parse from '../../mvm/MdaParser'
 import PathSynchronizer from '../../lifecycle/PathSynchronizer'
@@ -34,7 +36,8 @@ class PathResolver {
 
     constructor (
         private readonly mvm: MVM,
-        private readonly pathSynchronizer?: PathSynchronizer
+        private readonly pathSynchronizer?: PathSynchronizer,
+        private readonly session?: Pick<MatlabLifecycleManager, 'isLocalSession'>
     ) {
         this.pathSynchronizer?.onPathEpochChanged(() => {
             this.invalidateCache()
@@ -115,11 +118,14 @@ class PathResolver {
                 if (syncErr != null) {
                     return { status: 'error', message: syncErr.message }
                 }
-                const response = await this.mvm.feval(
-                    'matlabls.handlers.navigation.resolveNameToPath',
-                    1,
-                    [identifier, contextFile]
-                )
+                const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> => {
+                    const args = [identifier, contextFile]
+                    if (replyId != null) args.push(replyId)
+                    return await this.mvm.feval('matlabls.handlers.navigation.resolveNameToPath', 1, args)
+                }
+                const response = process.platform === 'win32' && this.session?.isLocalSession === true
+                    ? await withLocalReply(request, value => ({ result: [value] }))
+                    : await request()
                 const postSyncErr = this.pathSynchronizer?.getLastPathSyncError?.()
                 if (postSyncErr != null) {
                     return { status: 'error', message: postSyncErr.message }

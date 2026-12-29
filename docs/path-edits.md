@@ -1,5 +1,7 @@
 # MATLAB path lookups after unsaved edits
 
+See [the follow-up study](first-lookups.md) for first visits to new names.
+
 Removing a local variable can turn a nested read into a call to
 another file. The [binding study](binding-expressions.md) measured
 93.395 ms for that definition. On the same seven expressions in

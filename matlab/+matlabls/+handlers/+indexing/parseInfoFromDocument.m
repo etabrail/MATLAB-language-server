@@ -6,15 +6,7 @@ function codeData = parseInfoFromDocument (code, filePath, analysisLimit, replyI
 
     codeData = matlabls.internal.computeCodeData(code, filePath, analysisLimit);
     if nargin == 4
-        % Send the same parse before the MVM delivers its regular response.
-        try
-            bytes = unicode2native(jsonencode(forJson(codeData)), 'UTF-8');
-            pipe = java.io.RandomAccessFile(['\\.\pipe\matlabls-index-' replyId], 'rw');
-            cleanup = onCleanup(@() pipe.close());
-            pipe.write(typecast(bytes, 'int8'));
-        catch
-            % The caller can still use the regular response.
-        end
+        matlabls.utils.sendLocalReply(replyId, forJson(codeData));
     end
 end
 

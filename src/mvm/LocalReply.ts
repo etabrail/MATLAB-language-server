@@ -4,12 +4,12 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, Socket } from 'node:net'
 import { json } from 'node:stream/consumers'
-import type { CodeInfo } from './FileInfoIndex'
 
-/** Accept the first complete reply from one local Windows parse. The original MVM call still owns errors. */
-export default async function withLocalDocumentReply<T> (
-    request: (id: string) => Promise<T>
-): Promise<T | { codeInfo: CodeInfo }> {
+/** Accept the first complete reply from one local Windows request. The original MVM call still owns errors. */
+export default async function withLocalReply<T, R> (
+    request: (id: string) => Promise<T>,
+    decode: (value: unknown) => R
+): Promise<T | R> {
     const id = randomUUID()
     const pipe = createServer()
     let reader: Socket | undefined
@@ -17,7 +17,7 @@ export default async function withLocalDocumentReply<T> (
         await once(pipe.listen('\\\\.\\pipe\\matlabls-index-' + id), 'listening')
         const incoming = once(pipe, 'connection').then(async ([socket]: Socket[]) => {
             reader = socket
-            return { codeInfo: await json(socket) as CodeInfo }
+            return decode(await json(socket))
         })
         const regular = request(id)
         return await Promise.race([regular, incoming.catch(() => regular)])

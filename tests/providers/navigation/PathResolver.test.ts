@@ -1,6 +1,7 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import { connect } from 'node:net'
 import sinon from 'sinon'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
@@ -44,6 +45,30 @@ describe('PathResolver', () => {
         sinon.restore()
         ClientConnection._clearConnection()
     })
+
+    if (process.platform === 'win32') {
+        it('uses local paths and misses before the regular response and still reports MATLAB errors', async () => {
+            const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
+            const caller = 'file:///C:/repo/trial.m'
+            const target = 'C:\\repo\\caf\u00e9\\gain.m'
+            let finish!: () => void
+            const regular = new Promise<void>(resolve => { finish = resolve })
+            mockMvm.feval.callsFake(async (_handler: string, _outputs: number, [name, , id]: string[]) => {
+                if (name === 'failure') return { error: { msg: 'Path lookup failed' } }
+                const value = name === 'gain' ? target : ''
+                connect('\\\\.\\pipe\\matlabls-index-' + id).end(JSON.stringify(value))
+                await regular
+                return { result: [value] }
+            })
+
+            const found = await resolver.resolvePath('gain', caller)
+            assert.strictEqual(found.status, 'resolved')
+            assert.strictEqual(found.fsPath, target)
+            assert.deepStrictEqual(await resolver.resolvePath('other', caller), { status: 'not_found' })
+            finish()
+            assert.deepStrictEqual(await resolver.resolvePath('failure', caller), { status: 'error', message: 'Path lookup failed' })
+        })
+    }
 
     it('caches resolved and not_found results keyed by epoch, canonical context, scope, and expression', async () => {
         const resolvedFsPath = process.platform === 'win32'

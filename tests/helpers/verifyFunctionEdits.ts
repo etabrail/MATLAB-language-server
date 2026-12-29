@@ -48,6 +48,17 @@ for (const body of bodies) {
     sequences.push(sequence)
 }
 
+// Rename direct calls across successive revisions with no nested declaration of the callee.
+for (const body of bodies) {
+    sequences.push(['step9', 'step10', 'calculate', 'f', 'sqrt', 'step9'].map((name, i) =>
+        'function y = trial(x)\n    y = x + ' + (8 + i) + ';\n    ' +
+        body.replaceAll('CALL', name).replaceAll('NUM', String(i)) + '\nend\n'))
+}
+const rotating = Array.from({ length: 53 }, (_, i) =>
+    'function y = trial(x)\n    y = x + ' + i + ';\n    y = inner(1);\n' +
+    '    function z = inner(v)\n        z = gain' + Math.max(0, Math.floor((i - 1) / 2)) + '(v);\n    end\nend\n')
+sequences.push(rotating)
+
 const structuralBodies = [
     'y = abs(y);',
     'y = x + 1;',
@@ -231,6 +242,8 @@ sequences.push([originalControl, shadow, originalControl, shadow, changing.repla
 
 // A bare colon implies indexing on both sides. Other excluded forms include writes and handles.
 const deferred = unsupported.map(rhs => [unbound, bound].map(text => text.replace('abs(v)', rhs)))
+const collision = 'function y = trial(x)\n    y = abs(step9(x));\nend\n'
+deferred.push([collision, collision.replace('step9', 'abs')])
 const versions = [...sequences.flat(), ...deferred.flat()]
 
 const folder = mkdtempSync(join(tmpdir(), 'matlab-edits-'))

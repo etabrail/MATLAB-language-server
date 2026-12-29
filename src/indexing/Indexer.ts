@@ -7,7 +7,7 @@ import * as path from 'path'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo, FileIndexEntry, IndexWriteToken } from './FileInfoIndex'
 import updateFunctionParse from './UpdateFunctionParse'
-import withLocalDocumentReply from './LocalDocumentReply'
+import withLocalReply from '../mvm/LocalReply'
 import ParseResultStore, { computeParserId } from './ParseResultStore'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
 import MVM from '../mvm/impl/MVM'
@@ -935,7 +935,9 @@ export default class Indexer {
 
         try {
             const localReply = process.platform === 'win32' && this.matlabLifecycleManager.isLocalSession
-            const response = localReply ? await withLocalDocumentReply(request) : await request()
+            const response = localReply
+                ? await withLocalReply(request, value => ({ codeInfo: value as CodeInfo }))
+                : await request()
             if (response == null || 'error' in response) {
                 const msg = response?.error?.msg != null ? String(response.error.msg) : 'MVM error while parsing file'
                 Logger.error('Error received while parsing file:')
