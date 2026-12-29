@@ -16,7 +16,7 @@ import {
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
-import { encodeReferenceRuns } from './providers/navigation/ReferenceRuns'
+import { encodeReferences } from './providers/navigation/ReferenceRuns'
 import { MatlabAnalysisProtocolSession } from './lifecycle/MatlabAnalysisProtocol'
 import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
@@ -815,7 +815,7 @@ export async function startServer (): Promise<void> {
 
     registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown, options) => {
         const result = await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager, options)
-        return analysisProtocol.referenceRuns ? { ...result, files: result.files.map(encodeReferenceRuns) } : result
+        return encodeReferences(result, analysisProtocol.referenceFormat)
     })
 
     registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: unknown, options) => {

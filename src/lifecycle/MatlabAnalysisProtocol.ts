@@ -9,16 +9,20 @@ export interface MatlabAnalysisProtocolCapability {
     readonly version: typeof MATLAB_ANALYSIS_PROTOCOL_VERSION
 }
 
+export type ReferenceFormat = 'sites' | 'runs' | 'rows'
+
 interface MatlabAnalysisCapabilities {
     readonly [MATLAB_ANALYSIS_PROTOCOL_KEY]: MatlabAnalysisProtocolCapability
     readonly matlabReferenceRuns?: true
+    readonly matlabReferenceEntityRows?: true
 }
 
 export class MatlabAnalysisProtocolSession {
     private accepted: MatlabAnalysisCapabilities | null = null
 
-    get referenceRuns (): boolean {
-        return this.accepted?.matlabReferenceRuns === true
+    get referenceFormat (): ReferenceFormat {
+        if (this.accepted?.matlabReferenceEntityRows === true) return 'rows'
+        return this.accepted?.matlabReferenceRuns === true ? 'runs' : 'sites'
     }
 
     negotiateFromInitialize (capabilities: ClientCapabilities | undefined): MatlabAnalysisCapabilities | null {
@@ -43,9 +47,11 @@ export class MatlabAnalysisProtocolSession {
         }
 
         const runs = (experimental as Record<string, unknown>).matlabReferenceRuns === true
+        const rows = runs && (experimental as Record<string, unknown>).matlabReferenceEntityRows === true
         this.accepted = {
             [MATLAB_ANALYSIS_PROTOCOL_KEY]: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION },
-            ...(runs ? { matlabReferenceRuns: true } : {})
+            ...(runs ? { matlabReferenceRuns: true } : {}),
+            ...(rows ? { matlabReferenceEntityRows: true } : {})
         }
         return this.accepted
     }

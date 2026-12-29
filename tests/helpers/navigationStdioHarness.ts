@@ -45,7 +45,7 @@ import { PackagedCodeMentions } from '../../src/indexing/PackagedCode'
 import WorkspaceIndexer, { WorkspaceIndexState } from '../../src/indexing/WorkspaceIndexer'
 import WorkspaceIgnoreMatcher from '../../src/utils/WorkspaceIgnoreMatcher'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../../src/lifecycle/ConfigurationManager'
-import { encodeReferenceRuns } from '../../src/providers/navigation/ReferenceRuns'
+import { encodeReferences } from '../../src/providers/navigation/ReferenceRuns'
 import { MatlabAnalysisProtocolSession } from '../../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
@@ -1032,7 +1032,7 @@ export function startNavigationStdioHarness (options: NavigationStdioHarnessOpti
             const result = await provider.handleReferencesWithStatusRequest(rawParams as any, liveDocumentManager)
             stats.outcomes.push({ method, kind: 'result', outcome: result.outcome })
             writeStats()
-            return analysisProtocol.referenceRuns ? { ...result, files: result.files.map(encodeReferenceRuns) } : result
+            return encodeReferences(result, analysisProtocol.referenceFormat)
         } catch (err: unknown) {
             stats.outcomes.push({
                 method,

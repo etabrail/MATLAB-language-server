@@ -1,5 +1,7 @@
 # Reuse physical owners across MATLAB reference searches
 
+See [the response encoding study](reference-entity-rows.md) for the cost of sending owner metadata.
+
 With 128 caller files, median repeat latency fell from **12.574 to
 11.443 ms** in four live MATLAB sessions per build. The updated pair
 won 214 of 288 repeat searches. First visits fell from 20.666 to

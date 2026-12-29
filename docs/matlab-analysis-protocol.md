@@ -426,6 +426,23 @@ Serena counts rejected matches in `dropped_locations` and rejected diagnostics i
 
 The client can send `experimental.matlabReferenceRuns: true` beside the exact `matlabAnalysisProtocol` version object. The server echoes the flag only if it accepts both capabilities. Use the compact format only when both peers send `true` during initialization. Otherwise use the default v56 format. The choice applies to every file in this response and to no other request method.
 
+Clients can also send `experimental.matlabReferenceEntityRows: true`. The server accepts it only together with `matlabReferenceRuns` in the same v56 session. When both peers accept both flags, encode every entry of `entities` in this method as a 17-element array. Keep the file order, entity order, revision, runs and owner links unchanged. Use objects for all other methods and for sessions without this agreement.
+
+| Zero-based positions | Values in order |
+| --- | --- |
+| 0–5 | `id`, `entityKind`, `name`, `namePath`, `containerName`, `symbolKind` |
+| 6–8 | `qualifiedName`, `overloadIndex`, `declarationRole` |
+| 9–12 | Start line, start character, end line, end character of `range` |
+| 13–16 | The same four coordinates of `selectionRange` |
+
+Use `null` at positions 6–8 for each absent field. Preserve zero when it denotes the first overload. Apply the entity kind, name and range rules to the expanded record. Both ranges use zero-based UTF-16 positions with an exclusive end. This row describes a function named `caller`.
+
+```json
+["e1","symbol","caller","caller","",12,null,null,"definition",0,0,3,3,0,13,0,19]
+```
+
+See the [measurements and tradeoffs](reference-entity-rows.md).
+
 In compact mode each file has exactly `revision`, `entities` and `runs`. Each run has exactly `spans`, `role` and one of `ownerId` or `ownerIssue`. Group consecutive sites in file order. Start a new run when the role, owner ID or owner issue changes. Keep the distinction between an ID and an issue. Append four integers per site to the nonempty flat `spans` array in this order — start line, start character, end line, end character. Lines and UTF-16 character offsets are zero-based. The end is exclusive. For example, the following run encodes two calls to a six-character name.
 
 ```json

@@ -1646,6 +1646,12 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.deepStrictEqual(encodeReferenceRuns(callerFile).runs, [
             { role: 'identifier', ownerId: callerId, spans: [1, 8, 1, 14, 2, 8, 2, 14] }
         ])
+        const compact = encodeReferenceRuns(callerFile, 'rows')
+        assert.deepStrictEqual(compact, {
+            revision: sourceFor(h, caller),
+            entities: [[callerId, 'symbol', 'caller', 'caller', '', SymbolKind.Function, null, null, 'definition', 0, 0, 3, 3, 0, 13, 0, 19]],
+            runs: [{ role: 'identifier', ownerId: callerId, spans: [1, 8, 1, 14, 2, 8, 2, 14] }]
+        })
         const scriptOwners = new Map(scriptFile.entities.map(entity => [entity.id, entity]))
         assert.deepStrictEqual(scriptFile.sites.map(site => {
             assert.ok('ownerId' in site)

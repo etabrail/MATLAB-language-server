@@ -37,7 +37,7 @@ import ClientCapabilitiesManager from '../src/lifecycle/ClientCapabilitiesManage
 import DocumentIndexer from '../src/indexing/DocumentIndexer'
 import WorkspaceIndexer from '../src/indexing/WorkspaceIndexer'
 import ConfigurationManager, { ConnectionTiming, Settings } from '../src/lifecycle/ConfigurationManager'
-import { MATLAB_ANALYSIS_PROTOCOL_VERSION } from '../src/lifecycle/MatlabAnalysisProtocol'
+import { MATLAB_ANALYSIS_PROTOCOL_VERSION, MatlabAnalysisProtocolSession } from '../src/lifecycle/MatlabAnalysisProtocol'
 import { MatlabConnection } from '../src/lifecycle/MatlabCommunicationManager'
 import MatlabLifecycleManager from '../src/lifecycle/MatlabLifecycleManager'
 import MVM, { IMVM, MatlabMVMConnectionState } from '../src/mvm/impl/MVM'
@@ -683,6 +683,21 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const patterns = (watchedRegCall.args[1]?.watchers ?? []).map((w: any) => w.globPattern)
         assert.ok(patterns.includes('**/*.m'))
         assert.ok(patterns.includes('**/*.M'))
+    })
+
+    it('negotiates reference entity rows only with runs in the same session', () => {
+        const session = new MatlabAnalysisProtocolSession()
+        const runs = { ...analysisCapabilities, matlabReferenceRuns: true }
+        const rows = { ...runs, matlabReferenceEntityRows: true }
+        assert.deepStrictEqual(session.negotiateFromInitialize({ experimental: rows }), rows)
+        assert.strictEqual(session.referenceFormat, 'rows')
+        session.reset()
+        assert.strictEqual(session.referenceFormat, 'sites')
+        assert.deepStrictEqual(session.negotiateFromInitialize({ experimental: runs }), runs)
+        assert.strictEqual(session.referenceFormat, 'runs')
+        const alone = { ...analysisCapabilities, matlabReferenceEntityRows: true }
+        assert.deepStrictEqual(session.negotiateFromInitialize({ experimental: alone }), analysisCapabilities)
+        assert.strictEqual(session.referenceFormat, 'sites')
     })
 
     it('accepts experimental.matlabAnalysisProtocol and routes matlab/referencesWithStatus (Phase 2)', async () => {
