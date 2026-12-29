@@ -12,7 +12,7 @@ Custom MATLAB semantic analysis requests (`matlab/querySymbols` and the paired a
 }
 ```
 
-Serena and the server accept only the exact version object shown above. Other versions, extra keys and malformed values fail initialization with `InvalidParams` (`{ "retry": false }`). Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
+Serena and the server require the exact `matlabAnalysisProtocol` object shown above. A different version, an extra key inside that object or a malformed value fails initialization with `InvalidParams` (`{ "retry": false }`). The optional [reference runs capability](#matlabreferenceswithstatus) is a separate key under `experimental`. Standard clients can omit `experimental.matlabAnalysisProtocol` to use standard LSP features. They receive `InvalidRequest` for custom `matlab/*` methods.
 
 Both peers require Node.js `>=26.0.0` with no support for older Node.js releases. The server refuses to start on Node.js 25 or earlier.
 

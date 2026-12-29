@@ -489,13 +489,13 @@ export function encodeReferenceCandidates (
     return candidates.map(({ uri, range, expression, causeCode }) => ({ uri, range, expression, causeCode }))
 }
 
-export type ReferencesResult = ReferenceDiagnostics & (
+export type ReferencesResult<FileGroup extends NavigationFile = ReferenceFile> = ReferenceDiagnostics & (
     | {
         readonly outcome: 'analyzed'
         readonly limitations: readonly WorkspaceLimitation[]
         readonly targetEntityId: string
         readonly symbolScope: ReferenceSymbolScope
-        readonly files: readonly ReferenceFile[]
+        readonly files: readonly FileGroup[]
     }
     | {
         readonly outcome: 'unsupported'
@@ -507,7 +507,7 @@ export type ReferencesResult = ReferenceDiagnostics & (
         readonly reason: string
         readonly targetEntityId: string
         readonly symbolScope?: ReferenceSymbolScope
-        readonly files: readonly ReferenceFile[]
+        readonly files: readonly FileGroup[]
     }
 )
 

@@ -27,7 +27,9 @@ import {
     InitializeParams,
     InitializeResult,
     LSPErrorCodes,
+    Range,
     ResponseError,
+    SymbolKind,
     TextDocumentSyncKind
 } from 'vscode-languageserver'
 import { URI } from 'vscode-uri'
@@ -1074,6 +1076,39 @@ describe('server lifecycle and diagnostics orchestration', () => {
 
     const source = { uri: 'file:///C:/repo/caller.m', lifecycleState: 'closed', rawByteSha256: 'a'.repeat(64) }
     const positionTarget = { kind: 'position', source, position: { line: 0, character: 10 } }
+
+    for (const compact of [false, true]) {
+        it(`keeps the negotiated reference ${compact ? 'runs' : 'sites'} for a request in flight at shutdown`, async () => {
+            const lsp = createMockLspConnection()
+            ClientConnection._setConnection(lsp.connection)
+            const revision = { ...source, lifecycleState: 'closed' as const }
+            const selectionRange = Range.create(0, 9, 0, 15)
+            const entities = [{
+                id: 'e0', entityKind: 'symbol', name: 'caller', namePath: 'caller', containerName: '',
+                symbolKind: SymbolKind.Function, range: Range.create(0, 0, 3, 3), selectionRange
+            }] as const
+            const sites = [
+                { span: Range.create(1, 4, 1, 10), role: 'identifier', ownerId: 'e0' },
+                { span: Range.create(2, 4, 2, 10), role: 'identifier', ownerId: 'e0' }
+            ] as const
+            const result = {
+                outcome: 'analyzed', limitations: [], targetEntityId: 'e0', symbolScope: 'workspace',
+                failedFiles: [], skippedFiles: [], unresolvedCandidates: [],
+                files: [{ revision, entities, sites }]
+            } as const
+            sinon.stub(NavigationSupportProvider.prototype, 'handleReferencesWithStatusRequest').resolves(result)
+            await startServer()
+            const experimental = compact ? { ...analysisCapabilities, matlabReferenceRuns: true } : analysisCapabilities
+            assert.deepStrictEqual(lsp.triggerInitialize({ experimental }).capabilities.experimental, experimental)
+            const route = lsp.connection.onRequest.getCalls().find((call: sinon.SinonSpyCall) => call.args[0] === 'matlab/referencesWithStatus')
+            assert.ok(route != null)
+            const request = route.args[1]({ target: positionTarget, includeDeclaration: false, includeImports: false })
+            await lsp.triggerShutdown()
+            const runs = [{ role: 'identifier', ownerId: 'e0', spans: [1, 4, 1, 10, 2, 4, 2, 10] }]
+            assert.deepStrictEqual(await request, compact ? { ...result, files: [{ revision, entities, runs }] } : result)
+        })
+    }
+
     for (const [method, params] of [
         ['matlab/definitionWithStatus', { target: positionTarget }],
         ['matlab/referencesWithStatus', { target: positionTarget, includeDeclaration: true, includeImports: false }],

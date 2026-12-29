@@ -10,6 +10,8 @@ production server and MATLAB R2026b. Each build ran four sessions of
 Use the [Serena study](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_reference_tail.md)
 for the session order, client costs, mixed versions and complete results.
 The [results for 538 requests](reference-run-summary.csv) cover the trials below.
+The [378 individual samples](reference-run-trials.csv) cover the
+`collect`, `one`, `packing` and `exceed` trials.
 The [previous study](reference-lookups.md) reduced repeated path lookups.
 
 ## Can we collect occurrences faster?
@@ -139,5 +141,7 @@ python $f --pair new . $m --pair encoding . ../original-collector @big --rounds 
 
 The first two trials used the control driver. The encoding pilots used a
 diagnostic copy with Python collection times and range cache counters.
+In the pilot samples, `hits` and `misses` count only entity range
+lookups because reference sites bypass `_navigation_range`.
 The summary gives the number of requests with a generation 2
 collection where we recorded it. Empty cells indicate no tracing.

@@ -16,7 +16,6 @@ import {
 import DocumentIndexer from './indexing/DocumentIndexer'
 import WorkspaceIndexer from './indexing/WorkspaceIndexer'
 import ClientCapabilitiesManager from './lifecycle/ClientCapabilitiesManager'
-import { encodeReferenceRuns } from './providers/navigation/ReferenceRuns'
 import { MatlabAnalysisProtocolSession } from './lifecycle/MatlabAnalysisProtocol'
 import ConfigurationManager, { ConnectionTiming } from './lifecycle/ConfigurationManager'
 import MatlabLifecycleManager from './lifecycle/MatlabLifecycleManager'
@@ -28,6 +27,7 @@ import FormatSupportProvider from './providers/formatting/FormatSupportProvider'
 import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
+import { encodeReferencesResult } from './providers/navigation/ReferenceRuns'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
 import TypeHierarchyProvider from './providers/navigation/TypeHierarchyProvider'
 import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
@@ -814,8 +814,10 @@ export async function startServer (): Promise<void> {
     })
 
     registerAnalysisRequest('matlab/referencesWithStatus', async (params: unknown, options) => {
+        // Shutdown can reset the session while the provider is resolving references.
+        const { referenceRuns } = analysisProtocol
         const result = await navigationSupportProvider.handleReferencesWithStatusRequest(params, documentManager, options)
-        return analysisProtocol.referenceRuns ? { ...result, files: result.files.map(encodeReferenceRuns) } : result
+        return encodeReferencesResult(result, referenceRuns)
     })
 
     registerAnalysisRequest('matlab/fieldPathUsagesWithStatus', async (params: unknown, options) => {

@@ -1,6 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import type { NavigationFile, ReferenceFile, ReferenceOwnerIssue, ReferenceSite } from './MatlabNavigationProtocol'
+import type { NavigationFile, ReferenceFile, ReferenceOwnerIssue, ReferenceSite, ReferencesResult } from './MatlabNavigationProtocol'
 
 type ReferenceRun = {
     readonly role: ReferenceSite['role']
@@ -9,6 +9,15 @@ type ReferenceRun = {
 
 interface ReferenceRunFile extends NavigationFile {
     readonly runs: ReferenceRun[]
+}
+
+/** Encode only the file groups of a negotiated referencesWithStatus response. */
+export function encodeReferencesResult (
+    result: ReferencesResult,
+    referenceRuns: boolean
+): ReferencesResult | ReferencesResult<ReferenceRunFile> {
+    if (!referenceRuns || !('targetEntityId' in result)) return result
+    return { ...result, files: result.files.map(encodeReferenceRuns) }
 }
 
 /** Preserve site order and start a new run at each change of role or physical owner. */
