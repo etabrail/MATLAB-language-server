@@ -7,9 +7,19 @@ type Identifier = Scope['variableReferences'][number]
 type References = Pick<Scope, 'variableReferences' | 'functionOrUnboundReferences'>
 export type Captures = Map<Scope, References>
 
-// Use the old parse for the exact identifier positions in each unchanged expression.
-// Limit this to assignments without fields, anonymous functions or quoted text.
-const assignment = /^\s*([A-Za-z]\w*)\s*=\s*[\w(),+*/\s-]+;\s*$/
+// A retained line may have several assignments and a trailing comment.
+const assignment = /^\s*([A-Za-z]\w*)\s*=\s*[\w(),+*/\s.[\]:-]+$/
+
+function acceptsLine (text: string, names: Set<string>): boolean {
+    const code = text.split('%', 1)[0].trimEnd()
+    // A bare colon forces indexing even without a parent binding, unlike a range such as 1:2.
+    if (/:\s*[,)]/.test(code)) return false
+    const parts = code.endsWith(';') ? code.slice(0, -1).split(';') : code.split(';')
+    return parts.every(part => {
+        const match = assignment.exec(part)
+        return match != null && !names.has(match[1])
+    })
+}
 
 function position (a: Identifier, b: Identifier): number {
     return a.range[0] === b.range[0] ? a.range[1] - b.range[1] : a.range[0] - b.range[0]
@@ -19,17 +29,17 @@ function rebind (
     scope: Scope, lines: string[], affected: Set<number>, names: Set<string>, bound: Set<string>
 ): References | undefined {
     for (const line of affected) {
-        const match = assignment.exec(lines[line])
-        if (match == null || names.has(match[1])) return
+        if (!acceptsLine(lines[line], names)) return
     }
 
     const variables: Identifier[] = []
     const calls: Scope['functionOrUnboundReferences'] = []
     const pending: Identifier[] = []
     const reads = new Set(bound)
+    // MATLAB stores obj.field under its full name. Only the first component can be captured.
     for (const ref of scope.variableReferences) {
         if (!affected.has(ref.range[0])) variables.push(ref)
-        else if (names.has(ref.name) && !bound.has(ref.name)) pending.push(ref)
+        else if (names.has(ref.components[0].name) && !bound.has(ref.components[0].name)) pending.push(ref)
         else {
             reads.add(ref.name)
             variables.push(ref)
@@ -37,7 +47,7 @@ function rebind (
     }
     for (const ref of scope.functionOrUnboundReferences) {
         if (!affected.has(ref.range[0])) calls.push(ref)
-        else if (bound.has(ref.name)) variables.push({ name: ref.name, range: ref.range, components: ref.components })
+        else if (bound.has(ref.components[0].name)) variables.push({ name: ref.name, range: ref.range, components: ref.components })
         else pending.push(ref)
     }
 
@@ -45,7 +55,7 @@ function rebind (
     for (const { name, range, components } of pending) {
         const arg = /^\s*\(\s*([A-Za-z]\w*)\s*[,)]/.exec(lines[range[0]].slice(range[3]))?.[1]
         const call = { name, range, components }
-        calls.push(arg != null && reads.has(arg) ? { ...call, firstArgIdName: arg } : call)
+        calls.push(components.length === 1 && arg != null && reads.has(arg) ? { ...call, firstArgIdName: arg } : call)
     }
     return { variableReferences: variables.sort(position), functionOrUnboundReferences: calls.sort(position) }
 }

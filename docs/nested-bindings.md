@@ -1,5 +1,7 @@
 # Changing a binding in a nested function
 
+The [follow-up study](binding-expressions.md) covers all 14 deferred edits below.
+
 The [local edit study](local-edits.md) left this case to MATLAB.
 Adding the marked assignment makes `abs(v)` index the parent
 variable. Removing it restores a function or unbound reference.

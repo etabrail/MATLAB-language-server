@@ -1,0 +1,269 @@
+set,case,rhs,edit,base,pilot,components,server
+original,0,abs(v).field,add,defer,match,match,match
+original,0,abs(v).field,remove,defer,match,match,match
+original,1,abs.v,add,defer,wrong,match,match
+original,1,abs.v,remove,defer,wrong,match,match
+original,2,abs(v); z = abs(v),add,defer,match,match,match
+original,2,abs(v); z = abs(v),remove,defer,match,match,match
+original,3,abs(v) % abs,add,defer,match,match,match
+original,3,abs(v) % abs,remove,defer,match,match,match
+original,4,abs([1 v]),add,defer,match,match,match
+original,4,abs([1 v]),remove,defer,match,match,match
+original,5,abs(1:2),add,defer,match,match,match
+original,5,abs(1:2),remove,defer,match,match,match
+original,6,abs(v)\n        z = z + abs(1),add,defer,match,match,match
+original,6,abs(v)\n        z = z + abs(1),remove,defer,match,match,match
+related,7,abs(v),add,match,match,match,match
+related,7,abs(v),remove,match,match,match,match
+related,8,abs([v]),add,defer,match,match,match
+related,8,abs([v]),remove,defer,match,match,match
+related,9,abs([1;v]),add,defer,defer,defer,defer
+related,9,abs([1;v]),remove,defer,defer,defer,defer
+related,10,abs(1:end),add,defer,match,match,match
+related,10,abs(1:end),remove,defer,match,match,match
+related,11,abs(1:v),add,defer,match,match,match
+related,11,abs(1:v),remove,defer,match,match,match
+related,12,abs(v).field(v),add,defer,match,match,match
+related,12,abs(v).field(v),remove,defer,match,match,match
+related,13,abs.v(v),add,defer,wrong,match,match
+related,13,abs.v(v),remove,defer,wrong,match,match
+related,14,abs.v.w,add,defer,wrong,match,match
+related,14,abs.v.w,remove,defer,wrong,match,match
+related,15,abs.v.w(v),add,defer,wrong,match,match
+related,15,abs.v.w(v),remove,defer,wrong,match,match
+related,16,v.abs,add,defer,match,match,match
+related,16,v.abs,remove,defer,match,match,match
+related,17,v.abs(v),add,defer,match,match,match
+related,17,v.abs(v),remove,defer,match,match,match
+related,18,f(abs.v),add,defer,wrong,match,match
+related,18,f(abs.v),remove,defer,wrong,match,match
+related,19,f(abs(v).field),add,defer,match,match,match
+related,19,f(abs(v).field),remove,defer,match,match,match
+related,20,f(v.abs),add,defer,match,match,match
+related,20,f(v.abs),remove,defer,match,match,match
+related,21,abs.v + abs(v),add,defer,wrong,match,match
+related,21,abs.v + abs(v),remove,defer,wrong,match,match
+related,22,abs (v).field + abs.v,add,defer,wrong,match,match
+related,22,abs (v).field + abs.v,remove,defer,wrong,match,match
+related,23,abs.v(1).field,add,defer,wrong,match,match
+related,23,abs.v(1).field,remove,defer,wrong,match,match
+related,24,abs(v).(x),add,defer,match,match,match
+related,24,abs(v).(x),remove,defer,match,match,match
+related,25,abs(v) + f(abs),add,match,match,match,match
+related,25,abs(v) + f(abs),remove,match,match,match,match
+related,26,abs.v; z = f(abs),add,defer,wrong,match,match
+related,26,abs.v; z = f(abs),remove,defer,wrong,match,match
+related,27,abs(v); abs = 3,add,defer,defer,defer,defer
+related,27,abs(v); abs = 3,remove,defer,defer,defer,defer
+related,28,abs(v) % abs = 2;,add,defer,match,match,match
+related,28,abs(v) % abs = 2;,remove,defer,match,match,match
+related,29,abs(v) % z = abs(v),add,defer,match,match,match
+related,29,abs(v) % z = abs(v),remove,defer,match,match,match
+related,30,abs([v 1;2 3]),add,defer,defer,defer,defer
+related,30,abs([v 1;2 3]),remove,defer,defer,defer,defer
+related,31,abs(1:2:end),add,defer,match,match,match
+related,31,abs(1:2:end),remove,defer,match,match,match
+related,32,abs(v).field + v.abs,add,defer,match,match,match
+related,32,abs(v).field + v.abs,remove,defer,match,match,match
+related,33,abs(v).field.field,add,defer,match,match,match
+related,33,abs(v).field.field,remove,defer,match,match,match
+related,34,v + 1 % abs,add,defer,match,match,match
+related,34,v + 1 % abs,remove,defer,match,match,match
+related,35,"abs([v, v])",add,defer,match,match,match
+related,35,"abs([v, v])",remove,defer,match,match,match
+related,36,abs(1:2) + abs([1 v]),add,defer,match,match,match
+related,36,abs(1:2) + abs([1 v]),remove,defer,match,match,match
+related,37,abs(1:2).field,add,defer,match,match,match
+related,37,abs(1:2).field,remove,defer,match,match,match
+related,38,abs.v + abs.w + v.abs,add,defer,wrong,match,match
+related,38,abs.v + abs.w + v.abs,remove,defer,wrong,match,match
+related,39,abs(v)\n        z = f(abs),add,defer,match,match,match
+related,39,abs(v)\n        z = f(abs),remove,defer,match,match,match
+related,40,abs(v); z = z + abs(1) % note,add,defer,match,match,match
+related,40,abs(v); z = z + abs(1) % note,remove,defer,match,match,match
+related,41,abs(v) + v(1).abs,add,defer,match,match,match
+related,41,abs(v) + v(1).abs,remove,defer,match,match,match
+related,42,abs(v).field; z = abs.v,add,defer,wrong,match,match
+related,42,abs(v).field; z = abs.v,remove,defer,wrong,match,match
+related,43,abs(1) + v.val,add,defer,match,match,match
+related,43,abs(1) + v.val,remove,defer,match,match,match
+related,44,abs(v).field + foo.x(v),add,defer,wrong,match,match
+related,44,abs(v).field + foo.x(v),remove,defer,wrong,match,match
+related,45,abs([1 v]).field; z = z + abs(1:2),add,defer,match,match,match
+related,45,abs([1 v]).field; z = z + abs(1:2),remove,defer,match,match,match
+related,46,abs.v + f(abs.v),add,defer,wrong,match,match
+related,46,abs.v + f(abs.v),remove,defer,wrong,match,match
+related,47,abs(v).field + abs.v + f(abs),add,defer,wrong,match,match
+related,47,abs(v).field + abs.v + f(abs),remove,defer,wrong,match,match
+related,48,abs(1); z = @abs,add,defer,defer,defer,defer
+related,48,abs(1); z = @abs,remove,defer,defer,defer,defer
+related,49,abs(v); z = 'abs',add,defer,defer,defer,defer
+related,49,abs(v); z = 'abs',remove,defer,defer,defer,defer
+related,50,abs(v); z = @(abs) abs(1),add,defer,defer,defer,defer
+related,50,abs(v); z = @(abs) abs(1),remove,defer,defer,defer,defer
+related,51,abs(v); z = abs.v + 2.0,add,defer,wrong,match,match
+related,51,abs(v); z = abs.v + 2.0,remove,defer,wrong,match,match
+related,52,abs(v); z = (v + abs(1)),add,defer,match,match,match
+related,52,abs(v); z = (v + abs(1)),remove,defer,match,match,match
+related,53,abs(2); z = abs(v)\n        z = abs(v),add,defer,match,match,match
+related,53,abs(2); z = abs(v)\n        z = abs(v),remove,defer,match,match,match
+related,54,abs(v) % retained\n        z = abs(1),add,defer,match,match,match
+related,54,abs(v) % retained\n        z = abs(1),remove,defer,match,match,match
+related,55,abs.v; z = v.abs,add,defer,wrong,match,match
+related,55,abs.v; z = v.abs,remove,defer,wrong,match,match
+related,56,"g(abs.v,abs(v))",add,defer,wrong,match,match
+related,56,"g(abs.v,abs(v))",remove,defer,wrong,match,match
+related,57,abs(v).field(1) + f(abs.field),add,defer,wrong,match,match
+related,57,abs(v).field(1) + f(abs.field),remove,defer,wrong,match,match
+related,58,abs(v).field + abs.v.w(1),add,defer,wrong,match,match
+related,58,abs(v).field + abs.v.w(1),remove,defer,wrong,match,match
+related,59,abs(v); z = x.v,add,defer,match,match,match
+related,59,abs(v); z = x.v,remove,defer,match,match,match
+related,60,abs{v},add,defer,defer,defer,defer
+related,60,abs{v},remove,defer,defer,defer,defer
+related,61,"abs([v, 2],:)",add,defer,match,match,defer
+related,61,"abs([v, 2],:)",remove,defer,wrong,wrong,defer
+related,62,abs(v); z = pro.abs(v),add,defer,wrong,match,match
+related,62,abs(v); z = pro.abs(v),remove,defer,wrong,match,match
+related,63,abs().field,add,defer,match,match,match
+related,63,abs().field,remove,defer,match,match,match
+related,64,abs (v) . field,add,defer,match,match,match
+related,64,abs (v) . field,remove,defer,match,match,match
+related,65,abs . v,add,defer,wrong,match,match
+related,65,abs . v,remove,defer,wrong,match,match
+related,66,abs.v + v,add,defer,wrong,match,match
+related,66,abs.v + v,remove,defer,wrong,match,match
+related,67,f(v).abs,add,defer,match,match,match
+related,67,f(v).abs,remove,defer,match,match,match
+related,68,abs(v).field(k),add,defer,match,match,match
+related,68,abs(v).field(k),remove,defer,match,match,match
+related,69,abs.v.w; z = abs.v.w(v),add,defer,wrong,match,match
+related,69,abs.v.w; z = abs.v.w(v),remove,defer,wrong,match,match
+extended,0,abs(:),add,defer,match,match,defer
+extended,0,abs(:),remove,defer,wrong,wrong,defer
+extended,1,"abs(v,:)",add,defer,match,match,defer
+extended,1,"abs(v,:)",remove,defer,wrong,wrong,defer
+extended,2,"abs(:,v)",add,defer,match,match,defer
+extended,2,"abs(:,v)",remove,defer,wrong,wrong,defer
+extended,3,abs(1:end),add,defer,match,match,match
+extended,3,abs(1:end),remove,defer,match,match,match
+extended,4,abs(v:end),add,defer,match,match,match
+extended,4,abs(v:end),remove,defer,match,match,match
+extended,5,abs(1:2:5),add,defer,match,match,match
+extended,5,abs(1:2:5),remove,defer,match,match,match
+extended,6,abs(1:v),add,defer,match,match,match
+extended,6,abs(1:v),remove,defer,match,match,match
+extended,7,abs(v:2:v),add,defer,match,match,match
+extended,7,abs(v:2:v),remove,defer,match,match,match
+extended,8,"abs(1,2:3)",add,defer,match,match,match
+extended,8,"abs(1,2:3)",remove,defer,match,match,match
+extended,9,"abs(1, 2:end)",add,defer,match,match,match
+extended,9,"abs(1, 2:end)",remove,defer,match,match,match
+extended,10,"abs(:, :) + abs(v)",add,defer,match,match,defer
+extended,10,"abs(:, :) + abs(v)",remove,defer,wrong,wrong,defer
+extended,11,abs(1:2) + abs(v),add,defer,match,match,match
+extended,11,abs(1:2) + abs(v),remove,defer,match,match,match
+extended,12,"abs(:,v) + f(abs)",add,defer,match,match,defer
+extended,12,"abs(:,v) + f(abs)",remove,defer,wrong,wrong,defer
+extended,13,"abs(v,1:2)",add,defer,match,match,match
+extended,13,"abs(v,1:2)",remove,defer,match,match,match
+extended,14,abs([v 1]),add,defer,match,match,match
+extended,14,abs([v 1]),remove,defer,match,match,match
+extended,15,abs([1 v]) + abs.v,add,defer,wrong,match,match
+extended,15,abs([1 v]) + abs.v,remove,defer,wrong,match,match
+extended,16,abs(1:v).field,add,defer,match,match,match
+extended,16,abs(1:v).field,remove,defer,match,match,match
+extended,17,abs.v(v) + abs(v),add,defer,wrong,match,match
+extended,17,abs.v(v) + abs(v),remove,defer,wrong,match,match
+extended,18,abs.v(v); z = foo(v),add,defer,wrong,match,match
+extended,18,abs.v(v); z = foo(v),remove,defer,wrong,match,match
+extended,19,abs(1:2); z = abs(:),add,defer,match,match,defer
+extended,19,abs(1:2); z = abs(:),remove,defer,wrong,wrong,defer
+extended,20,"abs([v 1], v)",add,defer,match,match,match
+extended,20,"abs([v 1], v)",remove,defer,match,match,match
+extended,21,"abs(v) + abs(:, v)",add,defer,match,match,defer
+extended,21,"abs(v) + abs(:, v)",remove,defer,wrong,wrong,defer
+extended,22,v.abs(1) + abs(v),add,defer,match,match,match
+extended,22,v.abs(1) + abs(v),remove,defer,match,match,match
+extended,23,abs(v).field(v) + abs.v(v),add,defer,wrong,match,match
+extended,23,abs(v).field(v) + abs.v(v),remove,defer,wrong,match,match
+extended,24,"abs(1), abs(v)",add,match,match,match,match
+extended,24,"abs(1), abs(v)",remove,match,match,match,match
+extended,25,abs(v); z = foo.v(v),add,defer,wrong,match,match
+extended,25,abs(v); z = foo.v(v),remove,defer,wrong,match,match
+extended,26,abs(1); abs(v) = 2,add,defer,defer,defer,defer
+extended,26,abs(1); abs(v) = 2,remove,defer,defer,defer,defer
+extended,27,abs(v); v.abs = x,add,defer,defer,defer,defer
+extended,27,abs(v); v.abs = x,remove,defer,defer,defer,defer
+extended,28,abs(v); abs.v = x,add,defer,defer,defer,defer
+extended,28,abs(v); abs.v = x,remove,defer,defer,defer,defer
+extended,29,"abs([v,1;2,3])",add,defer,defer,defer,defer
+extended,29,"abs([v,1;2,3])",remove,defer,defer,defer,defer
+extended,30,abs(v) % abs.v,add,defer,match,match,match
+extended,30,abs(v) % abs.v,remove,defer,match,match,match
+extended,31,abs.v + abs(v) % abs,add,defer,wrong,match,match
+extended,31,abs.v + abs(v) % abs,remove,defer,wrong,match,match
+extended,32,abs(1:2:3) + abs(end),add,defer,match,match,match
+extended,32,abs(1:2:3) + abs(end),remove,defer,match,match,match
+extended,33,abs(1:2) + f(abs.v),add,defer,wrong,match,match
+extended,33,abs(1:2) + f(abs.v),remove,defer,wrong,match,match
+extended,34,abs(1:2) + f(abs),add,defer,match,match,match
+extended,34,abs(1:2) + f(abs),remove,defer,match,match,match
+extended,35,abs(v) + f(v(1)),add,match,match,match,match
+extended,35,abs(v) + f(v(1)),remove,match,match,match,match
+extended,36,abs( v ).field( w ),add,defer,match,match,match
+extended,36,abs( v ).field( w ),remove,defer,match,match,match
+extended,37,abs(1).field + f( v ),add,defer,match,match,match
+extended,37,abs(1).field + f( v ),remove,defer,match,match,match
+extended,38,abs([1 v]); z = abs.v,add,defer,wrong,match,match
+extended,38,abs([1 v]); z = abs.v,remove,defer,wrong,match,match
+extended,39,abs(1:2); z = z + abs(v),add,defer,match,match,match
+extended,39,abs(1:2); z = z + abs(v),remove,defer,match,match,match
+extended,40,abs( [1 v] ); z = z + abs(1:2),add,defer,match,match,match
+extended,40,abs( [1 v] ); z = z + abs(1:2),remove,defer,match,match,match
+extended,41,abs.v + v.abs(v),add,defer,wrong,match,match
+extended,41,abs.v + v.abs(v),remove,defer,wrong,match,match
+extended,42,abs(v).field + v.abs(v),add,defer,match,match,match
+extended,42,abs(v).field + v.abs(v),remove,defer,match,match,match
+extended,43,abs(v) + v(1).abs(1),add,defer,match,match,match
+extended,43,abs(v) + v(1).abs(1),remove,defer,match,match,match
+extended,44,abs(v) + sin(v(1).a),add,defer,match,match,match
+extended,44,abs(v) + sin(v(1).a),remove,defer,match,match,match
+extended,45,sin(abs.v(1)),add,defer,wrong,match,match
+extended,45,sin(abs.v(1)),remove,defer,wrong,match,match
+extended,46,abs(v) + v(1).x(v),add,defer,match,match,match
+extended,46,abs(v) + v(1).x(v),remove,defer,match,match,match
+extended,47,abs(v); z = v.abs(v),add,defer,match,match,match
+extended,47,abs(v); z = v.abs(v),remove,defer,match,match,match
+extended,48,abs(v).abs,add,defer,match,match,match
+extended,48,abs(v).abs,remove,defer,match,match,match
+extended,49,abs(v) + abs(1:2:5),add,defer,match,match,match
+extended,49,abs(v) + abs(1:2:5),remove,defer,match,match,match
+extended,50,abs(v) + f(abs.v),add,defer,wrong,match,match
+extended,50,abs(v) + f(abs.v),remove,defer,wrong,match,match
+extended,51,abs(-1:1),add,defer,match,match,match
+extended,51,abs(-1:1),remove,defer,match,match,match
+extended,52,"abs(v) + x(1,:)",add,defer,match,match,defer
+extended,52,"abs(v) + x(1,:)",remove,defer,match,match,defer
+extended,53,abs(v); z = foo(x).abs(v),add,defer,match,match,match
+extended,53,abs(v); z = foo(x).abs(v),remove,defer,match,match,match
+extended,54,abs(1:2) + data.abs,add,defer,match,match,match
+extended,54,abs(1:2) + data.abs,remove,defer,match,match,match
+extended,55,abs(v) % 'literal',add,defer,match,match,match
+extended,55,abs(v) % 'literal',remove,defer,match,match,match
+extended,56,"abs(v) + besselj(1, v)",add,match,match,match,match
+extended,56,"abs(v) + besselj(1, v)",remove,match,match,match,match
+extended,57,abs([1 end]),add,defer,match,match,match
+extended,57,abs([1 end]),remove,defer,match,match,match
+extended,58,abs(v) + prod(abs.v),add,defer,wrong,match,match
+extended,58,abs(v) + prod(abs.v),remove,defer,wrong,match,match
+extended,59,"abs(1, :)",add,defer,match,match,defer
+extended,59,"abs(1, :)",remove,defer,wrong,wrong,defer
+extended,60,abs(v) + v + abs.v,add,defer,wrong,match,match
+extended,60,abs(v) + v + abs.v,remove,defer,wrong,match,match
+extended,61,abs(v) + abs([1;v]),add,defer,defer,defer,defer
+extended,61,abs(v) + abs([1;v]),remove,defer,defer,defer,defer
+extended,62,abs(1:2) + x(1:2),add,defer,match,match,match
+extended,62,abs(1:2) + x(1:2),remove,defer,match,match,match
+extended,63,abs(v); z = foo.v(v) + f(abs),add,defer,wrong,match,match
+extended,63,abs(v); z = foo.v(v) + f(abs),remove,defer,wrong,match,match

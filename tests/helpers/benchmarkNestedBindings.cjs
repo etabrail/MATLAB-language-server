@@ -15,6 +15,14 @@ function source (expression, bound, count = 0) {
 }
 
 const cases = [
+    ['result_field', 'abs(v).field'],
+    ['dotted', 'abs.v'],
+    ['same_line', 'abs(v); z = abs(v)'],
+    ['comment', 'abs(v) % abs'],
+    ['row_vector', 'abs([1 v])'],
+    ['range', 'abs(1:2)'],
+    ['two_lines', 'abs(v)\n        z = z + abs(1)'],
+    ['bare_colon', 'abs(:)'],
     ['direct', 'abs(v)'],
     ['large', 'abs(v)', 500],
     ['many', Array(32).fill('abs(v)').join(' + ')],

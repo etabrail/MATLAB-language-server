@@ -187,11 +187,19 @@ const expressions = [
     'abs(v)+2e+3', 'f(abs(1)) + abs(v)', 'abs(v) + 2*abs((v))', 'abs(v) + f((x))',
     'abs(v) + g(x, abs)', 'abs(v) + f(x+1)', 'abs(v) + f(abs)', 'abs(v) + abs(end)',
     'abs((v), x)', 'abs(foo(v))', 'abs ( foo )', 'abs(v,v(1))',
-    'abs(v) + i'
+    'abs(v) + i',
+    'abs(v).field', 'abs.v', 'abs(v); z = abs(v)', 'abs(v) % abs',
+    'abs([1 v])', 'abs(1:2)', 'abs(v)\n        z = z + abs(1)',
+    'abs.v(v)', 'abs.v.w(v)', 'v.abs', 'abs(v).abs', 'abs(v) + v.abs(v)',
+    'abs . v', 'abs.v + f(abs.v)', 'f(abs(v).field)', 'abs.v; z = f(abs)',
+    'abs(v) + foo.x(v)', 'abs(v) % abs = 2;', 'abs([1 v]).field; z = z + abs(1:2)',
+    'abs(1:2:end)', 'abs(v:2:v)', 'abs(1:v)', 'abs([v, v])', 'abs([v])',
+    'abs(v); z = z + abs(1) % note', 'abs(v) % retained\n        z = abs(1)'
 ]
 const unsupported = [
-    'abs(v).field', 'abs.v', 'abs(v); z = abs(v)', 'abs(v) % abs',
-    'abs([1 v])', 'abs(1:2)', 'abs(v)\n        z = z + abs(1)'
+    'abs(:)', 'abs(v,:)', 'abs(:,v) + f(abs)', 'abs(1:2); z = abs(:)',
+    'abs([1;v])', 'abs(v); abs = x', 'abs(v); abs.v = x', 'abs(v); z = @abs',
+    'abs(v); z = @(abs) abs(1)', 'abs(v); z = "abs"'
 ]
 
 for (const expression of expressions) {
@@ -221,7 +229,7 @@ const originalControl = changing.replace('HERE', 'y = abs(x);')
 const shadow = changing.replace('HERE', 'abs = x + 1;\n    y = y - abs;')
 sequences.push([originalControl, shadow, originalControl, shadow, changing.replace('HERE', 'y = sin(y);')])
 
-// The field, array and compound expressions outside the accepted grammar still go to MATLAB.
+// A bare colon implies indexing on both sides. Other excluded forms include writes and handles.
 const deferred = unsupported.map(rhs => [unbound, bound].map(text => text.replace('abs(v)', rhs)))
 const versions = [...sequences.flat(), ...deferred.flat()]
 

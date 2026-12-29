@@ -254,6 +254,30 @@ describe('DocumentIndexer', () => {
         assert.deepStrictEqual(raw, saved)
     })
 
+    it('rebinds the root of a dotted read and keeps the field of an unrelated variable', () => {
+        const raw = nestedParse()
+        raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
+        const child = raw.globalScope.functionScopes[0].nestedScopes[0]
+        const text = source.replace('disp(v);', 'z = t.v; z = v.t; % t')
+        child.functionOrUnboundReferences.push({
+            name: 't.v', range: [3, 4, 3, 7],
+            components: [{ name: 't', range: [3, 4, 3, 5] }, { name: 'v', range: [3, 6, 3, 7] }]
+        })
+        child.variableReferences.push({
+            name: 'v.t', range: [3, 13, 3, 16],
+            components: [{ name: 'v', range: [3, 13, 3, 14] }, { name: 't', range: [3, 15, 3, 16] }]
+        })
+        const saved = structuredClone(raw)
+        const bound = text.replace('function f1', 't = 1;\nfunction f1')
+        const updated = updateFunctionParse(raw, text, bound)
+        assert.ok(updated)
+        const inner = updated.globalScope.functionScopes[0].nestedScopes[0]
+        assert.deepStrictEqual(inner.variableReferences.map(r => r.name), ['t.v', 'v.t'])
+        assert.deepStrictEqual(inner.variableReferences[0].components[1].range, [4, 6, 4, 7])
+        assert.deepStrictEqual(updateFunctionParse(updated, bound, text), saved)
+        assert.deepStrictEqual(raw, saved)
+    })
+
     it('leaves retained uses in the same scope or nested command statements to MATLAB', () => {
         const raw = nestedParse()
         raw.sections.push({ name: 'Section1', range: [0, 0, 6, 0], isExplicit: false })
