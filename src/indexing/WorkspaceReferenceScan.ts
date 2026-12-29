@@ -1514,7 +1514,25 @@ export async function verifyAndScanEntries (
             requests.push({ identifier: expression, contextFileUri: candidate.uri })
         }
     }
-    const batch = await deps.pathResolver.resolvePathsBatch?.(requests)
+    const batch = await deps.pathResolver.resolvePathsBatch?.(requests, width => {
+        // Limit speculative path checks to indexed siblings named in the same caller scope.
+        const { identifier, contextFileUri } = requests[0]
+        if (target.kind !== 'public_function' || target.qualifiedName !== identifier) return []
+        const caller = tryGetNormalizedFsPath(contextFileUri)
+        if (caller == null) return []
+        const candidate = allCandidates.find(item => !item.directSameFileMatch && item.resolveExpressions.length > 0)
+        const file = preparedByKey.get(canonicalFileKey(caller))
+        const context = file?.ownedScopes.find(ctx => ctx.scopeKey === candidate?.scopeKey)
+        if (context == null) return []
+        const names = [...context.scope.functionOrUnboundReferences.keys()]
+        const index = names.indexOf(identifier)
+        if (index < 0) return []
+        const first = Math.floor(index / width) * width
+        const folder = path.dirname(caller)
+        return names.slice(first, first + width).filter(name =>
+            preparedByKey.has(canonicalFileKey(path.join(folder, name + '.m')))
+        )
+    })
 
     // Resolve each call in its own scope, but inspect each resulting path once per scan.
     const privateTargets = new Map<string, string | null>()

@@ -31,6 +31,7 @@ export type PathResolutionResult =
 class PathResolver {
     private static readonly maxPathsAcrossEdits = 1024
     private static readonly localGroupSize = 64
+    private static readonly referenceGroupSize = 32
     private cacheEpoch = 0
     private readonly diskPaths = new Map<string, PathResolutionResult>()
     private readonly revisionCache = new Map<string, PathResolutionResult>()
@@ -195,7 +196,8 @@ class PathResolver {
             readonly identifier: string
             readonly contextFileUri: string
             readonly scopeKey?: string
-        }>
+        }>,
+        relatedNames?: (width: number) => readonly string[]
     ): Promise<PathResolutionResult[]> {
         if (requests.length === 0) {
             return []
@@ -223,7 +225,8 @@ class PathResolver {
         for (let i = 0; i < requests.length; i++) {
             const req = requests[i]
             const canonicalContextKey = req.contextFileUri.length > 0 ? canonicalFileKey(req.contextFileUri) : ''
-            const cacheKey = `${pathEpoch}|${canonicalContextKey}|${req.scopeKey ?? ''}|${req.identifier}`
+            const prefix = `${pathEpoch}|${canonicalContextKey}|${req.scopeKey ?? ''}|`
+            const cacheKey = prefix + req.identifier
             const cached = this.lookup(cacheKey)
             if (cached != null) {
                 results[i] = cached
@@ -238,6 +241,16 @@ class PathResolver {
                     ? (tryGetNormalizedFsPath(req.contextFileUri) ?? '')
                     : ''
                 pendingPayloads.push({ cacheKey, name: req.identifier, contextFile })
+                // A single cold reference can share the MATLAB call with other names from its caller.
+                if (requests.length === 1 && process.platform === 'win32' && this.session?.isLocalSession === true &&
+                    relatedNames != null && this.diskPaths.size + PathResolver.referenceGroupSize <= PathResolver.maxPathsAcrossEdits) {
+                    for (const name of relatedNames(PathResolver.referenceGroupSize)) {
+                        const key = prefix + name
+                        if (name !== req.identifier && this.lookup(key) == null) {
+                            pendingPayloads.push({ cacheKey: key, name, contextFile })
+                        }
+                    }
+                }
             }
         }
 
@@ -310,9 +323,10 @@ class PathResolver {
             for (let j = 0; j < pendingPayloads.length; j++) {
                 const { cacheKey } = pendingPayloads[j]
                 const res = batchResults[j] ?? { status: 'error', message: 'Missing batch resolution result.' }
-                this.remember(cacheKey, res, snapshotEpoch)
-                const indices = pendingKeyToIndices.get(cacheKey) ?? []
-                for (const idx of indices) {
+                const indices = pendingKeyToIndices.get(cacheKey)
+                // Only requested results own output slots. Retain successful extra paths only.
+                if (indices != null || res.status === 'resolved') this.remember(cacheKey, res, snapshotEpoch)
+                for (const idx of indices ?? []) {
                     results[idx] = res
                 }
             }

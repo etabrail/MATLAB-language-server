@@ -99,6 +99,39 @@ describe('PathResolver', () => {
             assert.deepStrictEqual(await resolver.resolvePathsBatch(requests), [found, missing, found, found])
         })
 
+        it('reuses only successful related lookups in the same context and path epoch', async () => {
+            const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
+            const caller = 'file:///C:/repo/run.m'
+            const gain = 'C:\\repo\\gain.m'
+            const scale = 'C:\\repo\\scale.m'
+            const elsewhere = 'C:\\other\\scale.m'
+            const lookup = (identifier: string, contextFileUri = caller) => ({ identifier, contextFileUri })
+            const batch = (paths: string[], errors = paths.map(() => '')) => ({
+                result: [JSON.stringify({ paths, errors })]
+            })
+            mockMvm.feval.onFirstCall().resolves(batch([gain, scale, '', ''], ['', '', 'unavailable', '']))
+            mockMvm.feval.onSecondCall().resolves(batch([elsewhere, gain, gain]))
+            mockMvm.feval.onThirdCall().resolves(batch([elsewhere]))
+
+            const found = await resolver.resolvePathsBatch([lookup('gain')], () => ['gain', 'scale', 'failed', 'missing'])
+            assert.strictEqual(found.length, 1)
+            assert.strictEqual(found[0].status, 'resolved')
+            assert.strictEqual(found[0].fsPath, gain)
+            resolver.invalidateCache('buffer')
+            const [same, other, retried, appeared] = await resolver.resolvePathsBatch([
+                lookup('scale'), lookup('scale', 'file:///C:/other/run.m'), lookup('failed'), lookup('missing')
+            ])
+            assert.strictEqual(same.status, 'resolved')
+            assert.strictEqual(same.fsPath, scale)
+            assert.strictEqual(other.status, 'resolved')
+            assert.strictEqual(other.fsPath, elsewhere)
+            assert.deepStrictEqual(retried, found[0])
+            assert.deepStrictEqual(appeared, found[0])
+
+            resolver.invalidateCache()
+            assert.deepStrictEqual(await resolver.resolvePathsBatch([lookup('scale')]), [other])
+        })
+
         it('reuses confirmed neighbors only in the original context and scope until a path change', async () => {
             const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
             const caller = 'file:///C:/repo/trial.m'

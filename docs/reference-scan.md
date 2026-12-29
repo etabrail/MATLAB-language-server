@@ -13,6 +13,10 @@ to 15.631 ms** (55 of 72). The
 [paired study](https://github.com/etabrail/serena/blob/main/docs/03-special-guides/matlab_repeat_searches.md)
 includes the controls, full live samples and client changes.
 
+The [single-caller study](sparse-references.md) measures how
+checking other names in the same scope affects first-visit p95
+and the slowest request.
+
 ## Separate the server costs
 
 The [individual requests](reference-scan-trials.csv) hold Serena at
