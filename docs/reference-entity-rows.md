@@ -7,6 +7,26 @@ formats. The [protocol](matlab-analysis-protocol.md#matlabreferenceswithstatus)
 defines the two optional flags. Existing v56 clients keep their negotiated
 format.
 
+## Production bundles with MATLAB R2026b
+
+The final pair used server `60998c4` and Serena `3de3fe5b`. The controls
+used server `9983ce3` and Serena `bb10a5aa`. Across four launch pairs
+with 128 callers, median repeat time fell **13.3%**. The pair won 259
+of 288 repeats. Live first visits fell 8.7%. The indexed one-caller
+control saw a 0.094 ms increase for first visits and little change
+on repeats.
+
+| Live requests | Baseline median / p95 (ms) | Updated median / p95 (ms) |
+| --- | ---: | ---: |
+| 128 first visits | 19.513 / 27.524 | 17.819 / 25.591 |
+| 288 repeats | 12.252 / 15.191 | 10.628 / 12.926 |
+
+The [results and reproduction steps](https://github.com/etabrail/serena/blob/perf/paired-queries-1229/docs/03-special-guides/matlab_reference_rows.md)
+include raw requests, launch order and the dense control. All four
+client and server combinations returned the same results on an
+eight-name compatibility run. Five additional tests passed with live
+MATLAB.
+
 ## What we tried
 
 The [previous study](physical-owners.md) reduced the cost of finding a
