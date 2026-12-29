@@ -68,6 +68,58 @@ describe('PathResolver', () => {
             finish()
             assert.deepStrictEqual(await resolver.resolvePath('failure', caller), { status: 'error', message: 'Path lookup failed' })
         })
+
+        it('reuses confirmed neighbors only in the original context and scope until a path change', async () => {
+            const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
+            const caller = 'file:///C:/repo/trial.m'
+            const first = 'C:\\repo\\scale.m'
+            const second = 'C:\\repo\\offset.m'
+            let finish!: () => void
+            const regular = new Promise<void>(resolve => { finish = resolve })
+            mockMvm.feval.callsFake(async (_handler: string, _outputs: number, [name, , id]: string[]) => {
+                if (name !== 'scale') return { result: [''] }
+                connect('\\\\.\\pipe\\matlabls-index-' + id).end(JSON.stringify([first, second]))
+                await regular
+                return { result: [first] }
+            })
+
+            const found = await resolver.resolvePath('scale', caller, 'inner')
+            finish()
+            assert.strictEqual(found.status, 'resolved')
+            assert.strictEqual(found.fsPath, first)
+            resolver.invalidateCache('buffer')
+            const [neighbor] = await resolver.resolvePathsBatch([
+                { identifier: 'offset', contextFileUri: caller, scopeKey: 'inner' }
+            ])
+            assert.strictEqual(neighbor.status, 'resolved')
+            assert.strictEqual(neighbor.fsPath, second)
+            assert.deepStrictEqual(await resolver.resolvePath('offset', caller, 'inner'), neighbor)
+            assert.strictEqual(mockMvm.feval.callCount, 1)
+            assert.strictEqual((await resolver.resolvePath('offset', caller, 'outer')).status, 'not_found')
+            assert.strictEqual((await resolver.resolvePath('offset', 'file:///C:/other.m', 'inner')).status, 'not_found')
+            resolver.invalidateCache()
+            assert.strictEqual((await resolver.resolvePath('offset', caller, 'inner')).status, 'not_found')
+        })
+
+        it('discards neighbors from a lookup overtaken by a path change', async () => {
+            const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
+            const caller = 'file:///C:/repo/trial.m'
+            let finish!: () => void
+            const regular = new Promise<void>(resolve => { finish = resolve })
+            mockMvm.feval.callsFake(async (_handler: string, _outputs: number, [name, , id]: string[]) => {
+                if (name === 'offset') return { result: ['C:\\new\\offset.m'] }
+                resolver.invalidateCache()
+                connect('\\\\.\\pipe\\matlabls-index-' + id).end(JSON.stringify(['C:\\old\\scale.m', 'C:\\old\\offset.m']))
+                await regular
+                return { result: ['C:\\old\\scale.m'] }
+            })
+
+            await resolver.resolvePath('scale', caller)
+            finish()
+            const current = await resolver.resolvePath('offset', caller)
+            assert.strictEqual(current.status, 'resolved')
+            assert.strictEqual(current.fsPath, 'C:\\new\\offset.m')
+        })
     }
 
     it('caches resolved and not_found results keyed by epoch, canonical context, scope, and expression', async () => {

@@ -1,5 +1,7 @@
 # First lookup of a MATLAB function
 
+See [consecutive lookups](lookup-stream.md) for the single-worker timing study.
+
 The [previous study](https://github.com/etabrail/serena/blob/1b317fae/docs/03-special-guides/matlab_path_edits.md)
 left a median of 103.632 ms
 for a new function name. With the same 27-file workload, server

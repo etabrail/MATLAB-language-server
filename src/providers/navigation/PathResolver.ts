@@ -1,5 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import { basename } from 'node:path'
 import MVM from '../../mvm/impl/MVM'
 import withLocalReply from '../../mvm/LocalReply'
 import type MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -29,6 +30,7 @@ export type PathResolutionResult =
  */
 class PathResolver {
     private static readonly maxPathsAcrossEdits = 1024
+    private static readonly localGroupSize = 64
     private cacheEpoch = 0
     private readonly diskPaths = new Map<string, PathResolutionResult>()
     private readonly revisionCache = new Map<string, PathResolutionResult>()
@@ -67,6 +69,16 @@ class PathResolver {
         }
     }
 
+    private resolvedFile (path: string): PathResolutionResult {
+        const fsPath = normalizeFileSystemPath(path)
+        return {
+            status: 'resolved',
+            uri: toCanonicalFileUri(fsPath),
+            canonicalKey: canonicalFileKey(fsPath),
+            fsPath
+        }
+    }
+
     getCacheEpoch (): number {
         return this.cacheEpoch
     }
@@ -101,7 +113,8 @@ class PathResolver {
 
         const snapshotEpoch = this.cacheEpoch
         const canonicalContextKey = contextFileUri.length > 0 ? canonicalFileKey(contextFileUri) : ''
-        const cacheKey = `${pathEpoch}|${canonicalContextKey}|${scopeKey}|${identifier}`
+        const keyPrefix = `${pathEpoch}|${canonicalContextKey}|${scopeKey}|`
+        const cacheKey = keyPrefix + identifier
 
         const cached = this.lookup(cacheKey)
         if (cached != null) {
@@ -119,12 +132,17 @@ class PathResolver {
                     return { status: 'error', message: syncErr.message }
                 }
                 const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> => {
-                    const args = [identifier, contextFile]
-                    if (replyId != null) args.push(replyId)
+                    const args: unknown[] = [identifier, contextFile]
+                    if (replyId != null) {
+                        args.push(replyId)
+                        if (this.diskPaths.size + PathResolver.localGroupSize <= PathResolver.maxPathsAcrossEdits) {
+                            args.push(PathResolver.localGroupSize)
+                        }
+                    }
                     return await this.mvm.feval('matlabls.handlers.navigation.resolveNameToPath', 1, args)
                 }
                 const response = process.platform === 'win32' && this.session?.isLocalSession === true
-                    ? await withLocalReply(request, value => ({ result: [value] }))
+                    ? await withLocalReply(request, value => ({ result: Array.isArray(value) ? value : [value] }))
                     : await request()
                 const postSyncErr = this.pathSynchronizer?.getLastPathSyncError?.()
                 if (postSyncErr != null) {
@@ -145,13 +163,11 @@ class PathResolver {
                     return { status: 'not_found' }
                 }
 
-                const normalizedFsPath = normalizeFileSystemPath(resolvedFsPath)
-                return {
-                    status: 'resolved',
-                    uri: toCanonicalFileUri(normalizedFsPath),
-                    canonicalKey: canonicalFileKey(normalizedFsPath),
-                    fsPath: normalizedFsPath
+                // The local reply can include other exact paths confirmed by MATLAB in the same directory.
+                for (const neighbor of response.result.slice(1) as string[]) {
+                    this.remember(keyPrefix + basename(neighbor, '.m'), this.resolvedFile(neighbor), snapshotEpoch)
                 }
+                return this.resolvedFile(resolvedFsPath)
             } catch (err) {
                 const message = String(err)
                 Logger.error('Error caught while resolving paths:')
@@ -276,13 +292,7 @@ class PathResolver {
                         if (typeof resolvedFsPath !== 'string' || resolvedFsPath.length === 0) {
                             return { status: 'not_found' }
                         }
-                        const normalizedFsPath = normalizeFileSystemPath(resolvedFsPath)
-                        return {
-                            status: 'resolved',
-                            uri: toCanonicalFileUri(normalizedFsPath),
-                            canonicalKey: canonicalFileKey(normalizedFsPath),
-                            fsPath: normalizedFsPath
-                        }
+                        return this.resolvedFile(resolvedFsPath)
                     })
                 } catch (err) {
                     const message = String(err)

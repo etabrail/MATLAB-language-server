@@ -1,4 +1,4 @@
-function resolvedPath = resolveNameToPath(name, contextFile, replyId)
+function resolvedPath = resolveNameToPath(name, contextFile, replyId, groupSize)
     % RESOLVENAMETOPATH Resolves a name (e.g. "plot") to the respective file path which
     % corresponds to the definition of that name.
     %
@@ -7,7 +7,7 @@ function resolvedPath = resolveNameToPath(name, contextFile, replyId)
 
     % Copyright 2025 - 2026 The MathWorks, Inc.
 
-    resolvedPath = resolvePath(name, contextFile);
+    [resolvedPath, currentFile] = resolvePath(name, contextFile);
 
     % If the name is not found and a contextFile was provided, try CDing to
     % the context file's package-root directory and searching again.
@@ -20,12 +20,16 @@ function resolvedPath = resolveNameToPath(name, contextFile, replyId)
             clear cleanupObj;
         end
     end
-    if nargin == 3
+    if nargin == 4 && currentFile
+        neighbors = matlabls.handlers.navigation.verifiedNeighbors(name, double(groupSize));
+        matlabls.utils.sendLocalReply(replyId, [{resolvedPath}, neighbors]);
+    elseif nargin >= 3
         matlabls.utils.sendLocalReply(replyId, resolvedPath);
     end
 end
 
-function resolvedPath = resolvePath (name, contextFile)
+function [resolvedPath, currentFile] = resolvePath (name, contextFile)
+    currentFile = false;
     if isMATLABReleaseOlderThan('R2023b')
         % For usage in R2023a and earlier
         [isFound, resolvedPath] = matlabls.internal.resolvePath(name, contextFile);
@@ -44,6 +48,7 @@ function resolvedPath = resolvePath (name, contextFile)
             candidate = builtin('which', char(name));
             if strcmp(candidate, [pwd filesep char(name) '.m'])
                 resolvedPath = candidate;
+                currentFile = true;
                 return;
             end
         end

@@ -11,6 +11,40 @@ classdef tResolveNameToPath < matlab.unittest.TestCase
     end
 
     methods (Test)
+        function testVerifiedNeighbors(testCase)
+            testCase.applyFixture(matlab.unittest.fixtures.WorkingFolderFixture);
+            for k = 1:130
+                id = sprintf('trial%03d', k);
+                f = fopen([id '.m'], 'w');
+                fprintf(f, 'function y = %s(x)\ny = 2*x;\nend\n', id);
+                fclose(f);
+            end
+            fclose(fopen('trial050 extra.m', 'w'));
+            rehash;
+            seen = {};
+            groups = 0;
+            for k = 1:130
+                id = sprintf('trial%03d', k);
+                target = fullfile(pwd, [id '.m']);
+                if any(strcmp(target, seen))
+                    continue;
+                end
+                groups = groups + 1;
+                others = matlabls.handlers.navigation.verifiedNeighbors(id, 64);
+                testCase.verifyLessThanOrEqual(numel(others), 63);
+                testCase.verifyFalse(any(strcmp(target, others)));
+                for j = 1:numel(others)
+                    [~, name] = fileparts(others{j});
+                    testCase.verifyTrue(isvarname(name));
+                    testCase.verifyEqual(others{j}, matlabls.handlers.navigation.resolveNameToPath(name, ''));
+                end
+                seen = [seen, {target}, others]; %#ok<AGROW>
+            end
+            testCase.verifyEqual(groups, 3);
+            testCase.verifyEqual(numel(unique(seen)), 130);
+            testCase.verifyEqual(numel(seen), 130);
+        end
+
         % Test a file which ships with MATLAB
         function testResolveNameToShippingFunction (testCase)
             name = "parula";
