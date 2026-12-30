@@ -154,6 +154,44 @@ describe('Local MATLAB index records', () => {
         assert.deepEqual(local.variableReferences.map(r => r.range[0]), [3, 3, 5, 7, 7])
     })
 
+    it('indexes validator and default calls without applying body dispatch rules', async () => {
+        const input = [
+            'function z=probe(x,y)', 'arguments', 'x double {mustBePositive(x)}',
+            'y double = make(x)', 'end', '', 'z = other(x) + y;', 'end'
+        ].join('\n')
+        const data = await localCodeInfo(input, file)
+        const fn = data?.globalScope.functionScopes[0]
+        assert.deepEqual(fn?.argumentsBlocks, [{ range: [1, 0, 4, 3] }])
+        assert.deepEqual(fn?.functionOrUnboundReferences.map(r => [r.name, r.firstArgIdName]), [
+            ['mustBePositive', undefined], ['make', undefined], ['other', 'x']
+        ])
+        assert.deepEqual(fn?.variableReferences.map(r => r.name), ['z', 'x', 'y', 'x', 'x', 'y', 'x', 'z', 'x', 'y'])
+    })
+
+    it('binds the input name separately from its name-value field', async () => {
+        const input = [
+            'function z=probe(x,opts)', 'arguments', 'x double', 'opts.Mode string = "x"', 'end',
+            'z=foo(x,opts.Mode);', 'end'
+        ].join('\n')
+        const fn = (await localCodeInfo(input, file))?.globalScope.functionScopes[0]
+        assert.deepEqual(fn?.variableDefinitions.map(r => r.name), ['x', 'opts', 'x', 'opts', 'z', 'z'])
+        assert.deepEqual(fn?.variableReferences.map(r => r.name), ['z', 'x', 'opts', 'x', 'opts', 'z', 'x', 'opts.Mode'])
+    })
+
+    it('indexes event blocks and keeps the first line of continued access lists', async () => {
+        const source = [
+            'classdef Sensor < handle', 'events', 'Updated', 'Changed', 'end',
+            'properties', 'Value double {mustBeInteger}', 'end',
+            'methods (Access = {?p.A,...', '    ?q.B})', 'function y=read(obj)', 'y=obj.Value;', 'end', 'end', 'end'
+        ].join('\n')
+        const info = await localCodeInfo(source, '/work/Sensor.m')
+        const cls = info?.globalScope.classScope
+        assert.deepEqual(cls?.eventsBlocks, [{ name: 'events', range: [1, 0, 4, 3] }])
+        assert.deepEqual(cls?.methodsBlocks, [{ name: 'methods (Access = {?p.A,...', range: [8, 0, 13, 3] }])
+        assert.equal(cls?.nestedScopes[0].isPublic, true)
+        assert.deepEqual(info?.classReferences.map(r => r.name), ['Sensor', 'handle', 'double'])
+    })
+
     it('inherits argument types in nested functions', async () => {
         const input = [
             'function y=probe(x)', 'arguments', 'x double', 'end', 'y=local(x);',
@@ -269,9 +307,9 @@ describe('Local MATLAB index records', () => {
             wrap('y = gain(x,:);'), wrap('y = f(,);'), wrap('%% Inside\ny = x;'),
             wrap('y = x.(b)(1).name(callee(b));'), wrap('y = x.(b)(1).(g);'),
             'function y=probe(x)\ny=x;\nif x\ny=1;\nend',
-            wrap('arguments\nx double\nb double = 1\nend\ny = x;'),
-            wrap('arguments\nx double {mustBePositive}\nb double\nend\ny = x;'),
-            'classdef probe\nevents\nChanged\nend\nend'
+            wrap('arguments (Output)\ny double\nend\ny = x;'),
+            wrap('arguments\nx double\nb.Mode string\nb.Name string\nend\ny = x;'),
+            'classdef probe\nevents (NotifyAccess=private)\nChanged\nend\nend'
         ]) assert.equal(await localCodeInfo(code, file), undefined, code)
         assert.equal((await localCodeInfo(wrap('y=x;'), '/work/other.m'))?.globalScope.functionScopes[0].isPublic, false)
     })

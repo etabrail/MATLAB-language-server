@@ -43,6 +43,7 @@ export default class FunctionScope {
     private readonly declarations: Identifier[] = []
     private readonly globals: string[] = []
     private readonly types: Set<string>
+    private inArguments = false
     private lambdaParameters = new Set<string>()
 
     constructor (
@@ -90,7 +91,7 @@ export default class FunctionScope {
         for (const arg of [...inputs, ...outputs]) this.definitions.push(this.reference([arg]))
         for (const arg of [...outputs, ...inputs]) this.reads.push({ reference: this.reference([arg]) })
 
-        if (validation != null) this.typedInputs(validation, inputArgs)
+        const argumentsBlocks = validation == null ? [] : [this.inputBlock(validation, inputArgs)]
         if (body != null) this.visit(body)
         return {
             declarationNameId,
@@ -104,25 +105,36 @@ export default class FunctionScope {
             isPrototype,
             inputArgs,
             outputArgs,
-            argumentsBlocks: validation == null ? [] : [{ range: validation.range }],
+            argumentsBlocks,
             ...this.bind(outer)
         }
     }
 
-    /** Positional input declarations precede the signature in definitions but follow it in reads. */
-    private typedInputs (block: Syntax, inputs: string[]): void {
-        if (block.last?.kind !== 'end' || block.named.length !== inputs.length) throw unsupported
+    /** Input declarations precede the signature in definitions but follow it in reads. */
+    private inputBlock (block: Syntax, inputs: string[]): FunctionRecord['argumentsBlocks'][number] {
+        // The grammar can include a trailing newline in the block range.
+        const end = block.children.find(n => n.kind === 'end')
+        if (end == null || block.named.length !== inputs.length) throw unsupported
+        this.inArguments = true
         for (const [i, input] of block.named.entries()) {
             if (input.kind !== 'property') throw unsupported
-            const [arg, ...parts] = input.named
+            const [key, ...parts] = input.named
+            const arg = key.kind === 'property_name' ? key.named[0] : key
             if (arg.kind !== 'identifier' || identifier(this.source, arg).name !== inputs[i]) throw unsupported
-            if (parts[0]?.kind === 'dimensions') parts.shift()
-            if (parts.length !== 1 || !['identifier', 'property_name'].includes(parts[0].kind)) throw unsupported
-            const type = typeName(this.source, parts[0])
-            this.types.add(type.name)
-            this.data.classReferences.push(type)
             this.record(arg, this.declarations)
+            for (const part of parts) {
+                if (part.kind === 'dimensions') continue
+                if (part.kind === 'identifier' || part.kind === 'property_name') {
+                    const type = typeName(this.source, part)
+                    this.types.add(type.name)
+                    this.data.classReferences.push(type)
+                } else if (part.kind === 'validation_functions' || part.kind === 'default_value') {
+                    part.named.forEach(n => this.visit(n))
+                } else throw unsupported
+            }
         }
+        this.inArguments = false
+        return { range: [block.range[0], block.range[1], end.range[2], end.range[3]] }
     }
 
     private declaration (node: Syntax, part: Syntax): NamedRange {
@@ -236,7 +248,9 @@ export default class FunctionScope {
         const reference = this.reference(path)
         target?.push(reference)
         const first = args?.named[0]
-        const simple = path.length === 1 && first?.kind === 'identifier' && delimiter === '(' && args?.children[1]?.kind !== '='
+        // MATLAB omits firstArgIdName for calls inside validators and defaults.
+        const simple = !this.inArguments && path.length === 1 && first?.kind === 'identifier' &&
+            delimiter === '(' && args?.children[1]?.kind !== '='
         // MATLAB treats a bare colon as evidence for a variable throughout this scope.
         const colon = path.length === 1 && args?.named.some(n => n.kind === 'spread_operator') === true
         const firstName = simple ? this.source.slice(first.start, first.end) : undefined

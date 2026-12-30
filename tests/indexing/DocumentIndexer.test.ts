@@ -108,7 +108,7 @@ describe('DocumentIndexer', () => {
             await release.promise
             return { result: [createRawCodeInfo('old', 0)] }
         })
-        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\narguments\nx double = 1\nend\ny = x;\nend')
+        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\narguments (Output)\ny double\nend\ny = x;\nend')
         const after = TextDocument.create(uri, 'matlab', 2, 'function y = test(x)\r\ny = callee(x);\r\nend\r\n')
         const first = indexer.indexDocumentWithResult(before, fileInfoIndex.markDocumentOpen(uri, 1))
         await started.promise

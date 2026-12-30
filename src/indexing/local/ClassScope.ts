@@ -6,7 +6,7 @@ import { type Syntax, unsupported } from './MatlabSyntax'
 
 type ClassRecord = NonNullable<CodeInfo['globalScope']['classScope']>
 
-const classFlag = /^(?:Hidden|Abstract|Sealed|ConstructOnLoad|HandleCompatible)(?:=(?:true|false))?$/
+const classFlag = /^(?:Hidden|Abstract|Sealed|CaseInsensitiveProperties|TruncatedProperties|ConstructOnLoad|HandleCompatible)(?:=(?:true|false))?$/
 const propertyFlag = /^(?:Constant|TestParameter|Hidden|Abstract|Dependent|SetAccess=immutable|(?:Access|GetAccess|SetAccess)=(?:private|public|protected))$/
 const methodFlag = /^(?:Test|TestClassSetup|TestMethodSetup|TestClassTeardown|TestMethodTeardown|Static|Hidden|Abstract|Sealed|Access=(?:private|public|protected))$/
 
@@ -16,14 +16,23 @@ interface MemberBlock {
     isPublic: boolean
 }
 
+function memberFlag (source: string, attribute: Syntax): string {
+    const [name, value] = attribute.named
+    // The index records only the public flag. MATLAB marks class lists as public.
+    if (source.slice(name.start, name.end) === 'Access' && (value?.kind === 'cell' || value?.kind === 'metaclass_operator')) {
+        return 'Access=public'
+    }
+    return source.slice(attribute.start, attribute.end).replace(/\s/g, '')
+        .replace(/=true$/, '').replace(/='(private|protected|public)'$/, '=$1')
+}
+
 function memberBlock (source: string, block: Syntax, record: ClassRecord): MemberBlock {
     if (block.last?.kind !== 'end') throw unsupported
     const attributes = block.named[0]?.kind === 'attributes' ? block.named[0] : undefined
     const end = (attributes ?? block.children[0]).end
     if (/^[ \t]*%/.test(source.slice(end))) throw unsupported
-    const header = { name: source.slice(block.start, end), range: block.range }
-    const flags = attributes?.named.map(n => source.slice(n.start, n.end).replace(/\s/g, '')
-        .replace(/=true$/, '').replace(/='(private|protected|public)'$/, '=$1')) ?? []
+    const header = { name: source.slice(block.start, end).split('\n', 1)[0], range: block.range }
+    const flags = attributes?.named.map(n => memberFlag(source, n)) ?? []
     const isPublic = !flags.includes('Access=private') && !flags.includes('GetAccess=private')
     const members = attributes == null ? block.named : block.named.slice(1)
     switch (block.kind) {
@@ -38,6 +47,10 @@ function memberBlock (source: string, block: Syntax, record: ClassRecord): Membe
         case 'enumeration':
             if (flags.length > 0) throw unsupported
             record.enumerationsBlocks.push(header)
+            break
+        case 'events':
+            if (flags.length > 0 || members.some(n => n.kind !== 'identifier')) throw unsupported
+            record.eventsBlocks.push(header)
             break
         default: throw unsupported
     }
@@ -69,7 +82,7 @@ export function classScope (source: string, node: Syntax, data: CodeInfo): Class
     const references = data.classReferences
     references.push(declarationNameId)
     const methods: MemberBlock[] = []
-    const defaults: Syntax[] = []
+    const initializers: Syntax[] = []
     for (const block of node.named.slice(start + 1)) {
         if (block.kind === 'superclasses') {
             for (const base of block.named) record.baseClasses.push(typeName(source, base))
@@ -77,6 +90,7 @@ export function classScope (source: string, node: Syntax, data: CodeInfo): Class
             continue
         }
         const group = memberBlock(source, block, record)
+        if (block.kind === 'events') continue
         if (block.kind === 'methods') {
             methods.push(group)
             continue
@@ -96,14 +110,14 @@ export function classScope (source: string, node: Syntax, data: CodeInfo): Class
             for (const part of item.named.slice(1)) {
                 if (part.kind === 'identifier' || part.kind === 'property_name') {
                     references.push(typeName(source, part))
-                } else if (part.kind === 'default_value') defaults.push(part)
+                } else if (part.kind === 'default_value' || part.kind === 'validation_functions') initializers.push(part)
                 else if (part.kind !== 'dimensions') throw unsupported
             }
         }
     }
 
     const names = new Set(references.map(ref => ref.name))
-    for (const value of defaults) {
+    for (const value of initializers) {
         const expression = source.slice(value.start, value.end)
         for (const name of names) {
             if (expression.includes(name)) throw unsupported

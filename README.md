@@ -75,13 +75,14 @@ Both Serena and this server enforce exact protocol version matching (`v56`). Upd
 ### Local document indexing
 
 With a local MATLAB R2026b session, the server can index new and changed scripts, functions and classes in process.
-It recognizes top-level sections, anonymous functions, global and persistent variables, local functions and typed positional inputs.
-Class indexing covers typed properties, accessors, enumerations, method prototypes, superclass calls and direct members of `@Class` folders.
+It recognizes top-level sections, anonymous functions, global and persistent variables, and local functions.
+It indexes input types, validators and defaults in a single arguments block with one declaration per input.
+Class indexing covers typed properties, accessors, events, enumerations, method prototypes, superclass calls and direct members of `@Class` folders.
 It uses the packaged WebAssembly builds of Tree-sitter and the MATLAB grammar.
 Run `npm run project-install-clean` after updating an existing source checkout.
 The release archive includes both runtimes.
 
-MATLAB still handles workspace batches, input validators, default argument values and path resolution.
+MATLAB still handles workspace batches, output and repeating arguments blocks, and path resolution.
 Unsupported syntax, ambiguous bindings, parser errors, and files over 32 Ki UTF-16 code units go to the MATLAB document handler.
 Other MATLAB releases and remote sessions use the existing MATLAB path.
 To disable local parsing for comparison, set `MATLABLS_LOCAL_PARSER=off` before starting the server.
