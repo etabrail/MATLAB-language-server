@@ -1,6 +1,7 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
 import { basename, dirname } from 'node:path'
+import WorkingFolderPaths from './WorkingFolderPaths'
 import MVM from '../../mvm/impl/MVM'
 import withLocalReply from '../../mvm/LocalReply'
 import type MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -23,7 +24,7 @@ export type PathResolutionResult =
  * - Preserves MATLAB path-precedence shadowing (on-path roots override contextFile dir).
  * - Distinguishes genuine resolver errors from clean not_found ('').
  * - Unsaved text changes invalidate active reads but do not change MATLAB's disk paths.
- *   Path changes, watched files, saves and dirty closes invalidate all entries.
+ *   Only verified working-folder resolutions can survive unrelated disk events.
  * - Does NOT resolve MATLAB import statements or @ClassFolder supplementary member names
  *   (e.g. 'AtClass.helper' returns ''); callers must use Scoped Import Recovery and
  *   classdef-owner identity for those cases.
@@ -33,6 +34,7 @@ class PathResolver {
     private static readonly localGroupSize = 64
     private static readonly referenceGroupSize = 32
     private cacheEpoch = 0
+    private readonly workingFolderPaths?: WorkingFolderPaths
     private readonly diskPaths = new Map<string, PathResolutionResult>()
     private readonly revisionCache = new Map<string, PathResolutionResult>()
     private readonly builtinCache = new Map<string, boolean>()
@@ -42,17 +44,22 @@ class PathResolver {
         private readonly pathSynchronizer?: PathSynchronizer,
         private readonly session?: Pick<MatlabLifecycleManager, 'isLocalSession'>
     ) {
+        if (process.platform === 'win32' && pathSynchronizer != null && session != null) {
+            this.workingFolderPaths = new WorkingFolderPaths(pathSynchronizer, session, PathResolver.maxPathsAcrossEdits)
+        }
         this.pathSynchronizer?.onPathEpochChanged(() => {
             this.invalidateCache()
         })
     }
 
-    /** Advance the read epoch even when an unsaved edit leaves disk paths intact. */
-    invalidateCache (cause: 'buffer' | 'path' = 'path'): void {
+    /** Advance the read epoch. Pass the changed URIs only when the disk mutation is known. */
+    invalidateCache (cause: 'buffer' | 'path' | readonly string[] = 'path'): void {
         this.cacheEpoch += 1
         this.builtinCache.clear()
         this.revisionCache.clear()
-        if (cause === 'path') this.diskPaths.clear()
+        if (cause === 'buffer') return
+        this.diskPaths.clear()
+        this.workingFolderPaths?.invalidate(cause === 'path' ? [] : cause)
     }
 
     private lookup (key: string): PathResolutionResult | undefined {
@@ -227,7 +234,11 @@ class PathResolver {
             const canonicalContextKey = req.contextFileUri.length > 0 ? canonicalFileKey(req.contextFileUri) : ''
             const prefix = `${pathEpoch}|${canonicalContextKey}|${req.scopeKey ?? ''}|`
             const cacheKey = prefix + req.identifier
-            const cached = this.lookup(cacheKey)
+            let cached = this.lookup(cacheKey)
+            if (cached == null && (req.scopeKey ?? '') === '') {
+                cached = this.workingFolderPaths?.lookup(req.identifier, req.contextFileUri, pathEpoch, snapshotEpoch)
+                if (cached != null) this.remember(cacheKey, cached, snapshotEpoch)
+            }
             if (cached != null) {
                 results[i] = cached
                 continue
@@ -330,6 +341,10 @@ class PathResolver {
                 const { cacheKey } = pendingPayloads[j]
                 const res = batchResults[j] ?? { status: 'error', message: 'Missing batch resolution result.' }
                 const indices = pendingKeyToIndices.get(cacheKey)
+                if (indices != null && this.cacheEpoch === snapshotEpoch && (requests[indices[0]].scopeKey ?? '') === '') {
+                    const { name, contextFile } = pendingPayloads[j]
+                    this.workingFolderPaths?.remember(name, contextFile, res, pathEpoch)
+                }
                 // Only requested results own output slots. Retain successful extra paths only.
                 if (indices != null || res.status === 'resolved') this.remember(cacheKey, res, snapshotEpoch)
                 for (const idx of indices ?? []) {

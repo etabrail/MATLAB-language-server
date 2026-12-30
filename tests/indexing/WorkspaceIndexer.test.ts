@@ -623,6 +623,43 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         })
     }
 
+    for (const change of ['none', 'failure', 'text', 'session', 'analysis limit', 'unknown session']) {
+        it('shares only matching in-flight parses and respects write generations with ' + change, async () => {
+            const root = await createTempWorkspace()
+            const source = 'function visit()\nend\n'
+            const uri = await writeTextFile(path.join(root, 'visit.m'), source.replace(/\n/g, '\r\n'))
+            const session = sinon.stub(lifecycleManager, 'getEstablishedSessionRevision')
+                .returns(change === 'unknown session' ? null : 'first')
+            let enter!: () => void
+            let release!: () => void
+            const started = new Promise<void>(resolve => { enter = resolve })
+            const done = new Promise<void>(resolve => { release = resolve })
+            mockMvm.feval.onFirstCall().callsFake(async () => {
+                enter()
+                await done
+                if (change === 'failure') return { error: { msg: 'parse failed' } }
+                return { result: [createRawCodeInfo('visit')] }
+            })
+            mockMvm.feval.onSecondCall().resolves({ result: [createRawCodeInfo('fresh')] })
+            const disk = indexer.indexFileFromDisk(uri)
+            await started
+            if (change === 'session') session.returns('second')
+            if (change === 'analysis limit') currentSettings = createSettings({ maxFileSizeForAnalysis: 100 })
+            const doc = TextDocument.create(uri, 'matlab', 1, change === 'text' ? source.replace('visit', 'fresh') : source)
+            const open = indexer.indexDocumentWithResult(doc, fileInfoIndex.markDocumentOpen(uri, 1))
+            await new Promise<void>(resolve => setImmediate(resolve))
+            release()
+            assert.strictEqual((await disk).status, 'stale')
+            assert.strictEqual((await open).status, change === 'failure' ? 'error' : 'ok')
+            if (change === 'failure') {
+                assert.strictEqual(mockMvm.feval.callCount, 1)
+                assert.strictEqual((await indexer.indexDocumentWithResult(doc, fileInfoIndex.markDocumentChanged(uri, 1))).status, 'ok')
+            }
+            assert.strictEqual(mockMvm.feval.callCount, change === 'none' ? 1 : 2)
+            assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has(change === 'none' ? 'visit' : 'fresh'))
+        })
+    }
+
     it('parses identical text again after a session or analysis limit change', async () => {
         const root = await createTempWorkspace()
         const uri = await writeTextFile(path.join(root, 'visit.m'), 'function visit()\nend\n')

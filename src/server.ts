@@ -117,7 +117,7 @@ export async function startServer (): Promise<void> {
     )
     const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
 
-    const invalidateExternalCaches = (cause: 'buffer' | 'path' = 'path'): void => {
+    const invalidateExternalCaches = (cause: 'buffer' | 'path' | readonly string[] = 'path'): void => {
         pathResolver.invalidateCache(cause)
         externalClassMetadataProvider.invalidateCache()
         externalHelpProvider.invalidateCache()
@@ -419,7 +419,7 @@ export async function startServer (): Promise<void> {
         pathSynchronizer.setupWorkspaceListeners()
         connection.onDidChangeWatchedFiles(params => {
             cleanReadOnlyOpens.clear()
-            invalidateExternalCaches()
+            invalidateExternalCaches(params.changes.map(change => change.uri))
             void workspaceIndexer.handleDidChangeWatchedFiles(params)
         })
 
@@ -449,6 +449,8 @@ export async function startServer (): Promise<void> {
                 watchers: [
                     { globPattern: '**/*.m' },
                     { globPattern: '**/*.M' },
+                    { globPattern: '**/*.p' },
+                    { globPattern: '**/*.P' },
                     { globPattern: '**', kind: WatchKind.Delete }
                 ]
             }
@@ -681,7 +683,7 @@ export async function startServer (): Promise<void> {
 
         if (expectedNormalizedText == null) {
             pendingCleanCloseExpectedText.delete(canonicalKey)
-            invalidateExternalCaches()
+            invalidateExternalCaches([params.document.uri])
             void documentIndexer.handleDocumentClosed(params.document.uri)
         } else {
             pendingCleanCloseExpectedText.set(canonicalKey, expectedNormalizedText)
@@ -695,7 +697,7 @@ export async function startServer (): Promise<void> {
     // Handles files saved
     documentManager.onDidSave(params => {
         cleanReadOnlyOpens.delete(canonicalFileKey(params.document.uri))
-        invalidateExternalCaches()
+        invalidateExternalCaches([params.document.uri])
         // Trigger any post-save operations
         if (mvm.isReady()) {
             const filePath = URI.parse(params.document.uri).fsPath

@@ -685,6 +685,11 @@ describe('server lifecycle and diagnostics orchestration', () => {
         const patterns = (watchedRegCall.args[1]?.watchers ?? []).map((w: any) => w.globPattern)
         assert.ok(patterns.includes('**/*.m'))
         assert.ok(patterns.includes('**/*.M'))
+        assert.ok(patterns.includes('**/*.p'))
+        assert.ok(patterns.includes('**/*.P'))
+        const pcode = 'file:///workspace/callee.p'
+        lsp.triggerWatchedFilesChanged({ changes: [{ uri: pcode, type: FileChangeType.Created }] })
+        assert.deepStrictEqual(invalidateResolverSpy.lastCall.args, [[pcode]])
     })
 
     it('accepts experimental.matlabAnalysisProtocol and routes matlab/referencesWithStatus (Phase 2)', async () => {

@@ -79,12 +79,24 @@ each edit. We did not establish an optimal limit.
 [PathResolver](../src/providers/navigation/PathResolver.ts) advances
 the read epoch on every edit. An earlier completion cannot populate
 the new revision. Errors stay uncached. Saves, watched changes, dirty
-closes and path epoch changes clear both maps. The server still
+closes and path epoch changes clear both per-caller maps. The server still
 checks local variables, imports, private files and the current
 declaration. It retains no declaration ranges in the path cache.
 Like other path lookups, reuse depends on receiving disk and path
 notifications. An unreported disk change can now remain unseen
 across unsaved edits.
+
+On local Windows sessions, [WorkingFolderPaths](../src/providers/navigation/WorkingFolderPaths.ts)
+keeps up to 1,024 simple names that MATLAB resolved in a batch.
+The caller and the matching `.m` file must both be in the synchronized
+working folder. An unrelated source edit there keeps the result.
+Before reuse in a new revision, the server checks that the file still
+exists and looks for P-code, MEX files, live scripts, models, Stateflow
+charts, App Designer apps and class folders. MATLAB resolves the name
+again if the server finds a competitor. A change to
+the target evicts that name. Other folders, P-code notifications,
+unknown changes and path changes clear the table. Scoped names and
+misses always use the ordinary per-caller rules.
 
 Set `$base` to a checkout at `5245475`. Install dependencies in both
 checkouts. Run from the updated server root with MATLAB on PATH.

@@ -45,6 +45,15 @@ interface DiskSource {
     rawByteSha256: string
 }
 
+type ParseResult = { status: 'ok', codeInfo: CodeInfo } | { status: 'error', errorInfo: string }
+
+interface PendingParse {
+    source: string
+    limit: number
+    session: string
+    result: Promise<ParseResult>
+}
+
 interface DiskParse {
     uri: string
     source: string
@@ -237,6 +246,7 @@ export async function discoverCodeFiles (
 }
 
 export default class Indexer {
+    private readonly pendingParses = new Map<string, Set<PendingParse>>()
     private readonly diskParses = new WeakMap<Readonly<FileIndexEntry>, DiskParse>()
     private readonly parseContexts = new WeakMap<CodeInfo, { session: string | null, analysisLimit: number }>()
 
@@ -899,7 +909,7 @@ export default class Indexer {
         uri: string,
         analysisLimit: number,
         diskParse?: DiskParse
-    ): Promise<{ status: 'ok', codeInfo: CodeInfo } | { status: 'error', errorInfo: string }> {
+    ): Promise<ParseResult> {
         const session = this.matlabLifecycleManager.getEstablishedSessionRevision()
         if (diskParse != null && diskParse.source === normalizedCode && diskParse.uri === toCanonicalFileUri(uri)) {
             const saved = this.parseContexts.get(diskParse.codeInfo)
@@ -927,6 +937,30 @@ export default class Indexer {
         }
 
         const filePath = FileNameUtils.getFilePathFromUri(uri)
+        if (session == null) return await this.requestParse(normalizedCode, filePath, analysisLimit, session)
+
+        // The disk and open-document readers each commit with their own generation token.
+        const pending = this.pendingParses.get(filePath) ?? new Set<PendingParse>()
+        for (const active of pending) {
+            if (active.source === normalizedCode && active.limit === analysisLimit && active.session === session) {
+                return await active.result
+            }
+        }
+        const result = this.requestParse(normalizedCode, filePath, analysisLimit, session)
+        const work = { source: normalizedCode, limit: analysisLimit, session, result }
+        pending.add(work)
+        this.pendingParses.set(filePath, pending)
+        try {
+            return await result
+        } finally {
+            pending.delete(work)
+            if (pending.size === 0) this.pendingParses.delete(filePath)
+        }
+    }
+
+    private async requestParse (
+        normalizedCode: string, filePath: string, analysisLimit: number, session: string | null
+    ): Promise<ParseResult> {
         const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> => {
             const args: unknown[] = [normalizedCode, filePath, analysisLimit]
             if (replyId != null) args.push(replyId)

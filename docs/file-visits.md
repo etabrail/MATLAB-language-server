@@ -76,6 +76,12 @@ MATLAB still produces the regular response. Remote sessions and other
 platforms use the regular response on a miss. Batch parsing keeps its
 existing transport. Protocol 56 and the client API stay unchanged.
 
+When disk indexing and document indexing overlap, they can share
+one pending MATLAB parse. The file path, normalized source, analysis
+limit and established session must match. Each caller still checks
+its own write generation. The server drops the pending entry when
+the request completes or fails.
+
 ## Verification
 
 The tests exercise an unchanged BOM and CRLF file, an external edit

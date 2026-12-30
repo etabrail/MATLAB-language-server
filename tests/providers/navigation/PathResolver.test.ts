@@ -1,8 +1,12 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
+import * as fs from 'node:fs/promises'
 import { connect } from 'node:net'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import sinon from 'sinon'
+import { URI } from 'vscode-uri'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
 import MatlabLifecycleManager from '../../../src/lifecycle/MatlabLifecycleManager'
@@ -47,6 +51,125 @@ describe('PathResolver', () => {
     })
 
     if (process.platform === 'win32') {
+        describe('confirmed working-folder paths', () => {
+            let root: string
+            let answer: string
+            let batches: number
+            const uri = (file: string): string => URI.file(path.join(root, file)).toString()
+            const lookup = async (caller = 'caller.m', scopeKey = '', identifier = 'gain') =>
+                (await pathResolver.resolvePathsBatch([{ identifier, contextFileUri: uri(caller), scopeKey }]))[0]
+            const reply = (file: string) => ({ result: [JSON.stringify({ paths: [file], errors: [''] })] })
+
+            beforeEach(async () => {
+                root = await fs.mkdtemp(path.join(os.tmpdir(), 'matlabls-paths-'))
+                await fs.mkdir(path.join(root, 'second'))
+                answer = path.join(root, 'gain.m')
+                await fs.writeFile(answer, 'function gain()\nend\n')
+                batches = 0
+                mockMvm.feval.callsFake(async (fn: string) => {
+                    if (fn === 'pwd') return { result: [root] }
+                    if (!fn.endsWith('.resolveNamesToPaths')) return { result: [] }
+                    batches++
+                    return reply(answer)
+                })
+                await pathSynchronizer.ensurePathReady()
+                const folders = ClientConnection.getConnection().workspace.getWorkspaceFolders as sinon.SinonStub
+                folders.resolves([{ name: 'main', uri: uri('') }, { name: 'second', uri: uri('second') }])
+                pathSynchronizer = new PathSynchronizer(new MatlabLifecycleManager(), mockMvm)
+                pathSynchronizer.initialize()
+                await pathSynchronizer.ensurePathReady()
+                pathResolver = new PathResolver(mockMvm, pathSynchronizer, { isLocalSession: true })
+            })
+
+            afterEach(async () => {
+                await fs.rm(root, { recursive: true })
+            })
+
+            it('shares only unscoped results across callers and unrelated saves until the target or path changes', async () => {
+                const seed = await lookup()
+                assert.strictEqual(seed.status, 'resolved')
+                pathResolver.invalidateCache([uri('caller.m')])
+                assert.deepStrictEqual(await lookup('next.m'), seed)
+                assert.strictEqual(batches, 1)
+                await lookup('next.m', 'local')
+                await lookup('second/run.m')
+                await lookup('caller.m', '', 'Gain')
+                assert.strictEqual(batches, 4)
+                pathResolver.invalidateCache([uri('other.m'), uri('GAIN.M')])
+                await lookup()
+                await pathSynchronizer.runRehash()
+                await lookup()
+                assert.strictEqual(batches, 6)
+            })
+
+            it('starts reuse in the new working folder only after a confirmed lookup there', async () => {
+                await lookup()
+                await pathSynchronizer.handleWorkspaceFoldersChanged({ removed: [{ name: 'main', uri: uri('') }], added: [] })
+                answer = path.join(root, 'second', 'gain.m')
+                await fs.writeFile(answer, 'function gain()\nend\n')
+                const actual = await lookup('second/run.m')
+                assert.strictEqual(actual.status, 'resolved')
+                assert.strictEqual(actual.fsPath, answer)
+                pathResolver.invalidateCache([uri('second/run.m')])
+                assert.deepStrictEqual(await lookup('second/next.m'), actual)
+                assert.strictEqual(batches, 2)
+            })
+
+            it('forgets hits for P-code, package and other root events and does not carry misses across saves', async () => {
+                await lookup()
+                for (const file of ['gain.p', '+pkg/other.m', 'second/other.m']) {
+                    pathResolver.invalidateCache([uri(file)])
+                    await lookup()
+                }
+                assert.strictEqual(batches, 4)
+                await fs.unlink(answer)
+                answer = ''
+                pathResolver.invalidateCache([uri('other.m')])
+                assert.strictEqual((await lookup()).status, 'not_found')
+                answer = path.join(root, 'second', 'gain.m')
+                pathResolver.invalidateCache([uri('other.m')])
+                assert.strictEqual((await lookup()).status, 'resolved')
+                pathResolver.invalidateCache([uri('other.m')])
+                await lookup()
+                assert.strictEqual(batches, 7)
+            })
+
+            for (const competitor of ['gain.p', 'gain.mexw64', 'gain.mlx', 'gain.slx', 'gain.mdl', 'gain.sfx', 'gain.mlapp', '@gain/gain.m']) {
+                it('asks MATLAB again for ' + competitor + ' when only an unrelated save is reported', async () => {
+                    await lookup()
+                    answer = path.join(root, competitor)
+                    await fs.mkdir(path.dirname(answer), { recursive: true })
+                    await fs.writeFile(answer, Buffer.from([0, 1]))
+                    pathResolver.invalidateCache([uri('other.m')])
+                    const actual = await lookup()
+                    assert.strictEqual(actual.status, 'resolved')
+                    assert.strictEqual(actual.fsPath, answer)
+                    assert.strictEqual(batches, 2)
+                })
+            }
+
+            it('never stores a late batch in a newer revision', async () => {
+                let enter!: () => void
+                let release!: () => void
+                const started = new Promise<void>(resolve => { enter = resolve })
+                const done = new Promise<void>(resolve => { release = resolve })
+                mockMvm.feval.resetHistory()
+                mockMvm.feval.onFirstCall().callsFake(async () => {
+                    enter()
+                    await done
+                    return reply(answer)
+                })
+                const first = lookup()
+                await started
+                pathResolver.invalidateCache([uri('gain.m')])
+                release()
+                await first
+                answer = ''
+                assert.strictEqual((await lookup()).status, 'not_found')
+                assert.strictEqual(batches, 1)
+            })
+        })
+
         it('uses local paths and misses before the regular response and still reports MATLAB errors', async () => {
             const resolver = new PathResolver(mockMvm, undefined, { isLocalSession: true })
             const caller = 'file:///C:/repo/trial.m'

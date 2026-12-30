@@ -37,6 +37,7 @@ const MAX_PATH_READY_CONVERGENCE_PASSES = 20
 export default class PathSynchronizer {
     private queue: Promise<void> = Promise.resolve()
     private pathEpoch = 0
+    private synchronizedCwd = ''
     private connectionGeneration = 0
     private isSynchronized = false
     private hasSeededDesiredPaths = false
@@ -95,6 +96,12 @@ export default class PathSynchronizer {
                 }
             })
         })
+    }
+
+    /** Whether MATLAB selected this folder as its working directory in the current session. */
+    isSynchronizedWorkingFolder (folder: string): boolean {
+        return this.isSynchronized && this.normalizePathKey(folder) === this.synchronizedCwd &&
+            this.appliedPaths.has(this.synchronizedCwd)
     }
 
     getPathEpoch (): number {
@@ -415,6 +422,7 @@ export default class PathSynchronizer {
         this.lastPathSyncError = null
         this.desiredPaths.clear()
         this.appliedPaths.clear()
+        this.synchronizedCwd = ''
         this.advanceEpoch()
     }
 
@@ -429,6 +437,7 @@ export default class PathSynchronizer {
         this.cachedActivePaths = null
         this.desiredPaths.clear()
         this.appliedPaths.clear()
+        this.synchronizedCwd = ''
         this.startConnectSync(true, true)
     }
 
@@ -501,6 +510,7 @@ export default class PathSynchronizer {
                 await this.setWorkingDirectory(desiredEntries[0][1])
                 mutatedMatlabState = true
                 this.assertGenerationCurrent(generation)
+                this.synchronizedCwd = this.normalizePathKey(desiredEntries[0][1])
             }
 
             if (toAdd.length > 0) {
@@ -520,6 +530,7 @@ export default class PathSynchronizer {
                         await this.setWorkingDirectory(desiredEntries[0][1])
                         mutatedMatlabState = true
                         this.assertGenerationCurrent(generation)
+                        this.synchronizedCwd = this.normalizePathKey(desiredEntries[0][1])
                     } else {
                         Logger.warn('The current working directory was removed from the workspace.')
                     }
