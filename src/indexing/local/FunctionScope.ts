@@ -11,14 +11,20 @@ type Bindings = Pick<FunctionRecord, 'variableDefinitions' | 'variableReferences
 
 export interface ClassContext {
     names: ReadonlySet<string>
-    ambiguousName?: string
+    ambiguous?: ReadonlySet<string>
 }
 
 interface Read {
     reference: Reference
     firstArgument?: string
     variableOnly?: boolean
-    handle?: boolean
+    functionOnly?: boolean
+}
+
+/** An index or dynamic field that follows the leading names of a reference. */
+interface Access {
+    open: string
+    args?: Syntax
 }
 
 export function identifier (source: string, node: Syntax): NamedRange {
@@ -31,6 +37,25 @@ export function typeName (source: string, node: Syntax): NamedRange {
     const name = source.slice(node.start, node.end)
     if (!/^[A-Za-z]\w*(?:\.[A-Za-z]\w*)*$/.test(name)) throw unsupported
     return { name, range: node.range }
+}
+
+/** Split a reference into its leading names and the accesses after them, in source order. */
+function flatten (node: Syntax, path: Syntax[], rest: Access[]): void {
+    if (node.kind === 'field_expression') {
+        node.named.forEach(n => flatten(n, path, rest))
+    } else if (node.kind === 'indirect_access') {
+        rest.push({ open: '.', args: node })
+    } else if (node.kind === 'function_call') {
+        const [callee, open, values] = node.children
+        const previous = callee.kind === 'field_expression' ? callee.named[callee.named.length - 1] : callee
+        // MATLAB rejects an index directly after parentheses.
+        const afterParentheses = previous.kind === 'function_call' && previous.children[1].kind !== '{'
+        if (afterParentheses || (open.kind !== '(' && open.kind !== '{')) throw unsupported
+        flatten(callee, path, rest)
+        rest.push({ open: open.kind, args: values.kind === 'arguments' ? values : undefined })
+    } else if (rest.length === 0) {
+        path.push(node)
+    } else if (node.kind !== 'identifier') throw unsupported
 }
 
 /** Gather definitions before binding reads. A later assignment affects the entire scope. */
@@ -57,12 +82,12 @@ export default class FunctionScope {
 
     analyze (node: Syntax, isPublic: boolean, outer: ReadonlySet<string> = new Set()): FunctionRecord {
         const isPrototype = node.kind === 'function_signature' && this.classes != null
-        if (!isPrototype && (node.kind !== 'function_definition' || node.last?.kind !== 'end')) throw unsupported
+        if (!isPrototype && node.kind !== 'function_definition') throw unsupported
         let declarationNameId: NamedRange | undefined
         let inputs: Syntax[] = []
         let outputs: Syntax[] = []
         let body: Syntax | undefined
-        let validation: Syntax | undefined
+        const validations: Syntax[] = []
         for (const part of node.named) {
             switch (part.kind) {
                 case 'function_output':
@@ -75,8 +100,7 @@ export default class FunctionScope {
                     inputs = part.named
                     break
                 case 'arguments_statement':
-                    if (validation != null) throw unsupported
-                    validation = part
+                    validations.push(part)
                     break
                 case 'block':
                     body = part
@@ -91,14 +115,29 @@ export default class FunctionScope {
         for (const arg of [...inputs, ...outputs]) this.definitions.push(this.reference([arg]))
         for (const arg of [...outputs, ...inputs]) this.reads.push({ reference: this.reference([arg]) })
 
-        const argumentsBlocks = validation == null ? [] : [this.inputBlock(validation, inputArgs)]
+        const argumentsBlocks = validations.map(block => this.argumentBlock(block))
         if (body != null) this.visit(body)
+        let range = node.range
+        if (!isPrototype && node.last?.kind !== 'end') {
+            // In an implicit-end file, a closing block keyword or a statement terminator ends each scope.
+            if (this.classes != null || this.nested.length !== 0 || outer.size !== 0) throw unsupported
+            const last = body?.named[body.named.length - 1]
+            const tail = last ?? node.named.find(n => n.kind === 'function_arguments')
+            if (last == null && validations.length !== 0) throw unsupported
+            const end = tail?.range ?? declarationNameId.range
+            let column = end[3]
+            if (last != null && last.last?.kind !== 'end' && last.kind !== 'return_statement' && last.end < this.source.length) {
+                if (![';', ',', '\n'].includes(this.source[last.end])) throw unsupported
+                column++
+            }
+            range = [range[0], range[1], end[2], column]
+        }
         return {
             declarationNameId,
             // A prototype starts at its first output, inside any output brackets.
             range: isPrototype && outputs.length > 0
                 ? [outputs[0].range[0], outputs[0].range[1], node.range[2], node.range[3]]
-                : node.range,
+                : range,
             isPublic,
             isConstructor: false,
             isStaticMethod: false,
@@ -111,17 +150,30 @@ export default class FunctionScope {
     }
 
     /** Input declarations precede the signature in definitions but follow it in reads. */
-    private inputBlock (block: Syntax, inputs: string[]): FunctionRecord['argumentsBlocks'][number] {
+    private argumentBlock (block: Syntax): FunctionRecord['argumentsBlocks'][number] {
         // The grammar can include a trailing newline in the block range.
         const end = block.children.find(n => n.kind === 'end')
-        if (end == null || block.named.length !== inputs.length) throw unsupported
+        if (end == null) throw unsupported
         this.inArguments = true
-        for (const [i, input] of block.named.entries()) {
+        for (const input of block.named) {
+            if (input.kind === 'attributes') continue
+            if (input.kind === 'class_property') {
+                const [name, first] = input.named
+                const last = input.named[input.named.length - 1]
+                this.record(name, this.declarations)
+                const type = this.source.slice(first.start, last.end)
+                this.types.add(type)
+                this.data.classReferences.push({ name: type, range: [first.range[0], first.range[1], last.range[2], last.range[3]] })
+                continue
+            }
             if (input.kind !== 'property') throw unsupported
             const [key, ...parts] = input.named
-            const arg = key.kind === 'property_name' ? key.named[0] : key
-            if (arg.kind !== 'identifier' || identifier(this.source, arg).name !== inputs[i]) throw unsupported
-            this.record(arg, this.declarations)
+            // An ignored argument declares no variable, but MATLAB still records its type.
+            if (key.kind !== 'ignored_argument') {
+                const arg = key.kind === 'property_name' ? key.named[0] : key
+                if (arg.kind !== 'identifier') throw unsupported
+                this.record(arg, this.declarations)
+            }
             for (const part of parts) {
                 if (part.kind === 'dimensions') continue
                 if (part.kind === 'identifier' || part.kind === 'property_name') {
@@ -137,6 +189,14 @@ export default class FunctionScope {
         return { range: [block.range[0], block.range[1], end.range[2], end.range[3]] }
     }
 
+    initializers (nodes: Syntax[]): void {
+        for (const n of nodes) {
+            if (n.kind === 'default_value' || n.kind === 'validation_functions') n.named.forEach(v => this.visit(v))
+            else this.visit(n)
+        }
+        this.bind(new Set())
+    }
+
     private declaration (node: Syntax, part: Syntax): NamedRange {
         if (this.classes == null) return identifier(this.source, part)
         const name = this.source.slice(part.start, part.end)
@@ -150,10 +210,21 @@ export default class FunctionScope {
     }
 
     script (nodes: Syntax[]): Omit<CodeInfo['globalScope'], 'functionScopes'> {
-        nodes.forEach(n => this.visit(n))
+        this.statements(nodes)
         const { nestedScopes, ...bindings } = this.bind(new Set())
         if (nestedScopes.length > 0) throw unsupported
         return bindings
+    }
+
+    private statements (nodes: Syntax[]): void {
+        for (const node of nodes) {
+            // Without an output, load can bind names from the MAT-file in this scope.
+            if (node.kind === 'function_call' || node.kind === 'command') {
+                const name = node.named[0]
+                if (this.source.slice(name.start, name.end) === 'load') throw unsupported
+            }
+            this.visit(node)
+        }
     }
 
     private bind (outer: ReadonlySet<string>): Bindings {
@@ -168,13 +239,13 @@ export default class FunctionScope {
 
         const variableReferences: Identifier[] = []
         const functionOrUnboundReferences: Reference[] = []
-        for (const { reference, firstArgument, variableOnly, handle } of this.reads) {
+        for (const { reference, firstArgument, variableOnly, functionOnly } of this.reads) {
             const first = reference.components[0]
             if (variables.has(first.name)) {
-                if (handle === true) throw unsupported
+                if (functionOnly === true && reference.components.length === 1) throw unsupported
                 variableReferences.push(reference)
             } else if (this.types.has(first.name)) {
-                if (this.classes?.ambiguousName === first.name) throw unsupported
+                if (this.classes?.ambiguous?.has(first.name) === true) throw unsupported
                 this.data.classReferences.push(first)
             } else {
                 if (variableOnly === true) throw unsupported
@@ -193,7 +264,6 @@ export default class FunctionScope {
         const components = path.map(n => identifier(this.source, n))
         const first = components[0].range
         const last = components[components.length - 1].range
-        if (first[0] !== last[2]) throw unsupported
         return {
             name: components.map(c => c.name).join('.'),
             components,
@@ -202,51 +272,29 @@ export default class FunctionScope {
     }
 
     private record (node: Syntax, target?: Identifier[]): void {
-        const path = node.kind === 'field_expression' ? [...node.named] : [node]
-        // MATLAB ends an identifier at the first index. Later field
-        // names are not reads, but the arguments to later indices are.
-        const indexed = path.findIndex(n => n.kind === 'function_call')
-        const suffix = indexed >= 0 ? path.splice(indexed + 1) : []
-        const last = path[path.length - 1]
-        if (last.kind === 'indirect_access' && path.length > 1) {
-            const reference = this.reference(path.slice(0, -1))
-            target?.push(reference)
-            if (!this.lambdaParameters.has(reference.components[0].name)) this.reads.push({ reference })
-            last.named.forEach(n => this.visit(n))
+        const parts = node.kind === 'field_expression' ? node.named : [node]
+        const last = parts[parts.length - 1]
+        if (last.kind === 'function_call' && last.children[1].kind === '@') {
+            // A method can dispatch to an indirect superclass absent from the class header.
+            // A method file in a class folder has no header at all.
+            const [callee, superclass, values] = last.named
+            if (superclass.kind !== 'superclass' || target != null || !this.data.hasClassInfo) throw unsupported
+            this.data.classReferences.push(typeName(this.source, superclass))
+            this.reads.push({ reference: this.reference([...parts.slice(0, -1), callee]) })
+            if (values != null) this.visit(values)
             return
         }
 
-        let args: Syntax | undefined
-        let delimiter: string | undefined
-        if (last.kind === 'function_call') {
-            const [callee, open, values] = last.children
-            delimiter = open.kind
-            if (delimiter === '@' && values.kind === 'superclass' && this.classes != null) {
-                // A method can dispatch to an indirect superclass absent from the class header.
-                if (path.length !== 1 || suffix.length > 0 || target != null) throw unsupported
-                this.data.classReferences.push(typeName(this.source, values))
-                this.record(callee)
-                if (last.named[2] != null) this.visit(last.named[2])
-                return
-            }
-            if (delimiter !== '(' && delimiter !== '{') throw unsupported
-            if (callee.kind === 'field_expression' && callee.named[callee.named.length - 1]?.kind === 'indirect_access' &&
-                path.length === 1 && suffix.length === 0) {
-                this.record(callee, target)
-                if (values.kind === 'arguments') this.visit(values)
-                return
-            }
-            if (callee.kind === 'function_call' && callee.children[1].kind === '{' &&
-                path.length === 1 && suffix.length === 0 && target == null) {
-                this.visit(callee)
-                if (values.kind === 'arguments') this.visit(values)
-                return
-            }
-            path[path.length - 1] = callee
-            if (values.kind === 'arguments') args = values
-        }
+        // MATLAB ends an identifier at the first index or dynamic field. Later
+        // field names are not reads, but the expressions in later accesses are.
+        const path: Syntax[] = []
+        const rest: Access[] = []
+        flatten(node, path, rest)
         const reference = this.reference(path)
         target?.push(reference)
+        // Only the first access describes the name itself.
+        const delimiter = rest[0]?.open
+        const args = rest[0]?.args
         const first = args?.named[0]
         // MATLAB omits firstArgIdName for calls inside validators and defaults.
         const simple = !this.inArguments && path.length === 1 && first?.kind === 'identifier' &&
@@ -261,18 +309,15 @@ export default class FunctionScope {
                 variableOnly: colon || delimiter === '{'
             })
         }
-        if (args != null) this.visit(args)
-        for (const field of suffix) {
-            if (field.kind === 'identifier') continue
-            if (field.kind !== 'function_call' || field.named[0].kind !== 'identifier') throw unsupported
-            if (field.named[1] != null) this.visit(field.named[1])
+        for (const access of rest) {
+            if (access.args != null) this.visit(access.args)
         }
     }
 
     private visit (node: Syntax): void {
         const parts = node.named
         switch (node.kind) {
-            case 'string': case 'number': case 'spread_operator':
+            case 'metaclass_operator': case 'string': case 'number': case 'spread_operator':
             case 'return_statement': case 'continue_statement': case 'break_statement':
                 return
             case 'identifier': case 'function_call': case 'field_expression': case 'end_keyword':
@@ -299,17 +344,8 @@ export default class FunctionScope {
                 this.visit(rhs)
                 return
             }
-            case 'if_statement': case 'for_statement': case 'while_statement': case 'try_statement': case 'switch_statement': {
-                const start = node.children[0]
-                const end = node.last
-                if (end?.kind !== 'end' || !['if', 'for', 'parfor', 'while', 'try', 'switch'].includes(start.kind)) throw unsupported
-                const middleKeywordRanges = parts.filter(n =>
-                    ['else_clause', 'elseif_clause', 'catch_clause', 'case_clause', 'otherwise_clause'].includes(n.kind)
-                ).map(n => n.children[0].range)
-                parts.forEach(n => this.visit(n))
-                this.data.conditionalBlocks.push({ range: node.range, startKeywordRange: start.range, endKeywordRange: end.range, middleKeywordRanges })
-                return
-            }
+            case 'if_statement': case 'for_statement': case 'while_statement': case 'try_statement': case 'switch_statement':
+                break
             case 'catch_clause':
                 if (parts[0]?.kind === 'identifier') {
                     // The grammar also accepts a name from a later line, which MATLAB reads as a statement.
@@ -325,29 +361,45 @@ export default class FunctionScope {
                     if (arg.kind !== ',' && arg.kind !== '=' && node.children[i + 1]?.kind !== '=') this.visit(arg)
                 }
                 return
-            case 'handle_operator':
+            case 'handle_operator': {
                 if (parts.length === 0 || parts.some(n => n.kind !== 'identifier')) throw unsupported
-                this.reads.push({ reference: this.reference(parts), handle: true })
+                const reference = this.reference(parts)
+                if (!this.lambdaParameters.has(reference.components[0].name)) this.reads.push({ reference, functionOnly: true })
+                else if (parts.length === 1) throw unsupported
                 return
+            }
             case 'lambda': {
                 // Only free variables of an anonymous function belong to this scope.
                 const outer = this.lambdaParameters
                 this.lambdaParameters = new Set(outer)
                 if (parts.length === 2 && parts[0].kind === 'arguments') {
-                    for (const arg of parts[0].named) this.lambdaParameters.add(identifier(this.source, arg).name)
+                    for (const arg of parts[0].named) {
+                        if (arg.kind !== 'ignored_argument') this.lambdaParameters.add(identifier(this.source, arg).name)
+                    }
                 } else if (parts.length !== 1) throw unsupported
                 this.visit(parts[parts.length - 1])
                 this.lambdaParameters = outer
                 return
             }
             case 'command':
-                if (parts.length > 1 && !['clear', 'import', 'rehash'].includes(this.source.slice(parts[0].start, parts[0].end))) throw unsupported
-                this.record(parts[0])
+                if (this.source.slice(parts[0].start, parts[0].end) === 'import') {
+                    for (const item of parts.slice(1)) {
+                        const name = this.source.slice(item.start, item.end)
+                        const imported = name.slice(name.lastIndexOf('.') + 1)
+                        if (this.classes?.names.has(imported) === true) this.types.delete(imported)
+                    }
+                }
+                // With arguments, a variable name makes this an expression or an error in MATLAB.
+                this.reads.push({ reference: this.reference([parts[0]]), functionOnly: parts.length > 1 })
                 return
-            case 'block': case 'else_clause': case 'elseif_clause': case 'case_clause': case 'otherwise_clause': case 'range':
+            case 'block':
+                this.statements(parts)
+                return
+            case 'else_clause': case 'elseif_clause': case 'case_clause': case 'otherwise_clause': case 'range':
             case 'matrix': case 'row': case 'cell': case 'parenthesis': case '_expression':
             case 'binary_operator': case 'unary_operator': case 'comparison_operator':
             case 'boolean_operator': case 'not_operator': case 'postfix_operator':
+            case 'indirect_access': case 'parfor_options':
                 break
             default: throw unsupported
         }

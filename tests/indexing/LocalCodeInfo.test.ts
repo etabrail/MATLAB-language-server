@@ -301,15 +301,119 @@ describe('Local MATLAB index records', () => {
         assert.deepEqual(fn?.range, [5, 5, 5, 19])
     })
 
-    it('defers ambiguous bindings, incomplete buffers and unsupported classes to MATLAB', async () => {
+    it('keeps the leading identifier of a dynamic chain and evaluates all later indices in order', async () => {
+        const fn = await scope('y = x.(b)(1).name(callee(b)) + x.(b){2}.(b);')
+        assert.deepEqual(fn.variableReferences.slice(4).map(r => [r.name, r.range[1]]), [
+            ['x', 4], ['b', 7], ['b', 25], ['x', 31], ['b', 34], ['b', 41]
+        ])
+        assert.deepEqual(fn.functionOrUnboundReferences.map(r => [r.name, r.firstArgIdName]), [['callee', 'b']])
+        const fields = await scope('x.(b).c = 1;\nx.(b)(2).d = b;\nx.a{1}{b} = 3;\ny = x;')
+        assert.deepEqual(fields.variableDefinitions.map(r => r.name), ['x', 'b', 'y', 'x', 'x', 'x.a', 'y'])
+        const dynamic = await scope('y = x.(b)(1).(g);')
+        assert.deepEqual(dynamic.functionOrUnboundReferences.map(r => r.name), ['g'])
+        const dotted = await scope('y = tools. ...\n    run(x);')
+        assert.deepEqual(dotted.functionOrUnboundReferences, [{
+            name: 'tools.run', range: [1, 4, 2, 7],
+            components: [{ name: 'tools', range: [1, 4, 1, 9] }, { name: 'run', range: [2, 4, 2, 7] }]
+        }])
+    })
+
+    it('separates argument groups, repeated option names and ignored inputs', async () => {
+        const repeated = await scope([
+            'arguments', 'x double', 'end', 'arguments (Repeating)', 'b double', 'end',
+            'arguments (Output)', 'y single', 'end', 'y = x;'
+        ].join('\n'))
+        assert.deepEqual(repeated.argumentsBlocks.map(b => b.range), [[1, 0, 3, 3], [4, 0, 6, 3], [7, 0, 9, 3]])
+        assert.deepEqual(repeated.variableDefinitions.map(r => r.name), ['x', 'b', 'y', 'x', 'b', 'y', 'y'])
+        const output = await scope('arguments (Output)\ny double\nend\ny = x;')
+        assert.deepEqual(output.variableDefinitions.map(r => r.name), ['y', 'x', 'b', 'y', 'y'])
+        const grouped = await scope('arguments\nx double\nb.Mode string\nb.Name string\nend\ny = x;')
+        assert.deepEqual(grouped.variableDefinitions.map(r => r.name), ['x', 'b', 'b', 'x', 'b', 'y', 'y'])
+        const options = await localCodeInfo(wrap('arguments\nx double\nb.?tools.Options\nend\ny = x;'), file)
+        assert.deepEqual(options?.classReferences[1], { name: 'tools.Options', range: [3, 3, 3, 16] })
+        const ignored = await localCodeInfo('function y = probe(~, x)\narguments\n~ double\nx double\nend\ny = x;\nend\n', file)
+        assert.deepEqual(ignored?.classReferences.map(t => t.range), [[2, 2, 2, 8], [3, 2, 3, 8]])
+        assert.deepEqual(ignored?.globalScope.functionScopes[0].variableDefinitions.map(r => r.name), ['x', 'x', 'y', 'y'])
+    })
+
+    it('binds class attributes, initializers and superclass calls across methods', async () => {
+        const source = [
+            'classdef Probe < handle', 'properties (SetObservable, GetAccess=private) % Flags',
+            'A double = double.empty', 'end', 'methods', 'function y=foo(obj)', 'y=double(obj.A);', 'end', 'end', 'end'
+        ].join('\n')
+        const info = await localCodeInfo(source, '/work/Probe.m')
+        assert.deepEqual(info?.classReferences.map(r => r.name), ['Probe', 'handle', 'double', 'double', 'double'])
+        assert.equal(info?.globalScope.classScope?.properties[0].isPublic, false)
+        assert.deepEqual(info?.globalScope.classScope?.propertiesBlocks, [
+            { name: 'properties (SetObservable, GetAccess=private) % Flags', range: [1, 0, 3, 3] }
+        ])
+        const events = await localCodeInfo('classdef probe\nevents (NotifyAccess=private)\nChanged\nend\nend', file)
+        assert.deepEqual(events?.globalScope.classScope?.eventsBlocks, [
+            { name: 'events (NotifyAccess=private)', range: [1, 0, 3, 3] }
+        ])
+        const separated = await localCodeInfo('classdef probe\nmethods(Static); % Factory  \nend\nend', file)
+        assert.equal(separated?.globalScope.classScope?.methodsBlocks[0].name, 'methods(Static); % Factory')
+        const cls = await localCodeInfo([
+            'classdef Probe', 'methods', 'function y=run(obj)', 'y=Other.Constant;', 'end',
+            'function y=call(obj)', 'y=call@Other(obj);', 'end', 'end', 'end'
+        ].join('\n'), '/work/Probe.m')
+        assert.deepEqual(cls?.classReferences.map(r => [r.name, r.range[0]]), [['Probe', 0], ['Other', 3], ['Other', 6]])
+        const member = await localCodeInfo(wrap('x = fetch@tools.Parent(x,b);\ny = x;'), '/work/@Device/probe.m')
+        assert.deepEqual(member?.classReferences.map(r => r.name), ['tools.Parent'])
+        assert.equal(member?.globalScope.functionScopes[0].functionOrUnboundReferences[0].name, 'fetch')
+    })
+
+    it('keeps sections inside their branch and distinguishes continuations from text', async () => {
+        const nested = await localCodeInfo(wrap('%% Inside\ny = x;'), file)
+        assert.deepEqual(nested?.sections[1], { name: ['Inside'], range: [1, 0, 2, 6], isExplicit: true })
+        for (const header of ['if x > 0 % wait...', "if strcmp(x, '...')"]) {
+            const info = await localCodeInfo(wrap('y = 0;\n' + header + '\n%% Inner\ny = 1;\nend'), file)
+            assert.deepEqual(info?.sections.slice(1), [{ name: ['Inner'], range: [3, 0, 4, 6], isExplicit: true }])
+        }
+        const branch = await localCodeInfo(wrap('if x\n  y=x;\nelseif x > 0 && ...\n    b\n%% Next\n  y=b;\nend'), file)
+        assert.deepEqual(branch?.sections.slice(1), [{ name: ['Next'], range: [5, 0, 6, 6], isExplicit: true }])
+        const matrix = await localCodeInfo(wrap('y = [1 2\n%% Middle\n3 x];'), file)
+        assert.deepEqual(matrix?.sections, [{ name: ['Section1'], range: [0, 0, 5, 0], isExplicit: false }])
+    })
+
+    it('keeps conditional ranges inside block comments and binds only executable text', async () => {
+        const info = await localCodeInfo(wrap('%{\nif x\n%% Ghost\ny = hidden(x);\nelse\nfoo(x);\nend\n%}\ny = visible(b);'), file)
+        assert.deepEqual(info?.conditionalBlocks, [{
+            range: [2, 0, 7, 3], startKeywordRange: [2, 0, 2, 2], endKeywordRange: [7, 0, 7, 3], middleKeywordRanges: [[5, 0, 5, 4]]
+        }])
+        assert.deepEqual(info?.globalScope.functionScopes[0].functionOrUnboundReferences.map(r => r.name), ['visible'])
+        assert.deepEqual(info?.sections, [{ name: ['Section1'], range: [0, 0, 11, 0], isExplicit: false }])
+        const nested = await localCodeInfo('%{\nif x\n%{\nif y\nend\n%}\nend\n%}\n', file)
+        assert.deepEqual(nested?.conditionalBlocks.map(b => b.range), [[3, 0, 4, 3], [1, 0, 6, 3]])
+        assert.deepEqual(nested?.globalScope.functionOrUnboundReferences, [])
+    })
+
+    it('ends implicit scopes at the last statement or empty signature', async () => {
+        const block = await localCodeInfo('function y=probe(x)\ny=x;\nif x\ny=1;\nend', file)
+        assert.deepEqual(block?.globalScope.functionScopes[0].range, [0, 0, 4, 3])
+        const empty = await localCodeInfo('function probe(~, x)\n% Help\n', file)
+        assert.deepEqual(empty?.globalScope.functionScopes[0].range, [0, 0, 0, 20])
+        const groups = await localCodeInfo('function y = probe(x)\n%% First\ny = helper(x);\n%% Second\ny = y + 1;\n\nfunction z = helper(x)\n%% Inner\nz = x;\n', file)
+        assert.deepEqual(groups?.sections.map(r => r.range), [[0, 0, 9, 0], [1, 0, 2, 14], [3, 0, 4, 10], [7, 0, 8, 6]])
+    })
+
+    it('binds parallel options, command names and shadowed anonymous parameters', async () => {
+        const parallel = await scope('y = zeros(1, x);\nparfor (i = 1:x, b)\ny(i) = i;\nend')
+        assert.deepEqual(parallel.variableReferences.map(v => v.name), ['y', 'x', 'b', 'y', 'x', 'i', 'x', 'b', 'y', 'i', 'i'])
+        const closure = await scope('y = @(x) cellfun(@x.run, b);')
+        assert.deepEqual(closure.variableReferences.map(r => r.name), ['y', 'x', 'b', 'y', 'b'])
+        const command = await scope('hold on\ny=x;')
+        assert.deepEqual(command.functionOrUnboundReferences.map(r => r.name), ['hold'])
+        const assigned = await scope('info = load("data.mat");\ny = x + info.n;')
+        assert.deepEqual(assigned.variableReferences.slice(-2).map(r => r.name), ['x', 'info.n'])
+    })
+
+    it('defers ambiguous bindings and incomplete buffers to MATLAB', async () => {
         for (const code of [
             wrap('y = gain(x) + gain(:,1);'), wrap('y = methods ...\n {x};'),
-            wrap('y = gain(x,:);'), wrap('y = f(,);'), wrap('%% Inside\ny = x;'),
-            wrap('y = x.(b)(1).name(callee(b));'), wrap('y = x.(b)(1).(g);'),
-            'function y=probe(x)\ny=x;\nif x\ny=1;\nend',
-            wrap('arguments (Output)\ny double\nend\ny = x;'),
-            wrap('arguments\nx double\nb.Mode string\nb.Name string\nend\ny = x;'),
-            'classdef probe\nevents (NotifyAccess=private)\nChanged\nend\nend'
+            wrap('y = gain(x,:);'), wrap('y = f(,);'), wrap('y = x(1)(2);'),
+            wrap('load("data.mat", "info");\ny = x + info;'), wrap('a = x;\na -b\ny = a;'),
+            'function y=probe(x)\ny=helper(x);\nend\nfunction z=helper(x)\nz=x;\n'
         ]) assert.equal(await localCodeInfo(code, file), undefined, code)
         assert.equal((await localCodeInfo(wrap('y=x;'), '/work/other.m'))?.globalScope.functionScopes[0].isPublic, false)
     })

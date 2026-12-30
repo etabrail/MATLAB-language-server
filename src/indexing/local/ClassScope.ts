@@ -2,66 +2,81 @@
 
 import type { CodeInfo } from '../FileInfoIndex'
 import FunctionScope, { type ClassContext, identifier, typeName } from './FunctionScope'
-import { type Syntax, unsupported } from './MatlabSyntax'
+import { Syntax, unsupported } from './MatlabSyntax'
 
 type ClassRecord = NonNullable<CodeInfo['globalScope']['classScope']>
 
-const classFlag = /^(?:Hidden|Abstract|Sealed|CaseInsensitiveProperties|TruncatedProperties|ConstructOnLoad|HandleCompatible)(?:=(?:true|false))?$/
-const propertyFlag = /^(?:Constant|TestParameter|Hidden|Abstract|Dependent|SetAccess=immutable|(?:Access|GetAccess|SetAccess)=(?:private|public|protected))$/
-const methodFlag = /^(?:Test|TestClassSetup|TestMethodSetup|TestClassTeardown|TestMethodTeardown|Static|Hidden|Abstract|Sealed|Access=(?:private|public|protected))$/
-
 interface MemberBlock {
     members: Syntax[]
-    flags: string[]
+    isStatic: boolean
     isPublic: boolean
 }
 
-function memberFlag (source: string, attribute: Syntax): string {
-    const [name, value] = attribute.named
-    // The index records only the public flag. MATLAB marks class lists as public.
-    if (source.slice(name.start, name.end) === 'Access' && (value?.kind === 'cell' || value?.kind === 'metaclass_operator')) {
-        return 'Access=public'
+/** The grammar splits an overload of the indexing keyword across three sibling nodes. */
+function * methodDeclarations (source: string, members: Syntax[]): Iterable<Syntax> {
+    for (let i = 0; i < members.length; i++) {
+        const output = members[i]
+        if (output.kind !== 'function_signature' || output.last?.kind !== '=') {
+            yield output
+            continue
+        }
+        const name = members[i + 1]
+        const inputs = members[i + 2]
+        if (name?.kind !== 'identifier' || source.slice(name.start, name.end) !== 'end' ||
+            inputs?.kind !== 'function_signature' || inputs.children[0].kind !== '(' || inputs.last?.kind !== ')' ||
+            output.range[0] !== inputs.range[2] || output.named.length !== 1 || output.named[0].kind !== 'identifier') throw unsupported
+        const result = new Syntax('function_output', output.range, output.start, output.end)
+        result.named.push(...output.named)
+        const args = new Syntax('function_arguments', inputs.range, inputs.start, inputs.end)
+        args.named.push(...inputs.named)
+        const signature = new Syntax('function_signature', [output.range[0], output.range[1], inputs.range[2], inputs.range[3]], output.start, inputs.end)
+        signature.named.push(result, name, args)
+        yield signature
+        i += 2
     }
-    return source.slice(attribute.start, attribute.end).replace(/\s/g, '')
-        .replace(/=true$/, '').replace(/='(private|protected|public)'$/, '=$1')
 }
 
 function memberBlock (source: string, block: Syntax, record: ClassRecord): MemberBlock {
     if (block.last?.kind !== 'end') throw unsupported
     const attributes = block.named[0]?.kind === 'attributes' ? block.named[0] : undefined
-    const end = (attributes ?? block.children[0]).end
-    if (/^[ \t]*%/.test(source.slice(end))) throw unsupported
-    const header = { name: source.slice(block.start, end).split('\n', 1)[0], range: block.range }
-    const flags = attributes?.named.map(n => memberFlag(source, n)) ?? []
-    const isPublic = !flags.includes('Access=private') && !flags.includes('GetAccess=private')
+    // The index stores the first physical line, including separators and trailing comments.
+    const lineEnd = source.indexOf('\n', block.start)
+    const line = source.slice(block.start, lineEnd < 0 ? source.length : lineEnd)
+    const header = { name: line.trimEnd(), range: block.range }
+    let isPublic = true
+    let isStatic = false
+    // Only visibility and static dispatch contribute to the raw record.
+    for (const attr of attributes?.named ?? []) {
+        const [name, value] = attr.named
+        const key = source.slice(name.start, name.end)
+        const text = value == null ? 'true' : source.slice(value.start, value.end)
+        if ((key === 'Access' || key === 'GetAccess') && /^(?:private|'private'|"private")$/.test(text)) isPublic = false
+        if (key === 'Static') isStatic = text === 'true'
+    }
     const members = attributes == null ? block.named : block.named.slice(1)
     switch (block.kind) {
         case 'methods':
-            if (flags.some(f => !methodFlag.test(f))) throw unsupported
             record.methodsBlocks.push(header)
             break
         case 'properties':
-            if (flags.some(f => !propertyFlag.test(f))) throw unsupported
             record.propertiesBlocks.push(header)
             break
         case 'enumeration':
-            if (flags.length > 0) throw unsupported
             record.enumerationsBlocks.push(header)
             break
         case 'events':
-            if (flags.length > 0 || members.some(n => n.kind !== 'identifier')) throw unsupported
+            if (members.some(n => n.kind !== 'identifier')) throw unsupported
             record.eventsBlocks.push(header)
             break
         default: throw unsupported
     }
-    return { members, flags, isPublic }
+    return { members, isStatic, isPublic }
 }
 
 /** Collect all type names before resolving any method or property initializer. */
-export function classScope (source: string, node: Syntax, data: CodeInfo): ClassContext {
+export function classScope (source: string, node: Syntax, data: CodeInfo, superclasses: ReadonlySet<string>): ClassContext {
     if (node.last?.kind !== 'end') throw unsupported
     const attributes = node.named[0].kind === 'attributes' ? node.named[0] : undefined
-    if (attributes?.named.some(n => !classFlag.test(source.slice(n.start, n.end).replace(/\s/g, ''))) === true) throw unsupported
     const start = attributes == null ? 0 : 1
     const declaration = node.named[start]
     const declarationNameId = identifier(source, declaration)
@@ -98,10 +113,7 @@ export function classScope (source: string, node: Syntax, data: CodeInfo): Class
         for (const item of group.members) {
             const member = { ...identifier(source, item.named[0]), isPublic: group.isPublic }
             if (item.kind === 'enum') {
-                for (const value of item.named.slice(1)) {
-                    if (value.kind === 'number' || value.kind === 'string') continue
-                    if (value.kind !== 'unary_operator' || value.named[0].kind !== 'number') throw unsupported
-                }
+                initializers.push(...item.named.slice(1))
                 record.enumerations.push(member)
                 continue
             }
@@ -116,20 +128,27 @@ export function classScope (source: string, node: Syntax, data: CodeInfo): Class
         }
     }
 
-    const names = new Set(references.map(ref => ref.name))
-    for (const value of initializers) {
-        const expression = source.slice(value.start, value.end)
-        for (const name of names) {
-            if (expression.includes(name)) throw unsupported
-        }
+    const declarations = new Map<string, Syntax['range']>()
+    for (const ref of references) {
+        if (!declarations.has(ref.name)) declarations.set(ref.name, ref.range)
     }
-    // Only an actual use of the unqualified class name can conflict with an import.
-    const ambiguousName = data.package !== '' && /\bimport\s/.test(source) ? declarationNameId.name : undefined
-    const context = { names, ambiguousName }
+    const names = new Set(declarations.keys())
+    // Dispatch in another method can supply a superclass absent from the header.
+    for (const name of superclasses) names.add(name)
+    const count = references.length
+    new FunctionScope(source, data, { names }).initializers(initializers)
+    // A use before the first declaration can make subsequent method bindings ambiguous.
+    const ambiguous = new Set<string>()
+    for (const use of references.slice(count)) {
+        const first = declarations.get(use.name)
+        if (first == null || first[0] > use.range[0] ||
+            (first[0] === use.range[0] && first[1] > use.range[1])) ambiguous.add(use.name)
+    }
+    const context = { names, ambiguous }
     for (const group of methods) {
-        for (const method of group.members) {
+        for (const method of methodDeclarations(source, group.members)) {
             const fn = new FunctionScope(source, data, context).analyze(method, group.isPublic)
-            fn.isStaticMethod = group.flags.includes('Static')
+            fn.isStaticMethod = group.isStatic
             fn.isConstructor = fn.declarationNameId.name === declarationNameId.name
             record.nestedScopes.push(fn)
         }

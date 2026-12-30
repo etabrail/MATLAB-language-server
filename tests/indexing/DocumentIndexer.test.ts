@@ -108,7 +108,7 @@ describe('DocumentIndexer', () => {
             await release.promise
             return { result: [createRawCodeInfo('old', 0)] }
         })
-        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\narguments (Output)\ny double\nend\ny = x;\nend')
+        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\nload("values.mat", "scale");\ny = scale*x;\nend')
         const after = TextDocument.create(uri, 'matlab', 2, 'function y = test(x)\r\ny = callee(x);\r\nend\r\n')
         const first = indexer.indexDocumentWithResult(before, fileInfoIndex.markDocumentOpen(uri, 1))
         await started.promise
@@ -332,6 +332,16 @@ describe('DocumentIndexer', () => {
         assert.deepStrictEqual(updated.sections[0].range, [0, 0, 8, 0])
         assert.deepStrictEqual(raw, original)
         assert.deepStrictEqual(updateFunctionParse(updated, formatted, source), original)
+    })
+
+    it('refreshes a trailing section column when the last statement changes width', async () => {
+        const before = 'function probe(x)\nx=1;\n%% Last\nfunction y=helper\ny=2;\n'
+        const after = before.replace('y=2;', 'y=20;')
+        const info = await localCodeInfo(before, '/work/probe.m')
+        assert.ok(info)
+        const updated = updateFunctionParse(info, before, after) ?? await localCodeInfo(after, '/work/probe.m')
+        assert.deepStrictEqual(updated?.sections[1].range, [2, 0, 5, 5])
+        assert.deepStrictEqual(info.sections[1].range, [2, 0, 5, 4])
     })
 
     it('leaves section headings, block comments and changed expressions to MATLAB', () => {

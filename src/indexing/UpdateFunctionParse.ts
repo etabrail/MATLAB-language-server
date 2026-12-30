@@ -108,7 +108,13 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         }
     }
 
+    // A trailing newline can put a section endpoint on the empty row with the previous row's width.
+    const last = oldLines.length - 1
+    if (oldLines[last] === '' && shifts.has(last - 1) &&
+        data.sections.some(section => section.isExplicit && section.range[2] === last)) return
+
     if (rename != null) {
+        if (rename.from === 'load' || rename.to === 'load') return
         // A partial rename or a collision can change name resolution.
         if (new RegExp('\\b' + rename.to + '\\b').test(before) ||
             new RegExp('\\b' + rename.from + '\\b').test(after)) return
