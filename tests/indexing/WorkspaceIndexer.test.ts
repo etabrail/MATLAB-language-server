@@ -599,6 +599,39 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(mockMvm.feval.callCount, 3)
     })
 
+    for (const change of ['none', 'source', 'session', 'analysis limit', 'forced refresh']) {
+        it('checks the document record against disk during an @Class sibling scan after close with ' + change, async () => {
+            const root = await createTempWorkspace()
+            const file = path.join(root, '@Sensor', 'read.m')
+            const source = 'function y = read(obj)\ny = obj.Value;\nend\n'
+            const uri = await writeTextFile(file, source.replace(/\n/g, '\r\n'))
+            const session = sinon.stub(lifecycleManager, 'getEstablishedSessionRevision').returns('first')
+            sinon.stub(lifecycleManager, 'isLocalSession').get(() => true)
+            sinon.stub(lifecycleManager, 'getMatlabRelease').returns('R2026b')
+            const doc = TextDocument.create(uri, 'matlab', 1, source)
+            await indexer.indexDocumentWithResult(doc, fileInfoIndex.markDocumentOpen(uri, 1))
+            const original = fileInfoIndex.getEntry(uri)?.rawCodeInfo
+            assert.ok(original)
+            fileInfoIndex.markDocumentClosed(uri)
+            if (change === 'source') await writeTextFile(file, source.replace('Value', 'Other'))
+            if (change === 'session') session.returns('second')
+            if (change === 'analysis limit') currentSettings.maxFileSizeForAnalysis = 100
+            mockMvm.feval.resolves({ result: [makeMdaCell([{ filePath: file, status: 'skippedSizeLimit' }])] })
+            const result = await indexer.indexFiles([{ uri, fsPath: file, canonicalKey: canonicalFileKey(file) }], {
+                reuseUnchangedClosedFiles: change !== 'forced refresh'
+            })
+            if (change === 'none') {
+                sinon.assert.notCalled(mockMvm.feval)
+                assert.deepStrictEqual(result.indexedFiles, [uri])
+                assert.strictEqual(fileInfoIndex.getEntry(uri)?.rawCodeInfo, original)
+                assert.strictEqual(fileInfoIndex.getEntry(uri)?.normalizedSourceText, source)
+            } else {
+                sinon.assert.calledOnce(mockMvm.feval)
+                assert.deepStrictEqual(result.skippedFiles, [uri])
+            }
+        })
+    }
+
     for (const change of ['disk file', 'session', 'analysis limit']) {
         it(`parses the disk file again on discard after a change to the ${change}`, async () => {
             const root = await createTempWorkspace()

@@ -9,6 +9,7 @@ import { TextDocument } from 'vscode-languageserver-textdocument'
 import DocumentIndexer from '../../src/indexing/DocumentIndexer'
 import FileInfoIndex, { CodeInfo } from '../../src/indexing/FileInfoIndex'
 import Indexer from '../../src/indexing/Indexer'
+import localCodeInfo from '../../src/indexing/local/LocalCodeInfo'
 import updateFunctionParse from '../../src/indexing/UpdateFunctionParse'
 import MatlabLifecycleManager from '../../src/lifecycle/MatlabLifecycleManager'
 import { MatlabConnection } from '../../src/lifecycle/MatlabCommunicationManager'
@@ -107,7 +108,7 @@ describe('DocumentIndexer', () => {
             await release.promise
             return { result: [createRawCodeInfo('old', 0)] }
         })
-        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\ny = @(x) x;\nend')
+        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\narguments\nx double = 1\nend\ny = x;\nend')
         const after = TextDocument.create(uri, 'matlab', 2, 'function y = test(x)\r\ny = callee(x);\r\nend\r\n')
         const first = indexer.indexDocumentWithResult(before, fileInfoIndex.markDocumentOpen(uri, 1))
         await started.promise
@@ -122,6 +123,36 @@ describe('DocumentIndexer', () => {
         assert.strictEqual(entry?.indexedOpenVersion, 2)
         assert.strictEqual(entry.rawCodeInfo?.globalScope.functionScopes[0].functionOrUnboundReferences[0].name, 'callee')
         sinon.assert.calledOnce(mvm.feval)
+    })
+
+    it('matches a fresh parse across edits to loops, declarations and function-first scripts', async () => {
+        sinon.stub(matlabLifecycleManager, 'isLocalSession').get(() => true)
+        sinon.stub(matlabLifecycleManager, 'getMatlabRelease').returns('R2026b')
+        sinon.stub(matlabLifecycleManager, 'getEstablishedSessionRevision').returns('1:1')
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+        const mvm = getMockMvm()
+        mvm.isReady.returns(true)
+        indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+        let version = 0
+        for (const [body, from, to] of [
+            ['y = 0;\nfor i = 1:3\n    y = y + i;\nend\ny = y + 1;\nend', 'y + 1', 'y * x'],
+            ['for i = 1:3\n    disp(i);\nend\ny = x;\nend', 'y = x;', 'y = x + 1;'],
+            ['scale = 1;\npersistent last\nlast = x;\ny = last + x;\nend', 'scale = 1', 'scale = x'],
+            ['scale = 1;\nglobal last\nlast = x;\ny = last + x;\nend', 'scale = 1', 'scale = x'],
+            ['y = x + 1;\nend\nitem = 3;\nz = callee(item);', 'y = x', '% note\ny = x']
+        ]) {
+            const before = 'function y = test(x)\n' + body + '\n'
+            const after = before.replace(from, to)
+            for (const text of [before, after, before]) {
+                const doc = TextDocument.create(uri, 'matlab', ++version, text)
+                const token = version === 1 ? fileInfoIndex.markDocumentOpen(uri, version) : fileInfoIndex.markDocumentChanged(uri, version)
+                assert.strictEqual((await indexer.indexDocumentWithResult(doc, token)).status, 'ok')
+                const expected = await localCodeInfo(text, '/test.m')
+                assert.ok(expected)
+                assert.deepStrictEqual(fileInfoIndex.getEntry(uri)?.rawCodeInfo, expected, text)
+            }
+        }
+        sinon.assert.notCalled(mvm.feval)
     })
 
     it('applies the analysis limit to normalized UTF-16 length before parsing locally', async () => {

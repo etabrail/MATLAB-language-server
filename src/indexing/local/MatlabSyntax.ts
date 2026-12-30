@@ -89,10 +89,19 @@ export function prepareParser (): Promise<Parser | null> {
 }
 
 export function canParse (source: string, file: string): boolean {
-    return source.length <= MAX_SOURCE && file.endsWith('.m') && !/[\\/]@/.test(file) &&
-        /^(?:[ \t]*(?:%[^\n]*)?\n)*[ \t]*(?:function|classdef)\b/.test(source) &&
-        !/\r|^[ \t]*%(?:%|\{|\})|^[ \t]*(?:arguments|persistent|global|parfor|spmd|switch)\b/m.test(source) &&
-        !/^[ \t]*properties\b(?! \(Constant\))|@\s*\(\s*[^)\s]/m.test(source)
+    if (source.length > MAX_SOURCE || !file.endsWith('.m') || /\r|^[ \t]*spmd\b/m.test(source)) return false
+    if (source.includes('classdef') && /^[ \t]*(?:events[ \t]*(?:$|\()|(?:methods|properties)[^\n]*Access\s*=\s*\{?\s*\?)/m.test(source)) return false
+    // Skip the syntax tree for arguments blocks with validators, defaults or block attributes.
+    if (/^[ \t]*arguments\b/m.test(source)) {
+        let inputs = false
+        for (const line of source.split('\n')) {
+            if (/^\s*arguments\b/.test(line)) inputs = true
+            if (!inputs) continue
+            if (/^\s*end\b/.test(line)) inputs = false
+            else if (/[{=]|^\s*arguments\s*\(/.test(line)) return false
+        }
+    }
+    return true
 }
 
 /** A parse and its cursor never cross an await or survive the request. */

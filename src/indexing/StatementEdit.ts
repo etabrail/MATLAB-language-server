@@ -34,6 +34,17 @@ function atBoundary (scope: Scope, lines: string[], line: number, blocks: Block[
         ref.range[1] === lines[line].search(/\S/) && /^\s*[A-Za-z]\w*\s*=/.test(lines[line]))
 }
 
+// MATLAB lists declared names before assignments and loop variables after them, regardless of position.
+function hasGroupedNames (scope: Scope, lines: string[]): boolean {
+    for (let line = scope.range[0]; line <= scope.range[2]; line++) {
+        const col = lines[line].search(/\b(?:for|parfor|persistent|global)\b/)
+        // Skip comments and nested bodies. After a quote, a percent sign may belong to a string.
+        if (col < 0 || /^[^'"%]*%/.test(lines[line].slice(0, col))) continue
+        if (!scope.nestedScopes.some(child => child.range[0] < line && line < child.range[2])) return true
+    }
+    return false
+}
+
 /** Identify a run of assignments or a complete if block in one function. */
 export function planStatementEdit (
     data: CodeInfo, before: string[], after: string[], start: number, reserved: Set<string>
@@ -83,7 +94,9 @@ function planSplice (
     if (oldNames == null) return
     const newNames = readStatements(after, start, end + delta, enclosing, reserved, edit, oldNames)
     if (newNames == null) return
-    if (planCaptures(scope, before, after, start, end, oldNames, newNames, edit.captures)) return edit
+    if (!planCaptures(scope, before, after, start, end, oldNames, newNames, edit.captures)) return
+    // Both the splice and the rebound captures order records by position.
+    if (![scope, ...edit.captures.keys()].some(owner => hasGroupedNames(owner, before))) return edit
 }
 
 // Collect every target before classifying reads in this group.

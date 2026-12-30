@@ -1,107 +1,85 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import type { CodeInfo } from '../FileInfoIndex'
-import FunctionScope, { identifier } from './FunctionScope'
+import { classScope } from './ClassScope'
+import FunctionScope from './FunctionScope'
 import { canParse, prepareParser, Syntax, syntaxTree, unsupported } from './MatlabSyntax'
 import Logger from '../../logging/Logger'
 
-type ClassRecord = NonNullable<CodeInfo['globalScope']['classScope']>
+/** The implicit section and the last explicit section have different end columns in R2026b. */
+function sections (source: string, nodes: Syntax[]): CodeInfo['sections'] {
+    const lines = source.split('\n')
+    const last = lines.length - 1
+    if (!/^[ \t]*%%/m.test(source)) {
+        return [{ name: ['Section1'], range: [0, 0, last, lines[last].length], isExplicit: false }]
+    }
 
-function emptyRecord (source: string, folders: string[]): CodeInfo {
-    if (folders[folders.length - 1] === 'private') folders.pop()
-    const names: string[] = []
-    while (folders[folders.length - 1]?.startsWith('+')) {
-        const name = folders[folders.length - 1].slice(1)
-        folders.pop()
-        if (!/^[a-zA-Z]\w{0,62}$/.test(name)) throw unsupported
-        names.unshift(name)
-    }
-    const row = source.split('\n').length - 1
-    const column = source.length - 1 - source.lastIndexOf('\n')
-    return {
-        package: names.length > 0 ? [names.join('.')] : '',
-        sections: [{ name: ['Section1'], range: [0, 0, row, column], isExplicit: false }],
-        hasClassInfo: false,
-        classReferences: [],
-        globalScope: { variableDefinitions: [], variableReferences: [], globals: [], functionOrUnboundReferences: [], functionScopes: [] },
-        conditionalBlocks: []
-    }
-}
-
-/** Leave constructors, class-qualified references and typed properties to MATLAB. */
-function classRecord (source: string, node: Syntax, data: CodeInfo): ClassRecord {
-    if (node.last?.kind !== 'end') throw unsupported
-    const declarationNameId = identifier(source, node.named[0])
-    const result: ClassRecord = {
-        declarationNameId,
-        range: node.range,
-        isPublic: true,
-        baseClasses: [],
-        propertiesBlocks: [],
-        enumerationsBlocks: [],
-        methodsBlocks: [],
-        eventsBlocks: [],
-        properties: [],
-        enumerations: [],
-        nestedScopes: []
-    }
-    data.classReferences.push(declarationNameId)
-    for (const block of node.named.slice(1)) {
-        if (block.kind === 'superclasses') {
-            if (block.named.length !== 1) throw unsupported
-            const base = block.named[0]
-            const name = source.slice(base.start, base.end)
-            if (!/^[A-Za-z]\w*(?:\.[A-Za-z]\w*)*$/.test(name)) throw unsupported
-            result.baseClasses.push({ name, range: base.range })
-            data.classReferences.push(...result.baseClasses)
-            continue
+    // Only accept headings at top-level statement boundaries.
+    if (/^[ \t]*%\{/m.test(source)) throw unsupported
+    const starts = new Set(nodes.map(n => n.range[0]))
+    const result: CodeInfo['sections'] = []
+    let from = 0
+    let title = 'Section 1'
+    let explicit = false
+    for (let row = 0; row <= last; row++) {
+        const line = lines[row]
+        if (!/^[ \t]*%%/.test(line)) continue
+        let next = row + 1
+        while (next <= last && lines[next].trim() === '') next++
+        if (!/^%%[ \t]+\S/.test(line) || !starts.has(next)) throw unsupported
+        if (row > from) {
+            result.push({ name: [title], range: [from, 0, row - 1, lines[row - 1].length], isExplicit: explicit })
         }
-        if (block.last?.kind !== 'end') throw unsupported
-        const attributes = block.named[0]?.kind === 'attributes' ? block.named[0] : undefined
-        const header = source.slice(block.start, (attributes ?? block.children[0]).end)
-        if (header === 'properties (Constant)') {
-            result.propertiesBlocks.push({ name: header, range: block.range })
-            for (const property of block.named.slice(1)) {
-                if (property.kind !== 'property' || property.named.length !== 2 ||
-                    property.named[1].kind !== 'default_value') throw unsupported
-                result.properties.push({ ...identifier(source, property.named[0]), isPublic: true })
-            }
-            continue
-        }
-        if (!/^methods(?: \((?:Test|TestClassSetup|TestMethodSetup|TestClassTeardown|TestMethodTeardown|Static)\))?$/.test(header)) throw unsupported
-        result.methodsBlocks.push({ name: header, range: block.range })
-        for (const method of block.named) {
-            if (method === attributes) continue
-            const fn = new FunctionScope(source, data.conditionalBlocks).analyze(method, true)
-            fn.isStaticMethod = header === 'methods (Static)'
-            result.nestedScopes.push(fn)
-        }
+        title = line.slice(2).trim()
+        from = row
+        explicit = true
     }
-    // A mention in a property initializer or a trailing local function can also be a class reference.
-    const body = source.slice((node.named[1]?.kind === 'superclasses' ? node.named[1] : node.named[0]).end)
-    if (data.classReferences.some(c => body.includes(c.name))) throw unsupported
+    const column = lines[last] === '' ? lines[last - 1].length : lines[last].length
+    result.push({ name: [title], range: [from, 0, last, column], isExplicit: true })
     return result
 }
 
 function project (source: string, file: string, tree: Syntax): CodeInfo {
-    const folders = file.split(/[\\/]/)
-    const expected = folders[folders.length - 1].slice(0, -2)
-    folders.pop()
-    const data = emptyRecord(source, folders)
     const nodes = tree.named
     const first = nodes[0]
-    if (first?.kind === 'class_definition') {
-        data.hasClassInfo = true
-        data.globalScope.classScope = classRecord(source, first, data)
-        if (data.globalScope.classScope.declarationNameId.name !== expected) throw unsupported
+    if (first == null) throw unsupported
+    const folders = file.split(/[\\/]/)
+    const filename = folders[folders.length - 1]
+    folders.pop()
+    const expected = filename.slice(0, -2)
+    const packages = folders.filter(f => f.startsWith('+')).map(f => f.slice(1))
+    if (packages.some(name => !/^[a-zA-Z]\w{0,62}$/.test(name))) throw unsupported
+    const classFile = first.kind === 'class_definition'
+    const classFolder = folders.length > 0 && folders[folders.length - 1].startsWith('@')
+    const data: CodeInfo = {
+        package: packages.length > 0 ? [packages.join('.')] : '',
+        sections: sections(source, nodes),
+        hasClassInfo: classFile || classFolder,
+        classReferences: [],
+        globalScope: { variableDefinitions: [], variableReferences: [], globals: [], functionOrUnboundReferences: [], functionScopes: [] },
+        conditionalBlocks: []
     }
-    for (const node of nodes.slice(data.hasClassInfo ? 1 : 0)) {
-        const fn = new FunctionScope(source, data.conditionalBlocks).analyze(node, node === first)
-        if (node === first && fn.declarationNameId.name !== expected) throw unsupported
+    if (classFolder) data.classDefFolder = file.slice(0, -filename.length - 1)
+
+    const classes = classFile ? classScope(source, first, data) : undefined
+    if (classFile && data.globalScope.classScope?.declarationNameId.name !== expected) throw unsupported
+    const statements: Syntax[] = []
+    for (const node of classFile ? nodes.slice(1) : nodes) {
+        if (node.kind !== 'function_definition') {
+            if (data.hasClassInfo) throw unsupported
+            statements.push(node)
+            continue
+        }
+        const primary = !classFile && data.globalScope.functionScopes.length === 0
+        const fn = new FunctionScope(source, data, classes).analyze(node, primary)
+        if (fn.declarationNameId.name !== expected) fn.isPublic = false
         data.globalScope.functionScopes.push(fn)
     }
-    if (nodes.length === 0) throw unsupported
-    // Nested functions can occur before a later block in the parent.
+    if (statements.length > 0) {
+        Object.assign(data.globalScope, new FunctionScope(source, data).script(statements))
+    }
+    // MATLAB emits class uses in source order and nested blocks in closing order.
+    data.classReferences.sort((a, b) => a.range[0] === b.range[0] ? a.range[1] - b.range[1] : a.range[0] - b.range[0])
     data.conditionalBlocks.sort((a, b) => a.range[2] === b.range[2] ? a.range[3] - b.range[3] : a.range[2] - b.range[2])
     return data
 }

@@ -400,7 +400,8 @@ export default class Indexer {
             }
 
             const slice = files.slice(start, start + batchSize)
-            const closedTargets: Array<{ file: DiscoveredFile, token: IndexWriteToken }> = []
+            const closedTargets: Array<{ file: DiscoveredFile, token: IndexWriteToken, prior?: DiskParse }> = []
+            let checkSiblings = false
 
             for (const file of slice) {
                 const existing = reuseUnchangedClosedFiles ? this.fileInfoIndex.getEntry(file.uri) : undefined
@@ -460,7 +461,20 @@ export default class Indexer {
                     }
                     continue
                 }
-                closedTargets.push({ file, token })
+                // A sibling scan can observe didClose before the disk reindex finishes.
+                // Capture the document record with its generation before reading the next sibling.
+                let prior: DiskParse | undefined
+                if (existing?.uri === file.uri && existing.generation === token.generation &&
+                    existing.status === 'ok' && existing.codeInfo?.classDefFolder != null &&
+                    existing.rawByteSha256 == null && existing.normalizedSourceText != null &&
+                    existing.rawCodeInfo != null && context.session != null) {
+                    const saved = this.parseContexts.get(existing.rawCodeInfo)
+                    if (saved?.session === context.session && saved.analysisLimit === analysisLimit) {
+                        prior = { uri: file.uri, source: existing.normalizedSourceText, codeInfo: existing.rawCodeInfo }
+                        checkSiblings = true
+                    }
+                }
+                closedTargets.push({ file, token, prior })
             }
 
             if (closedTargets.length === 0) {
@@ -481,13 +495,20 @@ export default class Indexer {
                 lookupMs += performance.now() - lookupStart
             }
             const sources = new Map<string, DiskSource>()
-            if (sourceBatchSize != null) {
+            if (sourceBatchSize != null || checkSiblings) {
                 const sourceStart = performance.now()
-                await Promise.all(closedTargets.map(async ({ file }) => {
+                await Promise.all(closedTargets.map(async ({ file, prior }) => {
                     if (resultByKey.has(file.canonicalKey)) return
+                    if (sourceBatchSize == null && prior == null) return
                     try {
-                        sources.set(file.fsPath, this.diskSource(await fs.readFile(file.fsPath)))
+                        const source = this.diskSource(await fs.readFile(file.fsPath))
+                        if (prior?.source === source.normalizedSource) {
+                            resultByKey.set(file.canonicalKey, { filePath: file.fsPath, status: 'ok', codeData: prior.codeInfo, ...source })
+                        } else if (sourceBatchSize != null) {
+                            sources.set(file.fsPath, source)
+                        }
                     } catch (err) {
+                        if (sourceBatchSize == null) return // Let the MATLAB disk reader handle this file.
                         resultByKey.set(file.canonicalKey, {
                             filePath: file.fsPath,
                             status: 'error',

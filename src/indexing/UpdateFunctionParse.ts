@@ -59,6 +59,9 @@ function planLayoutEdit (data: CodeInfo, before: string[], after: string[], firs
 export default function updateFunctionParse (data: CodeInfo, before: string, after: string): CodeInfo | undefined {
     if (data.hasClassInfo || data.globalScope.functionScopes.length === 0 ||
         !/^\s*function\b/.test(before) || /\.\.\.|^\s*%\{|\barguments\b/m.test(before)) return
+    // A script can start with a function. Only identifiers inside functions are relocated below.
+    const { variableDefinitions, variableReferences, functionOrUnboundReferences } = data.globalScope
+    if (variableDefinitions.length > 0 || variableReferences.length > 0 || functionOrUnboundReferences.length > 0) return
 
     const oldLines = before.split('\n')
     const newLines = after.split('\n')
@@ -156,7 +159,7 @@ export default function updateFunctionParse (data: CodeInfo, before: string, aft
         if (rename != null && ref.firstArgIdName === rename.from) result = { ...result, firstArgIdName: rename.to }
         return result
     }
-    // MATLAB emits blocks in closing order. Identifiers follow their starting positions.
+    // MATLAB emits blocks in closing order. Identifiers in an accepted edit follow their starting positions.
     const splice = <T extends { range: Span }>(
         items: T[], transform: (item: T) => T, added?: T[], edge: 0 | 2 = 0
     ): T[] => {
