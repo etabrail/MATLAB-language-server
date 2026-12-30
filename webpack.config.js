@@ -18,7 +18,8 @@ const config = {
     resolve: {
         extensions: ['.ts', '.js']
     },
-    externals: ["chokidar"],
+    // Keep the parser runtime beside its WASM assets in the standalone release.
+    externals: ['chokidar', 'web-tree-sitter', '@lumis-sh/wasm-matlab'],
     module: {
         rules: [
             {

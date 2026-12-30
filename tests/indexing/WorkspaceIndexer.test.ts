@@ -680,6 +680,22 @@ describe('WorkspaceIndexer & Indexer (Phase 1)', () => {
         assert.strictEqual(mockMvm.feval.callCount, 3)
     })
 
+    it('drops a cached local disk record when the analysis limit shrinks', async () => {
+        sinon.stub(lifecycleManager, 'isLocalSession').get(() => true)
+        sinon.stub(lifecycleManager, 'getMatlabRelease').returns('R2026b')
+        sinon.stub(lifecycleManager, 'getEstablishedSessionRevision').returns('1:1')
+        const source = 'function visit()\n    callee();\nend\n'
+        const uri = await writeTextFile(path.join(await createTempWorkspace(), 'visit.m'), source)
+        currentSettings = createSettings({ maxFileSizeForAnalysis: source.length })
+        assert.strictEqual((await indexer.ensureClosedFileIndexedFromDisk(uri)).status, 'ok')
+        assert.ok(fileInfoIndex.hasCodeInfo(uri))
+
+        currentSettings = createSettings({ maxFileSizeForAnalysis: source.length - 1 })
+        assert.strictEqual((await indexer.ensureClosedFileIndexedFromDisk(uri)).status, 'skippedSizeLimit')
+        assert.strictEqual(fileInfoIndex.hasCodeInfo(uri), false)
+        sinon.assert.notCalled(mockMvm.feval)
+    })
+
     it('enforces UTF-16 maxFileSizeForAnalysis with single BOM strip and CRLF normalization before MVM parsing', async () => {
         const root = await createTempWorkspace()
         // BOM (3 bytes) + CRLF (2 bytes -> 1 LF) + non-BMP 🚀 (4 bytes -> 2 UTF-16 units)

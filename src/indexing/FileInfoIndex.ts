@@ -31,7 +31,7 @@ interface RawConditionalBlock {
  * Representation of a file's code data
  */
 export interface CodeInfo {
-    package: string
+    package: string | string[]
     sections: RawSectionInfo[]
     classReferences: RawNamedRange[]
     globalScope: GlobalScope
@@ -119,7 +119,9 @@ interface RawScopedNamedRange extends RawNamedRange {
     isPublic: boolean
 }
 
-interface RawSectionInfo extends RawNamedRange {
+interface RawSectionInfo {
+    name: string | string[]
+    range: RangeArray
     isExplicit: boolean
 }
 
@@ -1196,7 +1198,7 @@ export class MatlabCodeInfo {
     readonly classDefFolder?: string
 
     constructor (readonly uri: string, rawCodeInfo: CodeInfo, readonly associatedClassInfo?: MatlabClassInfo) {
-        this.package = rawCodeInfo.package ?? ''
+        this.package = Array.isArray(rawCodeInfo.package) ? rawCodeInfo.package.join('.') : rawCodeInfo.package ?? ''
         this.classDefFolder = rawCodeInfo.classDefFolder != null && rawCodeInfo.classDefFolder.length > 0
             ? toCanonicalFileUri(rawCodeInfo.classDefFolder)
             : undefined

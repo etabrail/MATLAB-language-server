@@ -7,6 +7,8 @@ import * as path from 'path'
 import MatlabLifecycleManager from '../lifecycle/MatlabLifecycleManager'
 import FileInfoIndex, { CodeInfo, FileIndexEntry, IndexWriteToken } from './FileInfoIndex'
 import updateFunctionParse from './UpdateFunctionParse'
+import localCodeInfo from './local/LocalCodeInfo'
+import { prepareParser } from './local/MatlabSyntax'
 import withLocalReply from '../mvm/LocalReply'
 import ParseResultStore, { computeParserId } from './ParseResultStore'
 import ConfigurationManager from '../lifecycle/ConfigurationManager'
@@ -369,6 +371,7 @@ export default class Indexer {
 
         const { maxFileSizeForAnalysis: analysisLimit, workspaceIndexSourceBatchSize } = await ConfigurationManager.getConfiguration()
         const context = { session: this.matlabLifecycleManager.getEstablishedSessionRevision(), analysisLimit }
+        if (this.canParseLocally(context.session)) void prepareParser()
         // Keep the disk reader's early size rejection when analysis is limited.
         const sourceBatchSize = analysisLimit === 0 ? workspaceIndexSourceBatchSize : undefined
         const batchSize = Math.max(1, options.batchSize ?? sourceBatchSize ?? DEFAULT_INDEX_BATCH_SIZE)
@@ -958,9 +961,21 @@ export default class Indexer {
         }
     }
 
+    private canParseLocally (session: string | null): boolean {
+        return session != null && this.matlabLifecycleManager.isLocalSession &&
+            this.matlabLifecycleManager.getMatlabRelease() === 'R2026b' && process.env.MATLABLS_LOCAL_PARSER !== 'off'
+    }
+
     private async requestParse (
         normalizedCode: string, filePath: string, analysisLimit: number, session: string | null
     ): Promise<ParseResult> {
+        if (this.canParseLocally(session)) {
+            const codeInfo = await localCodeInfo(normalizedCode, filePath)
+            if (codeInfo != null) {
+                this.parseContexts.set(codeInfo, { session, analysisLimit })
+                return { status: 'ok', codeInfo }
+            }
+        }
         const request = async (replyId?: string): Promise<{ result: unknown[] } | { error: { msg?: string } }> => {
             const args: unknown[] = [normalizedCode, filePath, analysisLimit]
             if (replyId != null) args.push(replyId)

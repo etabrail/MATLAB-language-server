@@ -92,6 +92,88 @@ describe('DocumentIndexer', () => {
         sinon.restore()
     })
 
+    it('commits a new local function before an older MATLAB fallback and ignores its late reply', async () => {
+        sinon.stub(matlabLifecycleManager, 'isLocalSession').get(() => true)
+        sinon.stub(matlabLifecycleManager, 'getMatlabRelease').returns('R2026b')
+        sinon.stub(matlabLifecycleManager, 'getEstablishedSessionRevision').returns('1:1')
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+        const mvm = getMockMvm()
+        mvm.isReady.returns(true)
+        indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+        const started = createDeferred()
+        const release = createDeferred()
+        mvm.feval.callsFake(async () => {
+            started.resolve()
+            await release.promise
+            return { result: [createRawCodeInfo('old', 0)] }
+        })
+        const before = TextDocument.create(uri, 'matlab', 1, 'function y = test(x)\ny = @(x) x;\nend')
+        const after = TextDocument.create(uri, 'matlab', 2, 'function y = test(x)\r\ny = callee(x);\r\nend\r\n')
+        const first = indexer.indexDocumentWithResult(before, fileInfoIndex.markDocumentOpen(uri, 1))
+        await started.promise
+        try {
+            const second = await indexer.indexDocumentWithResult(after, fileInfoIndex.markDocumentChanged(uri, 2))
+            assert.strictEqual(second.status, 'ok')
+        } finally {
+            release.resolve()
+        }
+        assert.strictEqual((await first).status, 'stale')
+        const entry = fileInfoIndex.getEntry(uri)
+        assert.strictEqual(entry?.indexedOpenVersion, 2)
+        assert.strictEqual(entry.rawCodeInfo?.globalScope.functionScopes[0].functionOrUnboundReferences[0].name, 'callee')
+        sinon.assert.calledOnce(mvm.feval)
+    })
+
+    it('applies the analysis limit to normalized UTF-16 length before parsing locally', async () => {
+        sinon.stub(matlabLifecycleManager, 'isLocalSession').get(() => true)
+        sinon.stub(matlabLifecycleManager, 'getMatlabRelease').returns('R2026b')
+        sinon.stub(matlabLifecycleManager, 'getEstablishedSessionRevision').returns('1:1')
+        const configuration = sinon.stub(ConfigurationManager, 'getConfiguration')
+        const mvm = getMockMvm()
+        mvm.isReady.returns(true)
+        indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+        const normalized = 'function y = test(x)\ny = "🧮" + callee(x);\nend\n'
+        const text = normalized.replaceAll('\n', '\r\n')
+        for (const [version, limit, status] of [
+            [1, normalized.length - 1, 'skippedSizeLimit'],
+            [2, normalized.length, 'ok']
+        ] as const) {
+            configuration.resolves({ maxFileSizeForAnalysis: limit } as Settings)
+            const doc = TextDocument.create(uri, 'matlab', version, text)
+            const result = await indexer.indexDocumentWithResult(doc, fileInfoIndex.markDocumentOpen(uri, version))
+            assert.strictEqual(result.status, status)
+        }
+        sinon.assert.notCalled(mvm.feval)
+    })
+
+    it('uses MATLAB for remote sessions, unverified releases and an explicit local parser opt-out', async () => {
+        const local = sinon.stub(matlabLifecycleManager, 'isLocalSession')
+        const release = sinon.stub(matlabLifecycleManager, 'getMatlabRelease')
+        const revision = sinon.stub(matlabLifecycleManager, 'getEstablishedSessionRevision')
+        sinon.stub(ConfigurationManager, 'getConfiguration').resolves({ maxFileSizeForAnalysis: 0 } as Settings)
+        const mvm = getMockMvm()
+        mvm.isReady.returns(true)
+        mvm.feval.resolves({ result: [createRawCodeInfo('fromMatlab', 0)] })
+        indexer = new Indexer(matlabLifecycleManager, mvm, fileInfoIndex)
+        const original = process.env.MATLABLS_LOCAL_PARSER
+        try {
+            for (let n = 1; n <= 3; n++) {
+                local.get(() => n !== 1)
+                release.returns(n === 2 ? 'R2025a' : 'R2026b')
+                revision.returns(String(n))
+                if (n === 3) process.env.MATLABLS_LOCAL_PARSER = 'off'
+                const doc = TextDocument.create(uri, 'matlab', n, 'function y=test(x)\ny=f(x);\nend\n')
+                const result = await indexer.indexDocumentWithResult(doc, fileInfoIndex.markDocumentOpen(uri, n))
+                assert.strictEqual(result.status, 'ok')
+                assert.ok(fileInfoIndex.getCodeInfo(uri)?.globalScopeInfo.functionScopes.has('fromMatlab'))
+            }
+        } finally {
+            if (original === undefined) delete process.env.MATLABLS_LOCAL_PARSER
+            else process.env.MATLABLS_LOCAL_PARSER = original
+        }
+        sinon.assert.callCount(mvm.feval, 3)
+    })
+
     function nestedParse (): CodeInfo {
         const raw = createRawCodeInfo('main', 0)
         const root = raw.globalScope.functionScopes[0]

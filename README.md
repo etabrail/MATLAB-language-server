@@ -72,6 +72,18 @@ ls_specific_settings:
 
 Both Serena and this server enforce exact protocol version matching (`v56`). Update and rebuild both checkouts together when upgrading protocol versions.
 
+### Local document indexing
+
+With a local MATLAB R2026b session, the server can index new and changed function files and simple classes in process.
+It uses the packaged WebAssembly builds of Tree-sitter and the MATLAB grammar.
+Run `npm run project-install-clean` after updating an existing source checkout.
+The release archive includes both runtimes.
+
+MATLAB still handles workspace batches and resolves paths.
+Unsupported syntax, ambiguous bindings, parser errors, and files over 32 Ki UTF-16 code units go to the MATLAB document handler.
+Other MATLAB releases and remote sessions use the existing MATLAB path.
+To disable local parsing for comparison, set `MATLABLS_LOCAL_PARSER=off` before starting the server.
+
 ## Clients
 MATLAB language server supports these editors and agent clients:
 * Serena — [etabrail/serena](https://github.com/etabrail/serena) (paired Analysis Protocol v56 client for LLM coding agents)
