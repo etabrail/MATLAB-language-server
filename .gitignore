@@ -3,6 +3,7 @@ dist
 node_modules
 
 *.asv
+/src/lifecycle/faye.generated.cjs
 
 # TypeScript cache
 *.tsbuildinfo

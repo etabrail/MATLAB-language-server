@@ -1,0 +1,37 @@
+Index: tunnel-agent/index.js
+===================================================================
+--- tunnel-agent/index.js
++++ tunnel-agent/index.js
+@@ -122,5 +122,5 @@
+   var connectOptions = mergeOptions({}, self.proxyOptions,
+     { method: 'CONNECT'
+-    , path: options.host + ':' + options.port
++    , path: (net.isIPv6(options.host) ? '[' + options.host + ']' : options.host) + ':' + options.port
+     , agent: false
+     }
+@@ -134,4 +134,5 @@
+   debug('making CONNECT request')
+   var connectReq = self.request(connectOptions)
++  options.request.pendingConnect = connectReq
+   connectReq.useChunkedEncodingByDefault = false // for v0.6
+   connectReq.once('response', onResponse) // for v0.6
+@@ -154,4 +155,5 @@
+
+   function onConnect(res, socket, head) {
++    delete options.request.pendingConnect
+     connectReq.removeAllListeners()
+     socket.removeAllListeners()
+@@ -172,4 +174,5 @@
+
+   function onError(cause) {
++    delete options.request.pendingConnect
+     connectReq.removeAllListeners()
+
+@@ -201,5 +204,6 @@
+     // 0 is dummy port for v0.6
+     var secureSocket = tls.connect(0, mergeOptions({}, self.options,
+-      { servername: options.host
++      { host: options.host
++      , servername: net.isIP(options.host) ? undefined : options.host
+       , socket: socket
+       }

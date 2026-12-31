@@ -120,6 +120,10 @@ describe('buildReleaseArchive', () => {
             assert.ok(entries.has('node_modules/@lumis-sh/wasm-matlab/tree-sitter-matlab.wasm'))
             assert.ok(entries.has('package.json'))
             assert.ok(entries.has('LICENSE'))
+            const notices = entries.get('MATLAB-CLIENT-NOTICES.txt')!.toString('utf8')
+            assert.match(notices, /node_modules\/faye-websocket/)
+            assert.match(notices, /node_modules\/tunnel-agent/)
+            assert.match(notices, /Copyright 2009-\d+ James Coglan/)
             assert.ok(entries.has('release-manifest.json'))
             const embeddedManifest = JSON.parse(entries.get('release-manifest.json')!.toString('utf8'))
             assert.strictEqual(embeddedManifest.protocolVersion, 56)
@@ -205,6 +209,9 @@ describe('buildReleaseArchive', () => {
         try {
             const res = buildReleaseArchive({ outputDir: outDir })
             const entries = listTarEntries(res.archivePath)
+            if (fs.existsSync(realEntry + '.LICENSE.txt')) {
+                assert.deepStrictEqual(entries.get('out/index.js.LICENSE.txt'), fs.readFileSync(realEntry + '.LICENSE.txt'))
+            }
             for (const [relPath, content] of entries.entries()) {
                 const dest = path.join(extractDir, relPath)
                 fs.mkdirSync(path.dirname(dest), { recursive: true })

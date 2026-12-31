@@ -128,6 +128,18 @@ function collectRuntimeClosure (repoRoot, externals) {
     }
 }
 
+// Webpack inlines Faye, so the runtime package copy does not include its notices.
+function matlabClientNotices (repoRoot) {
+    const notices = ['This release modifies Faye, faye-websocket and tunnel-agent for MATLAB transport and shutdown.']
+    for (const [name, dir] of collectRuntimeClosure(repoRoot, ['faye']).packageDirs) {
+        // csprng and sequin publish the MIT notice in their README.
+        const license = fs.readdirSync(dir).find(file => /^LICENSE(\.md|\.txt)?$/i.test(file))
+        const text = fs.readFileSync(path.join(dir, license ?? 'README.md'), 'utf8')
+        notices.push(name, license ? text : text.split('## License').at(-1))
+    }
+    return Buffer.from(notices.join('\n\n'), 'utf8')
+}
+
 function collectRegularFiles (rootDir, archivePrefix, options = {}) {
     const skipDirNames = new Set(options.skipDirNames ?? [])
     const entries = []
@@ -380,11 +392,17 @@ function buildReleaseArchive (options = {}) {
 
     const entries = [
         { archivePath: 'LICENSE', content: fs.readFileSync(licensePath), mode: 0o644 },
+        { archivePath: 'MATLAB-CLIENT-NOTICES.txt', content: matlabClientNotices(repoRoot), mode: 0o644 },
         { archivePath: 'package.json', content: Buffer.from(JSON.stringify(runtimePackageJson, null, 2) + '\n', 'utf8'), mode: 0o644 },
         { archivePath: 'release-manifest.json', content: Buffer.from(JSON.stringify(embeddedManifest, null, 2) + '\n', 'utf8'), mode: 0o644 },
         { archivePath: 'out/index.js', content: fs.readFileSync(entryScriptSource), mode: 0o644 },
         ...collectRegularFiles(matlabDir, 'matlab')
     ]
+
+    const webpackNotices = entryScriptSource + '.LICENSE.txt'
+    if (fs.existsSync(webpackNotices)) {
+        entries.push({ archivePath: 'out/index.js.LICENSE.txt', content: fs.readFileSync(webpackNotices), mode: 0o644 })
+    }
 
     for (const [archivePrefix, absDir] of packageDirs) {
         entries.push(...collectRegularFiles(absDir, archivePrefix, { skipDirNames: ['node_modules', '.bin'] }))

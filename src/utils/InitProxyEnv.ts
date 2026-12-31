@@ -2,6 +2,5 @@
 
 import { cacheAndClearProxyEnvironmentVariables } from './ProxyUtils'
 
-// Cache and clear proxy environment variables before modules such as MatlabCommunicationManager
-// are imported and capture proxy settings at module evaluation time.
+// Keep Faye traffic to local MATLAB off the proxy. MatlabSession passes the cached settings to MATLAB.
 cacheAndClearProxyEnvironmentVariables()

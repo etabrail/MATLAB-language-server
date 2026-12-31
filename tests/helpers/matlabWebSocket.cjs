@@ -34,6 +34,7 @@ async function checkSocket (target, host, port, servername, viaProxy) {
         // Faye probes WebSocket while the Bayeux handshake is in flight.
         // Reply with a cookie and check the next HTTP request.
         const request = send.firstCall.returnValue
+        assert.equal(send.firstCall.args[0].host, host)
         const [hello] = JSON.parse(request.read().toString())
         assert.equal(hello.channel, '/meta/handshake')
         const domain = host.endsWith('.example.com') ? '; Domain=example.com' : ''
@@ -66,7 +67,9 @@ async function checkSocket (target, host, port, servername, viaProxy) {
         if (!viaProxy) assert.equal(Number(options.port), port)
         assert.equal(options.servername, servername)
 
+        let pendingTunnel
         if (viaProxy) {
+            const pending = send.lastCall
             // Exercise the separate tunnel used for HTTPS long polling.
             const [poll] = send.firstCall.args
             poll.agent.addRequest({ onSocket () {} }, poll)
@@ -79,7 +82,24 @@ async function checkSocket (target, host, port, servername, viaProxy) {
             assert.equal(tlsOptions.socket, stream)
             assert.equal(tlsOptions.host, host)
             assert.equal(tlsOptions.servername, servername)
+
+            // Leave the next CONNECT unanswered when the session closes.
+            pending.args[0].agent.addRequest(pending.returnValue, pending.args[0])
+            pendingTunnel = send.lastCall.returnValue
         }
+
+        // Faye splits batches at 2048 characters. Each message must keep its
+        // own batch's request so close can cancel every outstanding POST.
+        const start = send.callCount
+        if (viaProxy) connection.publish('/MobileWSB/ClientMsg', { text: 'small' })
+        connection.publish('/MobileWSB/ClientMsg', { text: 'x'.repeat(4096) })
+        await clock.tickAsync(10)
+        const posts = send.getCalls().slice(start)
+        assert.equal(posts.length, viaProxy ? 2 : 1)
+        connection.close()
+        await clock.tickAsync(1100)
+        for (const post of posts) assert.ok(post.returnValue.destroyed)
+        if (pendingTunnel) assert.ok(pendingTunnel.destroyed)
     } finally {
         connection.close()
         sinon.restore()

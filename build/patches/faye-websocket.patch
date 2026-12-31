@@ -1,0 +1,21 @@
+Index: faye-websocket/lib/faye/websocket/client.js
+===================================================================
+--- faye-websocket/lib/faye/websocket/client.js
++++ faye-websocket/lib/faye/websocket/client.js
+@@ -47,3 +47,3 @@
+
+-  netOptions.host = socketTLS.host = endpoint.hostname;
++  netOptions.host = socketTLS.host = url.urlToHttpOptions(endpoint).hostname;
+   netOptions.port = socketTLS.port = port;
+@@ -51,3 +51,3 @@
+   originTLS.ca = originTLS.ca || options.ca;
+-  socketTLS.servername = socketTLS.servername || endpoint.hostname;
++  if (!net.isIP(socketTLS.host)) socketTLS.servername = socketTLS.servername || socketTLS.host;
+
+@@ -85,3 +85,5 @@
+     if (secure) {
+-      var options = { socket: self._stream, servername: uri.hostname };
++      var host = url.urlToHttpOptions(uri).hostname;
++      var options = { socket: self._stream, host: host };
++      if (!net.isIP(host)) options.servername = host;
+       for (name in originTLS) options[name] = originTLS[name];

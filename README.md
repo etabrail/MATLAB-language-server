@@ -57,6 +57,14 @@ node build/checkBundle.cjs --live
 node build/checkBundle.cjs --entry /path/to/extracted/out/index.js --live
 ```
 
+### Building the MATLAB communication client
+
+MathWorks ships the Node manager as JavaScript with declarations in [v1.3.17](https://github.com/mathworks/MATLAB-language-server/tree/4591058611d202324f727209059662b96f4edf4a/src/lifecycle). That checkout has no manager source or build script. This fork implements the same interface in [MatlabCommunicationManager.ts](src/lifecycle/MatlabCommunicationManager.ts). The MATLAB-side helper stays unchanged.
+
+`npm run build-client` bundles the Faye client from the locked npm sources. It applies the [transport patches](build/patches) in memory. They keep IPv6 brackets in CONNECT requests, remove them from socket addresses and omit TLS SNI for IP addresses. They also stop pending requests and retries when a MATLAB session closes. The build and test commands run this step automatically. Run it before using the TypeScript entry point directly. Leave `faye.generated.cjs` untracked.
+
+When merging MathWorks updates, compare the new declarations and launch protocol with the TypeScript manager. Keep the upstream `.js`, `.d.ts` and `.js.LICENSE.txt` files deleted. If a dependency update changes a patched transport, review the new source and update or retire its patch. Run `npm test`, `npm run package` and the live bundle check above.
+
 ### Pairing with Serena
 Configure either the built entry script or a SHA-256-verified self-contained release archive in Serena's global `~/.serena/serena_config.yml`:
 

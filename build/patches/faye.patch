@@ -1,0 +1,121 @@
+Index: faye/src/transport/node_http.js
+===================================================================
+--- faye/src/transport/node_http.js
++++ faye/src/transport/node_http.js
+@@ -37,3 +37,3 @@
+       proxy: {
+-        host:       this._proxyUri.hostname,
++        host:       require('node:url').urlToHttpOptions(this._proxyUri).hostname,
+         port:       this._proxyUri.port || this.DEFAULT_PORTS[this._proxyUri.protocol],
+@@ -95,3 +95,3 @@
+       method:   'POST',
+-      host:     target.hostname,
++      host:     require('node:url').urlToHttpOptions(target).hostname,
+       port:     target.port || this.DEFAULT_PORTS[target.protocol],
+Index: faye/src/protocol/client.js
+===================================================================
+--- faye/src/protocol/client.js
++++ faye/src/protocol/client.js
+@@ -174,7 +174,13 @@
+   //                                                     * id
+   disconnect: function() {
+-    if (this._state !== this.CONNECTED) return;
++    if (this._state === this.DISCONNECTED) return;
++    const connected = this._state === this.CONNECTED;
+     this._state = this.DISCONNECTED;
++    this._responseCallbacks.clear();
++    if (!connected) return this._dispatcher.close();
+
++    // Allow one disconnect exchange even if MATLAB has stopped answering.
++    const timer = global.setTimeout(() => this._dispatcher.close(), 1000);
++
+     this.info('Disconnecting ?', this._dispatcher.clientId);
+     var promise = new Publication();
+@@ -185,6 +191,7 @@
+
+     }, {}, function(response) {
++      global.clearTimeout(timer);
++      this._dispatcher.close();
+       if (response.successful) {
+-        this._dispatcher.close();
+         promise.setDeferredStatus('succeeded');
+       } else {
+Index: faye/src/protocol/dispatcher.js
+===================================================================
+--- faye/src/protocol/dispatcher.js
++++ faye/src/protocol/dispatcher.js
+@@ -9,4 +9,14 @@
+     Scheduler = require('./scheduler');
+
++// A proxy may still own the socket while the outer HTTP request is pending.
++function cancelRequest(request) {
++  if (request.destroy) {
++    request.destroy();
++    request.pendingConnect?.destroy();
++  } else {
++    request.abort?.();
++  }
++}
++
+ var Dispatcher = Class({ className: 'Dispatcher',
+   MAX_REQUEST_SIZE: 2048,
+@@ -70,5 +80,12 @@
+     var transport = this._transport;
+     delete this._transport;
+-    if (transport) transport.close();
++    // Cancel queued sends, retry timers, long polls and WebSocket probes.
++    if (transport) transport.removeAllTimeouts();
++    for (const envelope of this._envelopes.values()) {
++      global.clearTimeout(envelope.timer);
++      envelope.request?.then(cancelRequest);
++    }
++    this._envelopes.clear();
++    for (const socket of this.transports.websocket?.values() || []) socket.close();
+   },
+
+@@ -152,7 +169,5 @@
+     if (!request) return;
+
+-    request.then(function(req) {
+-      if (req && req.abort) req.abort();
+-    });
++    request.then(cancelRequest);
+
+     var scheduler = envelope.scheduler;
+Index: faye/src/transport/web_socket.js
+===================================================================
+--- faye/src/transport/web_socket.js
++++ faye/src/transport/web_socket.js
+@@ -56,7 +56,8 @@
+     var self = this;
+
++    // A session can close while the initial WebSocket probe is in flight.
++    this._socket = socket;
+     socket.onopen = function() {
+       if (socket.headers) self._storeCookies(socket.headers['set-cookie']);
+-      self._socket = socket;
+       self._state = self.CONNECTED;
+       self._everConnected = true;
+Index: faye/src/transport/transport.js
+===================================================================
+--- faye/src/transport/transport.js
++++ faye/src/transport/transport.js
+@@ -63,5 +63,4 @@
+     this.addTimeout('publish', delay, function() {
+       this._flush();
+-      delete this._requestPromise;
+     }, this);
+
+@@ -77,4 +76,6 @@
+
+     this._resolvePromise(this.request(this._outbox));
++    // A size-triggered flush also completes the current batch.
++    delete this._requestPromise;
+
+     this._connectMessage = null;
+@@ -83,4 +84,5 @@
+
+   _flushLargeBatch: function() {
++    if (this._outbox.length < 2) return;
+     var string = this.encode(this._outbox);
+     if (string.length < this._dispatcher.maxRequestSize) return;
