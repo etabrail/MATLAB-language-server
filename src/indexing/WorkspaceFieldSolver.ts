@@ -1235,22 +1235,28 @@ export async function solveWorkspaceFields (
                 sc.scope.parentScope.baseClasses.some(b => b.name === 'matlab.unittest.TestCase')
                 ? sc.scope.parentScope
                 : null
+            const receiver = sc.inputParams[0]
+            const receiverWrites = new Set<string>()
+            if (testClass != null && isGuaranteedSelfReceiver) collectWrittenVarsInStmts(sc.statements, receiverWrites)
+            const frameworkMethod = (root: string, method: string): boolean =>
+                testClass != null && isGuaranteedSelfReceiver && root === receiver &&
+                !receiverWrites.has(root) && !scopeState.activeLambdaParams.has(root) &&
+                !testClass.classInfo.functionScopes.has(method) &&
+                /^(verify|assert|assume|fatalAssert)(Equal|NotEqual|True|False|Size|Class|Error|Warning|WarningFree)$/.test(method)
+            const assertionMethod = (root: string, method: string): boolean => sc.isClassMethod
+                ? frameworkMethod(root, method)
+                : root === 'testCase' && /^(verify|assert|assume|fatalAssert)/.test(method)
             const markImmediateCallback = (callee: string, args: readonly FieldExpr[]): FieldExpr | undefined => {
                 const callback = args[0]
                 // TestCase assertions call their literal zero-argument handle
                 // synchronously. Its body still receives ordinary call analysis.
-                if (testClass == null || sc.inputParams[0] !== 'testCase' || callback?.kind !== 'anonymous_func' ||
-                    callback.params.length !== 0 || callback.bodyExpr.kind !== 'call') return
-                const method = /^testCase\.((?:verify|assert)(?:Error|Warning|WarningFree))$/.exec(callee)?.[1]
-                if (method == null || testClass.classInfo.functionScopes.has(method)) return
+                if (callback?.kind !== 'anonymous_func' || callback.params.length !== 0 || callback.bodyExpr.kind !== 'call') return
+                const match = /^(\w+)\.((?:verify|assert)(?:Error|Warning|WarningFree))$/.exec(callee)
+                if (match == null || !frameworkMethod(match[1], match[2])) return
                 immediateCallbacks.add(callback)
                 // A warning-free qualification forwards the handle's output.
                 // Keep other assertions and replaced receivers opaque.
-                if (method.endsWith('WarningFree') && args.length === 1 && isGuaranteedSelfReceiver) {
-                    const writes = new Set<string>()
-                    collectWrittenVarsInStmts(sc.statements, writes)
-                    if (!writes.has('testCase')) return callback.bodyExpr
-                }
+                if (match[2].endsWith('WarningFree') && args.length === 1) return callback.bodyExpr
             }
             const evalExprBody = (expr: FieldExpr, conditional: boolean, curEnv: FieldVarEnv, suppressBaseRead = false): VersionSet => {
                 switch (expr.kind) {
@@ -1565,8 +1571,8 @@ export async function solveWorkspaceFields (
                         // A method on a formal receiver is parsed as indexing.
                         const isTestCaseAssertion = expr.indexKind === 'paren' && expr.trailingSegments.length === 0 &&
                             expr.base.kind === 'dotted_access' &&
-                            expr.base.rootName === 'testCase' && sc.inputParams.includes(expr.base.rootName) &&
-                            /^(verify|assert|assume|fatalAssert)/.test(expr.base.path.join('.'))
+                            expr.base.path.length === 1 && sc.inputParams.includes(expr.base.rootName) &&
+                            assertionMethod(expr.base.rootName, expr.base.path[0])
                         if (isTestCaseAssertion && /Equal$/.test(expr.base.kind === 'dotted_access' ? expr.base.path.join('.') : '')) {
                             recordComparedSlices(expr.indexExprs)
                         }
@@ -3080,8 +3086,7 @@ export async function solveWorkspaceFields (
                     if (body != null && minOutputs <= 1) return [evalExpr(body, conditional, curEnv)]
                 }
                 const assertion = resolved === 'external' && callExpr.calleeComponents.length === 2 &&
-                    callExpr.calleeComponents[0].name === 'testCase' &&
-                    /^(verify|assert|assume|fatalAssert)/.test(callExpr.calleeComponents[1].name)
+                    assertionMethod(callExpr.calleeComponents[0].name, callExpr.calleeComponents[1].name)
                 if (assertion && /Equal$/.test(callExpr.calleeName)) recordComparedSlices(callExpr.args)
                 if (resolved === 'external' && /^(isfinite|isnan|isinf|double|single|all|any|abs)$/.test(callExpr.calleeName) &&
                     !fieldCalls.isBuiltinShadowedInWorkspace(sc, callExpr.calleeName)) recordComparedSlices(callExpr.args, true)

@@ -405,7 +405,7 @@ export class FieldKeyFacts {
                 } else if (expr.kind === 'literal' && expr.handleName != null) {
                     if (collect) {
                         const target = this.calls.getBound(sc, expr.handleName)
-                        if (typeof target === 'object') {
+                        if (typeof target === 'object' && !this.calls.isLocalHandleCall(sc, expr)) {
                             this.escapedHandles.add(target.scopeKey)
                         }
                     }

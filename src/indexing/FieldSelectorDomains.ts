@@ -107,7 +107,7 @@ export class FieldSelectorDomains {
             }
         } else if (expr.kind === 'literal' && expr.handleName != null) {
             const fn = this.calls.getBound(scope, expr.handleName)
-            if (typeof fn === 'object') {
+            if (typeof fn === 'object' && !this.calls.isLocalHandleCall(scope, expr)) {
                 this.escapedHandles.add(fn)
             }
         } else if (expr.kind === 'var' || expr.kind === 'dotted_access') {

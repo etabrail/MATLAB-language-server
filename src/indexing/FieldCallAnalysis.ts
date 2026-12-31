@@ -536,6 +536,25 @@ export class FieldCallAnalysis {
         return `${callerScope.scopeKey}|${calleeName}`
     }
 
+    /** A local binding used only as the callee of a resolved call cannot escape.
+     * Accept the direct form and an inline mapping callback with the same binding. */
+    isLocalHandleCall (scope: BoundScopeFieldIR, literal: FieldExpr): boolean {
+        const [binding, use] = scope.statements
+        if (scope.statements.length !== 2 || binding.kind !== 'assign' || binding.lhs.kind !== 'var' ||
+            binding.rhs !== literal || use.kind !== 'assign' || use.lhs.kind !== 'var') return false
+        const name = binding.lhs.name
+        if (scope.outputParams.includes(name)) return false
+        let call = use.rhs
+        if (call.kind === 'call' && (call.calleeName === 'cellfun' || call.calleeName === 'arrayfun') &&
+            !this.isBuiltinShadowedInWorkspace(scope, call.calleeName) && call.args[0]?.kind === 'anonymous_func') {
+            call = call.args[0].bodyExpr
+        }
+        if (call.kind !== 'indexed_access' || call.base.kind !== 'var' || call.base.name !== name ||
+            this.handle(scope, call) == null) return false
+        // Reject any additional use, including passing the handle as an argument.
+        return use.rawText.match(new RegExp('\\b' + name + '\\b', 'g'))?.length === 1
+    }
+
     handle (scope: BoundScopeFieldIR, expr: Extract<FieldExpr, { kind: 'indexed_access' }>): BoundScopeFieldIR | undefined {
         if (expr.base.kind !== 'var' || expr.indexKind !== 'paren' || expr.trailingSegments.length > 0 ||
             scope.hasSelfWorkspaceMutation || scope.hasCallerWorkspaceMutation || !isTrackableLocalVar(scope, expr.base.name)) return

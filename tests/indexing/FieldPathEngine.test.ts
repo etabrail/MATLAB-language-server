@@ -1808,19 +1808,60 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
         })
     })
 
-    it('propagates the result of a direct TestCase warning-free callback only on the framework method', async () => {
-        for (const base of ['matlab.unittest.TestCase', 'OtherCase']) {
+    it('keeps a local handle invocation separate from a handle that escapes to its caller', async () => {
+        for (const mode of ['mapped', 'direct', 'returned', 'global', 'nested', 'script']) {
+            const ws = makeWorkspace({ pathMap: { pick: '/repo/pick.m', batch: '/repo/batch.m' } })
             const program = [
-                'classdef Probe < ' + base, 'methods (Test)', 'function replay(testCase)',
-                'result = testCase.verifyWarningFree(@() generate());', 'x = result.gain;', 'end', 'end', 'end'
+                'function result = sample()',
+                "cfg = struct('rate', 1);",
+                "settings = struct('fast', 2);",
+                "result = batch({1}, settings, 'fast');",
+                'end'
+            ].join('\n')
+            const uri = ws.addFile('/repo/sample.m', program)
+            ws.addFile('/repo/pick.m', 'function v = pick(x, settings, key)\nv = x + settings.(key);\nend')
+            const batch = [
+                mode === 'returned' ? 'function [out, f] = batch(xs, settings, key)' : 'function out = batch(xs, settings, key)',
+                ...(mode === 'global' ? ['global f'] : []),
+                'f = @pick;',
+                mode === 'direct' ? 'out = f(xs{1}, settings, key);' : 'out = cellfun(@(x) f(x, settings, key), xs);',
+                ...(mode === 'nested' ? ['function g = capture()', 'g = f;', 'end'] : []),
+                'end'
+            ].join('\n')
+            const ci = buildFunctionCodeInfo(batch)
+            const fn = ci.globalScope.functionScopes[0]
+            if (mode === 'global') fn.globals.push('f')
+            if (mode === 'nested') {
+                fn.nestedScopes.push(...ci.globalScope.functionScopes.splice(1))
+                fn.range = [0, 0, 6, 3]
+            }
+            ws.addFile('/repo/batch.m', batch, '', ci)
+            if (mode === 'script') {
+                ws.addFile('/repo/keep.m', "f = @pick;\nout = f(1, struct('fast', 2), 'fast');")
+            }
+            const result = await ws.query(uri, findPos(program, 'rate'))
+            const exposed = result.unresolvedCandidates.some(c => c.expression === 'settings.(key)')
+            assert.strictEqual(exposed, mode !== 'mapped' && mode !== 'direct', mode)
+        }
+    })
+
+    it('propagates the result of a direct TestCase warning-free callback only on the framework method', async () => {
+        for (const [base, receiver] of [
+            ['matlab.unittest.TestCase', 'testCase'], ['matlab.unittest.TestCase', 'tc'],
+            ['OtherCase', 'testCase'], ['OtherCase', 'tc']
+        ]) {
+            const program = [
+                'classdef Probe < ' + base, 'methods (Test)', 'function replay(' + receiver + ')',
+                'result = ' + receiver + '.verifyWarningFree(@() generate());', 'x = result.gain;',
+                'actual = generate();', receiver + '.verifyEqual(actual, expected());', 'end', 'end', 'end'
             ].join('\n')
             const ws = makeWorkspace({ pathMap: { generate: '/repo/generate.m' } })
             const ci = buildFunctionCodeInfo(program)
             const methods = ci.globalScope.functionScopes.splice(0, 1)
-            methods[0].range = [2, 0, 5, 3]
+            methods[0].range = [2, 0, 7, 3]
             ci.hasClassInfo = true
             ci.globalScope.classScope = {
-                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] }, range: [0, 0, 7, 3], isPublic: true,
+                declarationNameId: { name: 'Probe', range: [0, 9, 0, 14] }, range: [0, 0, 9, 3], isPublic: true,
                 baseClasses: [{ name: base, range: [0, 17, 0, 17 + base.length] }],
                 properties: [], enumerations: [], propertiesBlocks: [], enumerationsBlocks: [],
                 methodsBlocks: [], eventsBlocks: [], nestedScopes: methods
@@ -1830,6 +1871,7 @@ describe('FieldPathEngine (Wave 9a Soundness & jam-da Fixtures)', () => {
             const uri = ws.addFile('/repo/generate.m', producer)
             const value = await ws.query(uri, findPos(producer, 'gain', 0))
             assert.strictEqual(value.readers.some(r => r.expression === 'result.gain'), base === 'matlab.unittest.TestCase')
+            assert.strictEqual(value.unresolvedCandidates.some(c => c.expression.includes('verifyEqual')), base === 'OtherCase')
         }
     })
 
