@@ -388,6 +388,32 @@ describe('Local MATLAB index records', () => {
         assert.deepEqual(nested?.globalScope.functionOrUnboundReferences, [])
     })
 
+    it('defers commented clauses that change an enclosing block in MATLAB', async () => {
+        for (const [head, clause] of [
+            ['if x', 'else'], ['if x', 'elseif b'], ['if x', 'end'],
+            ['switch x\ncase 1', 'case 2'], ['switch x\ncase 1', 'otherwise'], ['try', 'catch err']
+        ]) {
+            const body = [head, 'y=x;', '%{', clause, '%}', 'y=b;', 'end'].join('\n')
+            assert.equal(await localCodeInfo(wrap(body), file), undefined, clause)
+        }
+    })
+
+    it('keeps control flow within each outer block comment', async () => {
+        const opening = ['%{', 'if x', '%}', 'if b', 'y=1;']
+        for (const tail of [
+            ['%{', 'end', '%}', 'end'],
+            ['%{', 'else', '%}', 'y=b;', 'end', '%{', 'end', '%}']
+        ]) {
+            assert.equal(await localCodeInfo(wrap([...opening, ...tail].join('\n')), file), undefined)
+        }
+
+        const splitFunction = '%{\nfunction foo\nif x\nend\n%}\nif b\ny=1;\n%{\nend\n%}\nend'
+        assert.equal(await localCodeInfo(wrap(splitFunction), file), undefined)
+
+        const separate = await localCodeInfo(wrap('%{\nif x\nend\n%}\nif b\ny=1;\n%{\nif b\nend\n%}\nend'), file)
+        assert.deepEqual(separate?.conditionalBlocks.map(b => b.range), [[2, 0, 3, 3], [8, 0, 9, 3], [5, 0, 11, 3]])
+    })
+
     it('ends implicit scopes at the last statement or empty signature', async () => {
         const block = await localCodeInfo('function y=probe(x)\ny=x;\nif x\ny=1;\nend', file)
         assert.deepEqual(block?.globalScope.functionScopes[0].range, [0, 0, 4, 3])

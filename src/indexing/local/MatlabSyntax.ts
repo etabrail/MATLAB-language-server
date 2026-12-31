@@ -37,9 +37,10 @@ export interface SyntaxTree {
     continuations: ReadonlySet<number>
     superclasses: ReadonlySet<string>
     conditionalBlocks: CodeInfo['conditionalBlocks']
-    commentedLines: ReadonlySet<number>
+    commentedLines: ReadonlyMap<number, number>
 }
 
+const CONTROL_KEYWORD = /\b(?:if|elseif|else|for|parfor|while|switch|case|otherwise|try|catch|end)\b/
 const CONDITIONALS = new Set(['if_statement', 'for_statement', 'while_statement', 'try_statement', 'switch_statement'])
 export const CLAUSES = new Set(['else_clause', 'elseif_clause', 'catch_clause', 'case_clause', 'otherwise_clause'])
 
@@ -49,7 +50,8 @@ class SyntaxReader {
     private readonly continuations = new Set<number>()
     private readonly superclasses = new Set<string>()
     private readonly conditionalBlocks: CodeInfo['conditionalBlocks'] = []
-    private readonly commentedLines = new Set<number>()
+    // Map each commented row to the first row of its outermost comment.
+    private readonly commentedLines = new Map<number, number>()
     private readonly deadline = performance.now() + PARSE_BUDGET_MS
 
     constructor (private readonly parser: Parser, private readonly source: string) {}
@@ -93,9 +95,9 @@ class SyntaxReader {
                 }
                 if (depth === 0) hasFunction = false
             } else if (depth > 0) {
-                this.commentedLines.add(row)
+                this.commentedLines.set(row, start)
                 if (/^function\b/.test(text)) hasFunction = true
-                if (!text.startsWith('%') && /\b(?:if|for|parfor|while|switch|try)\b/.test(text)) hasControl = true
+                if (!text.startsWith('%') && CONTROL_KEYWORD.test(text)) hasControl = true
             }
         }
         if (depth !== 0) throw unsupported
@@ -151,6 +153,10 @@ class SyntaxReader {
                 if (named) node.named.push(child)
             } while (c.gotoNextSibling())
             c.gotoParent()
+        }
+        // An end in a separate comment can close an intervening executable block in MATLAB.
+        if (comment && node.last?.kind === 'end' && this.commentedLines.get(from.row) !== this.commentedLines.get(node.last.range[0])) {
+            throw unsupported
         }
         if (CONDITIONALS.has(kind)) {
             const start = node.children[0]
