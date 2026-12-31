@@ -1,0 +1,43 @@
+name: MATLAB communication compatibility
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REVIEWED: v1.3.17
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - name: Compare the MATLAB launch and messaging contracts
+        run: |
+          upstream=https://github.com/mathworks/MATLAB-language-server.git
+          baseline="refs/remotes/mathworks/$REVIEWED"
+          git fetch --no-tags --depth=1 "$upstream" "refs/tags/$REVIEWED:$baseline"
+
+          # Independent upstream changes should not block unrelated pull requests.
+          candidate="$baseline"
+          if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            candidate=refs/remotes/mathworks/main
+            git fetch --no-tags --depth=1 "$upstream" "refs/heads/main:$candidate"
+          fi
+          git log -1 --oneline "$candidate"
+          npm run check-upstream-client -- "$baseline" "$candidate"

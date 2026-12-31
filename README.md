@@ -63,7 +63,22 @@ MathWorks ships the Node manager as JavaScript with declarations in [v1.3.17](ht
 
 `npm run build-client` bundles the Faye client from the locked npm sources. It applies the [transport patches](build/patches) in memory. They keep IPv6 brackets in CONNECT requests, remove them from socket addresses and omit TLS SNI for IP addresses. They also stop pending requests and retries when a MATLAB session closes. The build and test commands run this step automatically. Run it before using the TypeScript entry point directly. Leave `faye.generated.cjs` untracked.
 
-When merging MathWorks updates, compare the new declarations and launch protocol with the TypeScript manager. Keep the upstream `.js`, `.d.ts` and `.js.LICENSE.txt` files deleted. If a dependency update changes a patched transport, review the new source and update or retire its patch. Run `npm test`, `npm run package` and the live bundle check above.
+### Checking an upstream update
+
+Run the following commands before merging a trusted MathWorks revision. The first argument is the last reviewed upstream release. The second is the candidate Git ref.
+
+```bash
+git fetch --no-tags https://github.com/mathworks/MATLAB-language-server.git refs/tags/v1.3.17:refs/remotes/mathworks/v1.3.17 refs/heads/main:refs/remotes/mathworks/main
+npm run check-upstream-client -- refs/remotes/mathworks/v1.3.17 refs/remotes/mathworks/main
+```
+
+The checker reads both revisions from Git. It compares the candidate declarations with the fork's public types. It also compares the two upstream releases for changes to declarations, session startup, proxy handling, `matlab/initmatlabls.m` and `matlab/+matlabls/+internal/CommunicationManager.p`.
+
+The checker runs the candidate JavaScript and the fork in separate Node processes with simulated MATLAB and network calls. It compares launch arguments, environment settings, authentication, endpoints, WebSocket upgrade requests, lifecycle events and Bayeux messages over long polling. It does not need a MATLAB license.
+
+The [compatibility workflow](.github/workflows/matlab-compatibility.yml) checks the fork against the reviewed release on pull requests and pushes to `main`. Weekly and manual runs compare the reviewed release with MathWorks `main` and test that candidate against the fork. A failure reports the differences for review. Inspect changed MATLAB helpers with the live bundle check. The simulation does not inspect P-code, verify behavior inside MATLAB or exchange WebSocket frames.
+
+Keep the upstream `.js`, `.d.ts` and `.js.LICENSE.txt` manager files deleted when merging. If a dependency update changes a patched transport, review its source and update or retire the patch. Run `npm run package`, `npm test` and the live bundle check. After reviewing a new release, update `REVIEWED` in the workflow and the example above.
 
 ### Pairing with Serena
 Configure either the built entry script or a SHA-256-verified self-contained release archive in Serena's global `~/.serena/serena_config.yml`:

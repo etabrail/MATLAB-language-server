@@ -7,6 +7,7 @@
   "scripts": {
     "vscode:prepublish": "npm run package",
     "build-client": "node build/buildMatlabClient.mjs",
+    "check-upstream-client": "node build/checkMatlabCompatibility.cjs",
     "compile": "npm run build-client && webpack --mode development && node ./build/makeLicensingOut.js && cd src/licensing/gui && npm run build && cd ../../.. && node ./build/copyLicensingToOut.js",
     "watch": "npm run build-client && webpack --watch",
     "package": "npm run build-client && webpack --mode production --devtool hidden-source-map",
