@@ -61,6 +61,15 @@ describe('PathResolver', () => {
                 (await pathResolver.resolvePathsBatch([{ identifier, contextFileUri: uri(caller), scopeKey }]))[0]
             const reply = (file: string) => ({ result: [JSON.stringify({ paths: [file], errors: [''] })] })
 
+            const openRoot = async (): Promise<void> => {
+                const folders = ClientConnection.getConnection().workspace.getWorkspaceFolders as sinon.SinonStub
+                folders.resolves([{ name: 'main', uri: uri('') }, { name: 'second', uri: uri('second') }])
+                pathSynchronizer = new PathSynchronizer(new MatlabLifecycleManager(), mockMvm)
+                pathSynchronizer.initialize()
+                await pathSynchronizer.ensurePathReady()
+                pathResolver = new PathResolver(mockMvm, pathSynchronizer, { isLocalSession: true })
+            }
+
             beforeEach(async () => {
                 root = await fs.mkdtemp(path.join(os.tmpdir(), 'matlabls-paths-'))
                 await fs.mkdir(path.join(root, 'second'))
@@ -74,12 +83,7 @@ describe('PathResolver', () => {
                     return reply(answer)
                 })
                 await pathSynchronizer.ensurePathReady()
-                const folders = ClientConnection.getConnection().workspace.getWorkspaceFolders as sinon.SinonStub
-                folders.resolves([{ name: 'main', uri: uri('') }, { name: 'second', uri: uri('second') }])
-                pathSynchronizer = new PathSynchronizer(new MatlabLifecycleManager(), mockMvm)
-                pathSynchronizer.initialize()
-                await pathSynchronizer.ensurePathReady()
-                pathResolver = new PathResolver(mockMvm, pathSynchronizer, { isLocalSession: true })
+                await openRoot()
             })
 
             afterEach(async () => {
@@ -117,6 +121,29 @@ describe('PathResolver', () => {
                 pathResolver.invalidateCache([edited, { type: FileChangeType.Changed, uri: uri('caller.m') }])
                 answer = ''
                 assert.deepStrictEqual(await resolveEdited(), original)
+            })
+
+            it('checks only the spelling of the file if its folder is opened by another name', async () => {
+                const folder = root
+                root = folder + '-link'
+                await fs.symlink(folder, root, 'junction')
+                try {
+                    const file = path.join(root, 'gain.m')
+                    answer = file
+                    await openRoot()
+                    const original = await lookup()
+                    assert.strictEqual(original.status, 'resolved')
+                    pathResolver.invalidateCache([edited])
+                    answer = ''
+                    assert.deepStrictEqual(await resolveEdited(), original)
+
+                    await fs.rename(file, path.join(root, 'Gain.m'))
+                    pathResolver.invalidateCache([edited])
+                    assert.notStrictEqual((await resolveEdited()).status, 'resolved')
+                } finally {
+                    await fs.unlink(root)
+                    root = folder
+                }
             })
 
             it('does not revive a deleted binding when a later change arrives', async () => {

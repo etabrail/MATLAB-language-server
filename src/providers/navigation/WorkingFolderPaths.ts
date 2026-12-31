@@ -65,9 +65,13 @@ export default class WorkingFolderPaths {
         this.hits.set(name.toLowerCase(), { folder, pathEpoch, checkedEpoch: -1, sourceChanged: false, result })
     }
 
+    /**
+     * Checks the spelling of the file name only, because the folder can have several valid names,
+     * such as a short name (`RUNNER~1`) or a junction. The caller checks the folder.
+     */
     private static exactFile (file: string): boolean {
         try {
-            return lstatSync(file).isFile() && realpathSync.native(file) === file
+            return lstatSync(file).isFile() && basename(realpathSync.native(file)) === basename(file)
         } catch {
             return false
         }
