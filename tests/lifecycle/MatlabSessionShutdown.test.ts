@@ -1,8 +1,8 @@
 // Copyright 2026 The MathWorks, Inc.
 
 import assert from 'assert'
-import { ChildProcess, spawn } from 'child_process'
-import { EventEmitter } from 'events'
+import childProcess, { ChildProcess, spawn } from 'child_process'
+import { EventEmitter, once } from 'events'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -70,7 +70,8 @@ describe('LocalMatlabSession & MatlabLifecycleManager bounded shutdown', () => {
         const unsubscribe = sinon.stub()
         connection.unsubscribe = unsubscribe
         const session = new LocalMatlabSession()
-        session.initialize(connection, new ChildProcess())
+        const matlabProcess = new ChildProcess()
+        session.initialize(connection, matlabProcess)
 
         const connected = sinon.spy()
         const startup = session.startConnection(1234, 'cert', 123, 'R2026b', '26.2.0.1 (R2026b)').then(connected)
@@ -82,6 +83,9 @@ describe('LocalMatlabSession & MatlabLifecycleManager bounded shutdown', () => {
         sinon.assert.calledOnce(connected)
         assert.strictEqual(session.matlabVersion, '26.2.0.1 (R2026b)')
         sinon.assert.calledOnceWithExactly(unsubscribe, pending)
+
+        // The process ID is made up, so end the session before the test process exits
+        matlabProcess.emit('close')
     })
 
     it('awaits graceful child process exit cleanly in shutdownAndWait even if status notification throws', async function () {
@@ -215,6 +219,53 @@ describe('LocalMatlabSession & MatlabLifecycleManager bounded shutdown', () => {
         assert.strictEqual(startingShutdownFinished, true)
         assert.strictEqual(disconnectedCount, 1)
     })
+
+    for (const method of ['shutdown', 'shutdownAndWait'] as const) {
+        it(`terminates a process that taskkill missed because MATLAB had just started it (${method})`, async function () {
+            if (os.platform() !== 'win32') {
+                this.skip()
+            }
+            this.timeout(20000)
+            // Starts a process that survives its parent for each line of input, and prints its process ID
+            const launcher = spawn(process.execPath, ['-e', `
+                process.stdin.on('data', () => {
+                    const child = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
+                        { detached: true, stdio: 'ignore', windowsHide: true })
+                    console.log(child.pid)
+                })`], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true })
+            const startChild = async (): Promise<number> => {
+                launcher.stdin.write('\n')
+                const [output] = await once(launcher.stdout, 'data')
+                return Number(output)
+            }
+            const olderChild = await startChild()
+            // The clocks of Node.js and of the process list can differ by some milliseconds
+            await new Promise(resolve => setTimeout(resolve, 200))
+            const session = new LocalMatlabSession()
+            session.initialize(createStubConnection(), launcher)
+            const lateChild = await startChild()
+
+            // Reports the launcher and its parent, as taskkill does, but misses the children
+            const spawnSync = childProcess.spawnSync
+            sinon.stub(childProcess, 'spawnSync').callsFake(((command: string, ...rest: unknown[]) => {
+                if (command !== 'taskkill') {
+                    return Reflect.apply(spawnSync, childProcess, [command, ...rest])
+                }
+                launcher.kill()
+                return { stdout: `SUCCESS: The process with PID ${launcher.pid} (child process of PID ${process.pid}) has been terminated.\r\n`, stderr: '' }
+            }) as typeof spawnSync)
+
+            try {
+                await session[method]()
+                assert.strictEqual(isAlive(lateChild), false, 'The process MATLAB had just started must be terminated')
+                assert.strictEqual(isAlive(olderChild), true, 'A process older than the session must be kept')
+            } finally {
+                for (const pid of [launcher.pid, olderChild, lateChild]) {
+                    try { process.kill(pid as number, 'SIGKILL') } catch {}
+                }
+            }
+        })
+    }
 
     it('terminates a late-recorded MATLAB PID even if shutdownAndWait already completed earlier', async function () {
         this.timeout(10000)

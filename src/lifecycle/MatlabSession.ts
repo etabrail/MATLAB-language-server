@@ -1,6 +1,6 @@
 // Copyright 2024-2026 The MathWorks, Inc.
 
-import { ChildProcess, execFile, execFileSync, ExecFileException } from 'child_process'
+import { ChildProcess, execFile, ExecFileException, spawnSync } from 'child_process'
 import Logger from '../logging/Logger'
 import { Actions, reportTelemetryAction } from '../logging/TelemetryUtils'
 import NotificationService, { Notification } from '../notifications/NotificationService'
@@ -513,6 +513,34 @@ async function forceKillProcessTree (pid: number, timeoutMs: number = DEFAULT_SH
 }
 
 /**
+ * Terminates the processes on Windows which already terminated processes had just started. taskkill misses a process
+ * that is being created while it runs, such as the one which MATLAB starts within its first second.
+ *
+ * @param parentPids The IDs of the terminated processes
+ * @param startedAfter Older processes are kept, because their parent may be a former process with the same ID
+ */
+function terminateLateChildrenSync (parentPids: number[], startedAfter: Date): void {
+    const script = `
+        $ids = @(${parentPids.join(', ')})
+        $startedAfter = [datetime]'${startedAfter.toISOString()}'
+        do {
+            $children = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, CreationDate | Where-Object {
+                $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId -and $_.CreationDate -ge $startedAfter
+            })
+            foreach ($child in $children) {
+                Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue
+                $ids += $child.ProcessId
+            }
+        } while ($children.Count -gt 0)`
+    // Best-effort, like taskkill: a failure must not prevent the remaining cleanup
+    spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        timeout: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+        stdio: 'ignore'
+    })
+}
+
+/**
  * Represents a session with a locally installed MATLAB.
  */
 export class LocalMatlabSession extends AbstractMatlabSession {
@@ -520,6 +548,7 @@ export class LocalMatlabSession extends AbstractMatlabSession {
     private matlabProcess?: ChildProcess
     private matlabPid?: number
     private processExited = false
+    private readonly createdAt = new Date()
     private readonly exitWaiters: Array<() => void> = []
     private shutdownPromise: Promise<void> | null = null
 
@@ -541,6 +570,12 @@ export class LocalMatlabSession extends AbstractMatlabSession {
             }
             matlabProcess.once('exit', markExited)
             matlabProcess.once('close', markExited)
+
+            // A server whose client disappears exits without an LSP exit notification, possibly while
+            // an orderly shutdown is still running. MATLAB would outlive it, so terminate it here.
+            const terminateWithServer = (): void => this.terminateTrackedProcessesSync()
+            process.once('exit', terminateWithServer)
+            matlabProcess.once('close', () => process.removeListener('exit', terminateWithServer))
         }
 
         this.setupListeners()
@@ -616,16 +651,22 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         if (os.platform() === 'win32') {
             // Kill full Windows process tree first so matlab.exe launcher does not orphan MATLAB.exe
             // before initmatlabls.m writes matlabPid (or orphan CEF/helper child processes post-connect).
+            const terminatedPids = new Set<number>()
             for (const pid of this.getTrackedAlivePids()) {
-                try {
-                    execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-                        windowsHide: true,
-                        timeout: 2000,
-                        stdio: 'ignore'
-                    })
-                } catch {
-                    // Best-effort process tree termination; fall through to direct SIGTERM fallback
+                // Best-effort process tree termination; fall through to direct SIGTERM fallback
+                const { stdout, stderr } = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+                    windowsHide: true,
+                    timeout: 2000,
+                    encoding: 'utf8'
+                })
+                // Each localized line names a process and its parent, which for the launcher is this server
+                for (const [, id] of `${stdout ?? ''}${stderr ?? ''}`.matchAll(/PID\D*(\d+)/g)) {
+                    terminatedPids.add(Number(id))
                 }
+            }
+            terminatedPids.delete(process.pid)
+            if (this.matlabPid == null && terminatedPids.size > 0) {
+                terminateLateChildrenSync([...terminatedPids], this.createdAt)
             }
             if (this.matlabPid != null && isProcessAlive(this.matlabPid)) {
                 try {
@@ -732,7 +773,9 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         if (os.platform() === 'win32') {
             // On Windows, TerminateProcess (process.kill SIGTERM) kills only a single PID and detaches child
             // processes before taskkill /T can traverse them. Run taskkill /T /F first while the tree is intact.
-            const initialPids = this.getTrackedAlivePids()
+            // A MATLAB that is still starting is terminated synchronously below, so that the server cannot exit
+            // before the processes which MATLAB had just started are terminated as well.
+            const initialPids = this.matlabPid == null ? [] : this.getTrackedAlivePids()
             if (initialPids.length > 0) {
                 const remainingBudget = Math.max(0, overallDeadline - Date.now())
                 await Promise.all(initialPids.map(async pid => await forceKillProcessTree(pid, remainingBudget)))
