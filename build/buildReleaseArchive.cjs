@@ -327,6 +327,20 @@ function buildReleaseArchive (options = {}) {
     const entryScriptSource = path.resolve(options.entryScriptPath ?? path.join(repoRoot, 'out', 'index.js'))
     const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
     const protocolVersion = readProtocolVersion(repoRoot)
+    const baseName = options.archiveBaseName ?? `${pkg.name}-v${protocolVersion}-${pkg.version}`
+    if (
+        typeof baseName !== 'string' ||
+        baseName.trim() === '' ||
+        baseName === '.' ||
+        baseName === '..' ||
+        baseName.includes('/') ||
+        baseName.includes('\\') ||
+        path.basename(baseName) !== baseName
+    ) {
+        throw new Error(`Invalid archive base name: ${JSON.stringify(baseName)}`)
+    }
+    const archiveFilename = `${baseName}.tar.gz`
+
     const nodeMinMajor = readNodeMinMajor(pkg)
     const revision = options.revision !== undefined ? options.revision : readGitRevision(repoRoot)
     const externals = readWebpackExternals(repoRoot)
@@ -377,20 +391,6 @@ function buildReleaseArchive (options = {}) {
 
     const gzBuf = createDeterministicTarGz(entries)
     const sha256 = crypto.createHash('sha256').update(gzBuf).digest('hex')
-    const baseName = options.archiveBaseName ?? `${pkg.name}-v${protocolVersion}-${pkg.version}`
-    if (
-        typeof baseName !== 'string' ||
-        baseName.trim() === '' ||
-        baseName === '.' ||
-        baseName === '..' ||
-        baseName.includes('/') ||
-        baseName.includes('\\') ||
-        path.basename(baseName) !== baseName
-    ) {
-        throw new Error(`Invalid archive base name: ${JSON.stringify(baseName)}`)
-    }
-    const archiveFilename = `${baseName}.tar.gz`
-
     fs.mkdirSync(outputDir, { recursive: true })
     const archivePath = path.join(outputDir, archiveFilename)
     const sha256Path = path.join(outputDir, `${archiveFilename}.sha256`)
