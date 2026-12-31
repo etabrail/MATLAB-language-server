@@ -7,6 +7,7 @@ import {
     DidChangeWatchedFilesNotification,
     DidChangeWatchedFilesRegistrationOptions,
     Disposable,
+    FileEvent,
     InitializeParams,
     InitializeResult,
     TextDocuments,
@@ -29,6 +30,7 @@ import LintingSupportProvider from './providers/linting/LintingSupportProvider'
 import ExecuteCommandProvider, { MatlabLSCommands } from './providers/lspCommands/ExecuteCommandProvider'
 import NavigationSupportProvider from './providers/navigation/NavigationSupportProvider'
 import { encodeReferencesResult } from './providers/navigation/ReferenceRuns'
+import ReferenceDeltas, { ReferenceReply } from './providers/navigation/ReferenceDeltas'
 import ImplementationProvider from './providers/navigation/ImplementationProvider'
 import TypeHierarchyProvider from './providers/navigation/TypeHierarchyProvider'
 import MatlabNavigationSession, { BoundAnalysisOptions } from './indexing/MatlabNavigationSession'
@@ -118,7 +120,7 @@ export async function startServer (): Promise<void> {
     )
     const renameEnvironmentService = new MatlabRenameEnvironmentService(mvm, pathSynchronizer)
 
-    const invalidateExternalCaches = (cause: 'buffer' | 'path' | readonly string[] = 'path'): void => {
+    const invalidateExternalCaches = (cause: 'buffer' | 'path' | ReadonlyArray<string | FileEvent> = 'path'): void => {
         pathResolver.invalidateCache(cause)
         externalClassMetadataProvider.invalidateCache()
         externalHelpProvider.invalidateCache()
@@ -250,6 +252,7 @@ export async function startServer (): Promise<void> {
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const analysisProtocol = new MatlabAnalysisProtocolSession()
+    const referenceDeltas = new ReferenceDeltas()
     connection.onNotification('matlab/workspaceNamespaceChanged', () => {
         if (analysisProtocol.readLeases) invalidateExternalCaches('path')
     })
@@ -262,14 +265,21 @@ export async function startServer (): Promise<void> {
                 (method === 'matlab/querySymbols' || method === 'matlab/referencesWithStatus')) {
                 const request = { ...params }
                 Reflect.deleteProperty(request, 'readLease')
-                return await ReadLeases.run(method === 'matlab/querySymbols' ? 'file' : 'references', {
+                const cursor = method === 'matlab/referencesWithStatus' && analysisProtocol.referenceDeltas &&
+                    'referenceCursor' in request && typeof request.referenceCursor === 'number' &&
+                    Number.isSafeInteger(request.referenceCursor) && request.referenceCursor >= 0
+                    ? request.referenceCursor
+                    : undefined
+                if (cursor != null) Reflect.deleteProperty(request, 'referenceCursor')
+                const result = await ReadLeases.run(method === 'matlab/querySymbols' ? 'file' : 'references', {
                     workspaceIndexer,
                     fileInfoIndex,
                     pathSynchronizer,
                     matlabLifecycleManager,
                     ready: () => analysisProtocol.readLeases && documentManager.all().length === 0 &&
                         mvm.isReady() && ConfigurationManager.canLease()
-                }, () => handler(request, { cancellationToken }))
+                }, () => handler(request, { cancellationToken }), cursor != null)
+                return cursor == null ? result : referenceDeltas.encode(result as ReferenceReply, cursor) as R
             }
             return await handler(params, { cancellationToken })
         })
@@ -439,7 +449,7 @@ export async function startServer (): Promise<void> {
         pathSynchronizer.setupWorkspaceListeners()
         connection.onDidChangeWatchedFiles(params => {
             cleanReadOnlyOpens.clear()
-            invalidateExternalCaches(params.changes.map(change => change.uri))
+            invalidateExternalCaches(analysisProtocol.referenceDeltas ? params.changes : params.changes.map(change => change.uri))
             void workspaceIndexer.handleDidChangeWatchedFiles(params)
         })
 
@@ -557,6 +567,7 @@ export async function startServer (): Promise<void> {
         wsbVvConnectGen++
         cleanupWsbVvBridge()
         analysisProtocol.reset()
+        referenceDeltas.reset()
         cleanReadOnlyOpens.clear()
         pendingCleanCloseExpectedText.clear()
 
@@ -576,6 +587,7 @@ export async function startServer (): Promise<void> {
         wsbVvConnectGen++
         cleanupWsbVvBridge()
         analysisProtocol.reset()
+        referenceDeltas.reset()
         cleanReadOnlyOpens.clear()
         pendingCleanCloseExpectedText.clear()
         matlabLifecycleManager.disconnectFromMatlab()

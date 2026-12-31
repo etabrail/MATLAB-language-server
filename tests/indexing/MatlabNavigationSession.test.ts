@@ -42,6 +42,7 @@ import {
     ReferencesParams
 } from '../../src/providers/navigation/MatlabNavigationProtocol'
 import { encodeReferenceRuns } from '../../src/providers/navigation/ReferenceRuns'
+import ReferenceDeltas from '../../src/providers/navigation/ReferenceDeltas'
 import PathResolver, { PathResolutionResult } from '../../src/providers/navigation/PathResolver'
 import { RenameEnvironmentProvider } from '../../src/refactoring/MatlabRenameEnvironmentService'
 import { canonicalFileKey, isPathWithinFolder, toCanonicalFileUri, tryGetNormalizedFsPath } from '../../src/utils/CanonicalUriUtils'
@@ -1609,6 +1610,54 @@ describe('MatlabNavigationSession semantic consistency and attempt budgets (P4)'
         assert.strictEqual(await owner(), 'bravo')
         h.seedOpen(caller, 'target();\n', 3)
         assert.strictEqual(await owner(), 'caller')
+    })
+
+    it('keeps recursive targets fresh and reuses only matching owners from the submitted base', async () => {
+        const h = createHarness()
+        const target = toCanonicalFileUri('file:///ws/target.m')
+        const caller = toCanonicalFileUri('file:///ws/caller.m')
+        h.seedClosed(target, 'function y = target(x)\n    y = target(x-1);\nend\n')
+        h.seedClosed(caller, 'function z = caller(a)\n    z = target(a);\nend\n')
+        h.pathMap.set('target', target)
+        const result = await h.session.resolveReferences({
+            target: {
+                kind: 'name',
+                source: sourceFor(h, target),
+                selector: { kind: 'namePath', segments: [{ name: 'target' }], matchMode: 'exact' }
+            },
+            includeDeclaration: false,
+            includeImports: false
+        }, h.documentManager)
+        assertCompleteNavigation(result)
+        const files = result.files.map(encodeReferenceRuns)
+        const reply = { ...result, files, readLease: { inputs: ['caller.m', 'target.m'] } }
+        const deltas = new ReferenceDeltas()
+        const first = deltas.encode(reply, 0)
+        assert.deepStrictEqual(first.files, files)
+        assert.ok(first.referenceDelta != null)
+        const [owner, recursive] = files
+        const renumbered = {
+            ...owner,
+            entities: owner.entities.map(e => ({ ...e, id: 'new' })),
+            runs: owner.runs.map(run => ({ ...run, ownerId: 'new' }))
+        }
+        const second = deltas.encode({ ...reply, files: [recursive, renumbered] }, first.referenceDelta.cursor)
+        assert.ok(second.outcome === 'analyzed' && second.referenceDelta != null)
+        assert.deepStrictEqual(second.referenceDelta.order, [-1, 0])
+        assert.strictEqual(second.referenceDelta.inputsUnchanged, true)
+        assert.strictEqual(second.files[0].revision.uri, target)
+        assert.deepStrictEqual(second.files[0].runs, [{ ...recursive.runs[0], ownerId: second.targetEntityId }])
+
+        const changed = { ...owner, runs: owner.runs.map(run => ({ ...run, spans: [2, 8, 2, 14] })) }
+        const third = deltas.encode({ ...reply, files: [changed, recursive] }, second.referenceDelta.cursor)
+        assert.strictEqual(third.files.length, 2)
+        const concurrent = deltas.encode(reply, second.referenceDelta.cursor)
+        assert.deepStrictEqual(concurrent.files, files)
+        assert.ok(concurrent.referenceDelta != null)
+        const partial = { ...reply, skippedFiles: [caller] }
+        assert.deepStrictEqual(deltas.encode(partial, concurrent.referenceDelta.cursor), partial)
+        deltas.reset()
+        assert.deepStrictEqual(deltas.encode(reply, concurrent.referenceDelta.cursor).files, files)
     })
 
     it('groups reference sites by indexed revision and preserves each physical owner', async () => {

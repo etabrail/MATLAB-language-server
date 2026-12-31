@@ -29,6 +29,7 @@ function loadEvents (): Events | undefined {
 }
 
 interface Observation {
+    synchronizedReferences: boolean
     revision?: number
     scope?: 'file' | 'references'
     scanned?: ReadonlySet<string>
@@ -38,7 +39,7 @@ interface Observation {
 
 interface Services {
     workspaceIndexer: Pick<WorkspaceIndexer, 'getWorkspaceFolderUris' | 'canLease'>
-    fileInfoIndex: Pick<FileInfoIndex, 'getEntryByCanonicalKey'>
+    fileInfoIndex: Pick<FileInfoIndex, 'getEntryByCanonicalKey' | 'getContentRevision' | 'getSingleChangedFileSince'>
     pathSynchronizer: Pick<PathSynchronizer, 'isSynchronizedWorkingFolder' | 'canLease'>
     matlabLifecycleManager: Pick<MatlabLifecycleManager, 'localProcessId'>
     ready: () => boolean
@@ -55,6 +56,19 @@ class ReadLeases {
     private events?: ReturnType<typeof loadEvents>
     private active?: { event: string, handle: bigint }
     private revision = 0
+    private previousInputs?: {
+        index: Services['fileInfoIndex']
+        root: string
+        revision: number
+        keys: string[]
+        uris: string[]
+        names: string[]
+    }
+
+    reset (): void {
+        this.revoke()
+        this.previousInputs = undefined
+    }
 
     enable (): boolean {
         this.events ??= loadEvents()
@@ -98,6 +112,27 @@ class ReadLeases {
         for (const key of read.resolved) {
             if (!read.scanned.has(key)) return
         }
+        const revision = index.getContentRevision()
+        const prior = this.previousInputs
+        if (prior?.index === index && prior.root === root && prior.keys.length === read.scanned.size) {
+            const changed = index.getSingleChangedFileSince(prior.revision)
+            if (revision === prior.revision || changed != null) {
+                let i = 0
+                for (const key of read.scanned) {
+                    if (key !== prior.keys[i]) break
+                    if (key === changed) {
+                        const item = index.getEntryByCanonicalKey(key)
+                        if (item?.status !== 'ok' || item.lifecycleState !== 'closed' || item.uri !== prior.uris[i]) break
+                    }
+                    i++
+                }
+                if (i === prior.keys.length) {
+                    prior.revision = revision
+                    return prior.names
+                }
+            }
+        }
+        const uris: string[] = []
         const inputs: string[] = []
         const folder = root.toLowerCase()
         for (const key of read.scanned) {
@@ -111,12 +146,18 @@ class ReadLeases {
             }
             if (location.folder !== folder || !/^[a-zA-Z]\w*\.m$/.test(location.name)) return
             inputs.push(location.name)
+            uris.push(item.uri)
         }
+        this.previousInputs = { index, root, revision, keys: Array.from(read.scanned), uris, names: inputs }
         return inputs
     }
 
-    async run<R> (scope: 'file' | 'references', services: Services, query: () => Promise<R> | R): Promise<R> {
-        const read: Observation = { external: false, resolved: new Set() }
+    get synchronizedReferences (): boolean {
+        return this.current.getStore()?.synchronizedReferences === true
+    }
+
+    async run<R> (scope: 'file' | 'references', services: Services, query: () => Promise<R> | R, synchronizedReferences = false): Promise<R> {
+        const read: Observation = { external: false, resolved: new Set(), synchronizedReferences }
         const result = await this.current.run(read, query)
         const { workspaceIndexer, fileInfoIndex, pathSynchronizer, matlabLifecycleManager, ready } = services
         const matlabPid = matlabLifecycleManager.localProcessId

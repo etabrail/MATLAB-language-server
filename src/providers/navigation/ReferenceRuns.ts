@@ -7,7 +7,7 @@ type ReferenceRun = {
     readonly spans: number[]
 } & ({ readonly ownerId: string } | { readonly ownerIssue: ReferenceOwnerIssue })
 
-interface ReferenceRunFile extends NavigationFile {
+export interface ReferenceRunFile extends NavigationFile {
     readonly runs: ReferenceRun[]
 }
 

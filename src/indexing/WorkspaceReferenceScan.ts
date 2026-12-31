@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import ReadLeases from '../lifecycle/ReadLeases'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { ErrorCodes, Location, Position, ResponseError } from 'vscode-languageserver'
@@ -1535,6 +1536,15 @@ export async function verifyAndScanEntries (
         return names.slice(first, first + size).filter(name =>
             preparedByKey.has(canonicalFileKey(path.join(folder, name + '.m')))
         )
+    }, (name, key) => {
+        // Recheck the declaration after path synchronization, in the same turn as the lookup.
+        if (!ReadLeases.synchronizedReferences || target.kind !== 'public_function' || target.name !== name || target.qualifiedName !== name ||
+            target.canonicalDefKey !== key) return false
+        const entry = deps.fileInfoIndex.getEntryByCanonicalKey(key)
+        const code = entry?.codeInfo
+        return entry?.status === 'ok' && entry.lifecycleState === 'closed' && code != null &&
+            code.package === '' && code.classDefFolder == null && code.associatedClassInfo == null &&
+            code.globalScopeInfo.classScope == null && code.globalScopeInfo.functionScopes.keys().next().value === name
     })
 
     // Resolve each call in its own scope, but inspect each resulting path once per scan.

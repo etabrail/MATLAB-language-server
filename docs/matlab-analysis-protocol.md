@@ -31,7 +31,11 @@ file only. Remove the lease field before applying the usual result checks.
 Only reuse a complete, admitted answer for the same arguments and session. Check disk changes and
 pending edits first. Cover every input, including possible new callers. Send `matlab/workspaceNamespaceChanged`
 with an empty object for directory changes without source notifications. This invalidates path results
-when a competing file or class directory appears or disappears.
+when a competing file or class directory appears or disappears. With reference deltas enabled,
+also send this notification for competing files and directory changes in the same poll as source
+events. A typed `Changed` event may preserve a MATLAB-confirmed working-folder path for a
+synchronized reference request. The server checks the current closed public declaration, spelling
+and competing names after path synchronization. Creation, deletion and path changes invalidate it.
 
 The server signals the event on invalidation and never resets it. Acquire synchronization handles
 to the event and both processes. Require all three to remain unsignaled. Discard the lease if a handle
@@ -446,6 +450,27 @@ Serena counts rejected matches in `dropped_locations` and rejected diagnostics i
 ### `matlab/referencesWithStatus`
 
 The client can send `experimental.matlabReferenceRuns: true` beside the exact `matlabAnalysisProtocol` version object. The server echoes the flag only if it accepts both capabilities. Use the compact format only when both peers send `true` during initialization. Otherwise use the default v56 format. The choice applies to every file in this response and to no other request method.
+
+With `experimental.matlabReferenceDeltas: true` on both peers, a synchronized client can add
+`referenceCursor` to a reference request with `readLease: true`. This requires compact runs and
+read leases. Use zero for the first request. The server performs the live search each time and
+keeps one comparison base per connection. Only complete workspace results with closed sources,
+resolved owners, a lease, at most 512 files and at most 2,048 sites qualify.
+
+* Without `referenceDelta`, process the ordinary response.
+* With only `referenceDelta.cursor`, process all files and retain the complete admitted groups.
+  An unknown cursor produces this form for an eligible result.
+* With `referenceDelta.base`, match that cursor to the retained session and admission policy.
+  Walk `referenceDelta.order` in result order. For each `-1`, consume the next fresh file.
+  For each nonnegative integer, reuse the complete file group at that zero-based base index.
+  The target always arrives fresh, including recursive sites. IDs remain unique within the
+  reconstructed response. Retained groups have identical revisions, entity fields, roles,
+  owners and spans. IDs may change between responses.
+* Reuse the previous scanned names only when `referenceDelta.inputsUnchanged` is true.
+  Otherwise use the new lease inputs. On a base mismatch, request the answer without a cursor.
+  Remove the extension fields before normal decoding. Restore all groups before filtering.
+  Keep only a newer cursor from a complete admitted response. Lease revocation prevents local
+  replay and does not require repeating a completed search.
 
 In compact mode each file has exactly `revision`, `entities` and `runs`. Each run has exactly `spans`, `role` and one of `ownerId` or `ownerIssue`. Group consecutive sites in file order. Start a new run when the role, owner ID or owner issue changes. Keep the distinction between an ID and an issue. Append four integers per site to the nonempty flat `spans` array in this order — start line, start character, end line, end character. Lines and UTF-16 character offsets are zero-based. The end is exclusive. For example, the following run encodes two calls to a six-character name.
 

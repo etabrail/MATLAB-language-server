@@ -6,6 +6,7 @@ import { connect } from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import sinon from 'sinon'
+import { FileChangeType } from 'vscode-languageserver'
 import { URI } from 'vscode-uri'
 import PathResolver from '../../../src/providers/navigation/PathResolver'
 import PathSynchronizer from '../../../src/lifecycle/PathSynchronizer'
@@ -100,6 +101,65 @@ describe('PathResolver', () => {
                 await pathSynchronizer.runRehash()
                 await lookup()
                 assert.strictEqual(batches, 6)
+            })
+
+            const edited = { type: FileChangeType.Changed, get uri () { return uri('gain.m') } } as const
+            const resolveEdited = async (confirm: () => boolean = () => true) =>
+                (await pathResolver.resolvePathsBatch([{ identifier: 'gain', contextFileUri: uri('caller.m') }], undefined, confirm))[0]
+
+            it('keeps an exact replacement across an unrelated caller edit and a private directory', async () => {
+                await fs.mkdir(path.join(root, 'private'))
+                await fs.writeFile(path.join(root, 'private', 'other.m'), 'function other()\nend\n')
+                const original = await lookup()
+                const stage = path.join(root, 'tmp')
+                await fs.writeFile(stage, 'function gain()\ndisp(2)\nend\n')
+                await fs.rename(stage, answer)
+                pathResolver.invalidateCache([edited, { type: FileChangeType.Changed, uri: uri('caller.m') }])
+                answer = ''
+                assert.deepStrictEqual(await resolveEdited(), original)
+            })
+
+            it('does not revive a deleted binding when a later change arrives', async () => {
+                await lookup()
+                pathResolver.invalidateCache([{ uri: edited.uri, type: FileChangeType.Deleted }])
+                pathResolver.invalidateCache([{ uri: edited.uri, type: FileChangeType.Created }, edited])
+                answer = ''
+                assert.notStrictEqual((await resolveEdited()).status, 'resolved')
+            })
+
+            it('checks the declaration after an edit during path synchronization', async () => {
+                await lookup()
+                const ready = pathSynchronizer.ensurePathReady.bind(pathSynchronizer)
+                let current = true
+                sinon.stub(pathSynchronizer, 'ensurePathReady').callsFake(async () => {
+                    const epoch = await ready()
+                    pathResolver.invalidateCache([edited])
+                    current = false
+                    return epoch
+                })
+                answer = ''
+                assert.notStrictEqual((await resolveEdited(() => current)).status, 'resolved')
+            })
+
+            for (const competitor of ['gain.p', 'gain.mexw64', '@gain', '+gain', 'private/gain.m', 'private/gain.mexw64']) {
+                it('rechecks a changed function next to ' + competitor, async () => {
+                    await lookup()
+                    const other = path.join(root, competitor)
+                    if (competitor.startsWith('private')) await fs.mkdir(path.dirname(other))
+                    if (path.extname(other) === '') await fs.mkdir(other)
+                    else await fs.writeFile(other, '')
+                    pathResolver.invalidateCache([edited])
+                    answer = ''
+                    assert.notStrictEqual((await resolveEdited()).status, 'resolved')
+                })
+            }
+
+            it('requires the exact spelling after a case-only rename', async () => {
+                await lookup()
+                await fs.rename(answer, path.join(root, 'Gain.m'))
+                pathResolver.invalidateCache([edited])
+                answer = ''
+                assert.notStrictEqual((await resolveEdited()).status, 'resolved')
             })
 
             it('starts reuse in the new working folder only after a confirmed lookup there', async () => {

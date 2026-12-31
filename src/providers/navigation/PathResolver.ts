@@ -2,7 +2,8 @@
 
 import ReadLeases from '../../lifecycle/ReadLeases'
 import { basename, dirname } from 'node:path'
-import WorkingFolderPaths from './WorkingFolderPaths'
+import type { FileEvent } from 'vscode-languageserver'
+import WorkingFolderPaths, { ConfirmTarget } from './WorkingFolderPaths'
 import MVM from '../../mvm/impl/MVM'
 import withLocalReply from '../../mvm/LocalReply'
 import type MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
@@ -54,7 +55,7 @@ class PathResolver {
     }
 
     /** Advance the read epoch. Pass the changed URIs only when the disk mutation is known. */
-    invalidateCache (cause: 'buffer' | 'path' | readonly string[] = 'path'): void {
+    invalidateCache (cause: 'buffer' | 'path' | ReadonlyArray<string | FileEvent> = 'path'): void {
         ReadLeases.revoke()
         this.cacheEpoch += 1
         this.builtinCache.clear()
@@ -214,9 +215,10 @@ class PathResolver {
             readonly contextFileUri: string
             readonly scopeKey?: string
         }>,
-        relatedNames?: (width: number) => readonly string[]
+        relatedNames?: (width: number) => readonly string[],
+        confirms?: ConfirmTarget
     ): Promise<PathResolutionResult[]> {
-        return ReadLeases.observe(this.resolvePathsBatchImpl(requests, relatedNames))
+        return ReadLeases.observe(this.resolvePathsBatchImpl(requests, relatedNames, confirms))
     }
 
     private async resolvePathsBatchImpl (
@@ -225,7 +227,8 @@ class PathResolver {
             readonly contextFileUri: string
             readonly scopeKey?: string
         }>,
-        relatedNames?: (width: number) => readonly string[]
+        relatedNames?: (width: number) => readonly string[],
+        confirms?: ConfirmTarget
     ): Promise<PathResolutionResult[]> {
         if (requests.length === 0) {
             return []
@@ -257,7 +260,7 @@ class PathResolver {
             const cacheKey = prefix + req.identifier
             let cached = this.lookup(cacheKey)
             if (cached == null && (req.scopeKey ?? '') === '') {
-                cached = this.workingFolderPaths?.lookup(req.identifier, req.contextFileUri, pathEpoch, snapshotEpoch)
+                cached = this.workingFolderPaths?.lookup(req.identifier, req.contextFileUri, pathEpoch, snapshotEpoch, confirms)
                 if (cached != null) this.remember(cacheKey, cached, snapshotEpoch)
             }
             if (cached != null) {

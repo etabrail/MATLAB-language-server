@@ -14,6 +14,7 @@ interface MatlabAnalysisCapabilities {
     readonly [MATLAB_ANALYSIS_PROTOCOL_KEY]: MatlabAnalysisProtocolCapability
     readonly matlabReferenceRuns?: true
     readonly matlabReadLeases?: true
+    readonly matlabReferenceDeltas?: true
 }
 
 export class MatlabAnalysisProtocolSession {
@@ -25,6 +26,10 @@ export class MatlabAnalysisProtocolSession {
 
     get referenceRuns (): boolean {
         return this.accepted?.matlabReferenceRuns === true
+    }
+
+    get referenceDeltas (): boolean {
+        return this.accepted?.matlabReferenceDeltas === true
     }
 
     negotiateFromInitialize (capabilities: ClientCapabilities | undefined): MatlabAnalysisCapabilities | null {
@@ -50,7 +55,9 @@ export class MatlabAnalysisProtocolSession {
 
         const runs = (experimental as Record<string, unknown>).matlabReferenceRuns === true
         const leases = (experimental as Record<string, unknown>).matlabReadLeases === true && ReadLeases.enable()
+        const deltas = runs && leases && (experimental as Record<string, unknown>).matlabReferenceDeltas === true
         this.accepted = {
+            ...(deltas ? { matlabReferenceDeltas: true } : {}),
             ...(leases ? { matlabReadLeases: true } : {}),
             [MATLAB_ANALYSIS_PROTOCOL_KEY]: { version: MATLAB_ANALYSIS_PROTOCOL_VERSION },
             ...(runs ? { matlabReferenceRuns: true } : {})
@@ -68,7 +75,7 @@ export class MatlabAnalysisProtocolSession {
     }
 
     reset (): void {
-        ReadLeases.revoke()
+        ReadLeases.reset()
         this.accepted = null
     }
 }

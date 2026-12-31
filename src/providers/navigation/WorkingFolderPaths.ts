@@ -1,16 +1,20 @@
 // Copyright 2026 The MathWorks, Inc.
 
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
+import { FileChangeType, FileEvent } from 'vscode-languageserver'
 import type MatlabLifecycleManager from '../../lifecycle/MatlabLifecycleManager'
 import type PathSynchronizer from '../../lifecycle/PathSynchronizer'
 import { canonicalFileKey, tryGetNormalizedFsPath } from '../../utils/CanonicalUriUtils'
 import type { PathResolutionResult } from './PathResolver'
 
+export type ConfirmTarget = (name: string, canonicalKey: string) => boolean
+
 interface WorkingFolderHit {
     folder: string
     pathEpoch: number
     checkedEpoch: number
+    sourceChanged: boolean
     result: Extract<PathResolutionResult, { status: 'resolved' }>
 }
 
@@ -29,31 +33,55 @@ export default class WorkingFolderPaths {
         private readonly limit: number
     ) {}
 
-    invalidate (uris: readonly string[]): void {
-        if (uris.length === 0) this.hits.clear()
-        for (const uri of uris) {
+    invalidate (changes: ReadonlyArray<string | FileEvent>): void {
+        if (changes.length === 0) this.hits.clear()
+        for (const change of changes) {
             if (this.hits.size === 0) return
+            const uri = typeof change === 'string' ? change : change.uri
             const file = tryGetNormalizedFsPath(uri)
             if (file == null || !/^[a-zA-Z]\w*\.m$/i.test(basename(file)) ||
                 !this.synchronizer.isSynchronizedWorkingFolder(dirname(file))) {
                 this.hits.clear()
                 return
             }
-            this.hits.delete(basename(file).slice(0, -2).toLowerCase())
+            const key = basename(file).slice(0, -2).toLowerCase()
+            const hit = this.hits.get(key)
+            if (typeof change !== 'string' && change.type === FileChangeType.Changed &&
+                hit != null && hit.result.canonicalKey === canonicalFileKey(file) && basename(file) === basename(hit.result.fsPath)) {
+                hit.sourceChanged = true
+            } else {
+                this.hits.delete(key)
+            }
         }
     }
 
     remember (name: string, caller: string, result: PathResolutionResult, pathEpoch: number): void {
         if (result.status !== 'resolved' || !this.session.isLocalSession ||
-            !/^[a-zA-Z]\w*$/.test(name) || this.hits.size >= this.limit) return
+            !/^[a-zA-Z]\w*$/.test(name) || (this.hits.size >= this.limit && !this.hits.has(name.toLowerCase()))) return
         const folder = dirname(caller)
         if (!/^[a-z]:\\/i.test(folder) || /[\\/]([@+][^\\/]+|private)([\\/]|$)/i.test(folder) ||
             !this.synchronizer.isSynchronizedWorkingFolder(folder) ||
             basename(result.fsPath) !== name + '.m' || canonicalFileKey(dirname(result.fsPath)) !== canonicalFileKey(folder)) return
-        this.hits.set(name.toLowerCase(), { folder, pathEpoch, checkedEpoch: -1, result })
+        this.hits.set(name.toLowerCase(), { folder, pathEpoch, checkedEpoch: -1, sourceChanged: false, result })
     }
 
-    lookup (name: string, uri: string, pathEpoch: number, readEpoch: number): PathResolutionResult | undefined {
+    private static exactFile (file: string): boolean {
+        try {
+            return lstatSync(file).isFile() && realpathSync.native(file) === file
+        } catch {
+            return false
+        }
+    }
+
+    private static shadowed (folder: string, name: string): boolean {
+        const stem = join(folder, name)
+        const privateDir = join(folder, 'private')
+        return this.competingExtensions.some(ext => existsSync(stem + ext)) ||
+            existsSync(join(folder, '@' + name)) || existsSync(join(folder, '+' + name)) ||
+            (existsSync(privateDir) && ['.m', ...this.competingExtensions].some(ext => existsSync(join(privateDir, name + ext))))
+    }
+
+    lookup (name: string, uri: string, pathEpoch: number, readEpoch: number, confirms?: ConfirmTarget): PathResolutionResult | undefined {
         const key = name.toLowerCase()
         const entry = this.hits.get(key)
         if (entry == null || entry.pathEpoch !== pathEpoch || !this.session.isLocalSession ||
@@ -63,12 +91,15 @@ export default class WorkingFolderPaths {
 
         // Check for non-source competitors once per name and revision before extending a hit.
         if (entry.checkedEpoch !== readEpoch) {
-            const stem = join(entry.folder, name)
-            if (!existsSync(entry.result.fsPath) || WorkingFolderPaths.competingExtensions.some(ext => existsSync(stem + ext)) ||
-                existsSync(join(entry.folder, '@' + name))) {
+            const valid = entry.sourceChanged
+                ? this.synchronizer.isSynchronizedWorkingFolder(entry.folder) &&
+                    confirms?.(name, entry.result.canonicalKey) === true && WorkingFolderPaths.exactFile(entry.result.fsPath)
+                : existsSync(entry.result.fsPath)
+            if (!valid || WorkingFolderPaths.shadowed(entry.folder, name)) {
                 this.hits.delete(key)
                 return
             }
+            entry.sourceChanged = false
             entry.checkedEpoch = readEpoch
         }
         return entry.result

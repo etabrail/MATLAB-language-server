@@ -1371,7 +1371,7 @@ export async function runSingleCrossFileReferencesAttempt (
     const skippedKeySet = new Set(skippedFiles.map(uri => canonicalFileKey(uri)))
     // Navigation snapshots validate the whole index revision, including unreturned files.
     const cache = target.kind === 'public_function' && packaged == null ? deps.referenceFileCache : undefined
-    const workspace = cache?.open(eligible, snapshot.indexContentRevision)
+    const workspace = cache?.open(eligible, snapshot.indexContentRevision, deps.fileInfoIndex)
     const scan = packaged == null || packaged.fileKeys.size === 0
         ? await verifyAndScanEntries(effectiveEligibleKeys, target, workspace == null ? deps : { ...deps, referenceWorkspace: workspace }, skippedKeySet, staticInheritance)
         : await verifyAndScanEntries(

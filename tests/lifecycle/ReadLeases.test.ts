@@ -26,6 +26,17 @@ describe('Revocable analysis reads', () => {
         assert.equal(session.readLeases, false)
     })
 
+    it('negotiates deltas only with compact runs and read leases', () => {
+        const optIn = { matlabAnalysisProtocol: { version: 56 }, matlabReferenceDeltas: true }
+        for (const matlabReadLeases of [true, false]) {
+            for (const matlabReferenceRuns of [true, false]) {
+                const experimental = { ...optIn, matlabReadLeases, matlabReferenceRuns }
+                const accepted = session.negotiateFromInitialize({ experimental })
+                assert.equal(accepted?.matlabReferenceDeltas === true, session.readLeases && matlabReferenceRuns)
+            }
+        }
+    })
+
     it('denies a grant when a mutation overlaps response assembly', async () => {
         const result = await ReadLeases.run('file', services, async () => {
             ReadLeases.confirm('file')

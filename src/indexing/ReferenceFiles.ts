@@ -118,14 +118,29 @@ const findMentionedPathBuiltins = (sourceText: string): readonly string[] =>
         ? PATH_EVAL_BUILTINS.filter(name => new RegExp(`\\b${name}\\b`).test(sourceText))
         : []
 
-/** One navigation session keeps the last scan of an unchanged workspace. */
+/** One navigation session keeps the last scan in workspace order. */
 export class ReferenceFileCache {
     private last?: { revision: number, keys: string[], workspace: ReferenceWorkspace }
 
-    open (eligible: EligibleWorkspaceFilesResult, revision: number): ReferenceWorkspace {
+    open (eligible: EligibleWorkspaceFilesResult, revision: number, index?: CrossFileReferencesDependencies['fileInfoIndex']): ReferenceWorkspace {
         const previous = this.last
-        if (previous != null && previous.revision === revision && this.sameKeys(previous.keys, eligible.keysToIndex)) {
-            return new ReferenceWorkspace(eligible, previous.workspace)
+        if (previous != null && this.sameKeys(previous.keys, eligible.keysToIndex)) {
+            const { workspace } = previous
+            if (previous.revision === revision) return new ReferenceWorkspace(eligible, workspace)
+            // Only a complete scan without path-dependent files can replace a single entry.
+            if (index != null && workspace.refreshKeys.size === 0 && workspace.dispatchFiles.size === 0 &&
+                workspace.files.size === previous.keys.length) {
+                const key = index.getSingleChangedFileSince(previous.revision)
+                if (key != null && workspace.files.has(key)) {
+                    const entry = index.getEntryByCanonicalKey(key)
+                    const file = entry?.lifecycleState === 'closed' && entry.codeInfo?.classDefFolder == null
+                        ? readyFile(key, entry, true)
+                        : undefined
+                    if (file instanceof SimpleReferenceFile && !needsDispatchScan(file)) {
+                        return new ReferenceWorkspace(eligible, workspace, file)
+                    }
+                }
+            }
         }
         this.last = undefined
         return new ReferenceWorkspace(eligible)
@@ -153,13 +168,25 @@ export class ReferenceWorkspace {
     readonly dispatchFiles: Map<string, PreparedFile>
     private readonly matching: Map<string, string[]>
 
-    constructor (readonly eligible: EligibleWorkspaceFilesResult, previous?: ReferenceWorkspace) {
+    constructor (readonly eligible: EligibleWorkspaceFilesResult, previous?: ReferenceWorkspace, replacement?: PreparedFile) {
         // Only a scan with nothing to refresh can share its maps across concurrent requests.
-        const stable = previous?.refreshKeys.size === 0
+        const stable = previous?.refreshKeys.size === 0 && replacement == null
         this.files = stable ? previous.files : new Map(previous?.files)
         this.dispatchFiles = stable ? previous.dispatchFiles : new Map(previous?.dispatchFiles)
         this.refreshKeys = new Set(previous?.refreshKeys)
-        this.matching = previous?.matching ?? new Map()
+        if (replacement == null) {
+            this.matching = previous?.matching ?? new Map()
+        } else {
+            this.matching = new Map()
+            for (const [name, keys] of previous?.matching ?? []) {
+                if (keys.includes(replacement.key) === this.matches(replacement, name)) this.matching.set(name, keys)
+            }
+            this.record(replacement, false)
+        }
+    }
+
+    private matches (file: PreparedFile, name: string): boolean {
+        return file.hasAmbiguousImports || file.text?.includes(name) !== false
     }
 
     candidates (name: string): Iterable<PreparedFile> {
@@ -167,7 +194,7 @@ export class ReferenceWorkspace {
         if (cached != null) return cached.map(key => this.files.get(key) as PreparedFile)
         const matches: PreparedFile[] = []
         for (const file of this.files.values()) {
-            if (file.hasAmbiguousImports || file.text?.includes(name) !== false) matches.push(file)
+            if (this.matches(file, name)) matches.push(file)
         }
         if (matches.length <= 64) {
             if (this.matching.size === 8) this.matching.clear()
