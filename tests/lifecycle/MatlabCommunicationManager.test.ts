@@ -17,6 +17,12 @@ describe('MatlabCommunicationManager', () => {
         sinon.restore()
     })
 
+    it('loads the manager and opens direct and proxied WebSockets without DEP0040 or DEP0169', function () {
+        this.timeout(30000)
+        const probe = path.resolve(__dirname, '../helpers/matlabWebSocket.cjs')
+        childProcess.execFileSync(process.execPath, ['--throw-deprecation', probe], { timeout: 25000 })
+    })
+
     it('sends the Bayeux handshake to localhost pinned to IPv4 with the TLS CA and API key', async () => {
         const clock = sinon.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
         const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'matlab-comm-test-'))
