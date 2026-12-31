@@ -68,10 +68,11 @@ function readWebpackExternals (repoRoot) {
 }
 
 function resolvePackageDir (nodeModulesRoots, packageName) {
-    for (const root of nodeModulesRoots) {
+    for (const [index, root] of nodeModulesRoots.entries()) {
         const candidate = path.join(root, ...packageName.split('/'))
         if (fs.existsSync(path.join(candidate, 'package.json'))) {
-            return candidate
+            // A hoisted package cannot load dependencies private to the package that required it.
+            return { pkgDir: candidate, ancestorRoots: nodeModulesRoots.slice(index) }
         }
     }
     throw new Error(`Required runtime external package "${packageName}" was not found under node_modules.`)
@@ -88,7 +89,7 @@ function collectRuntimeClosure (repoRoot, externals) {
     const packageNames = new Set()
 
     function visit (packageName, searchRoots) {
-        const pkgDir = resolvePackageDir(searchRoots, packageName)
+        const { pkgDir, ancestorRoots } = resolvePackageDir(searchRoots, packageName)
         const relFromTop = path.relative(topNodeModules, pkgDir).split(path.sep).join('/')
         if (relFromTop === '..' || relFromTop.startsWith('../') || path.isAbsolute(relFromTop)) {
             throw new Error(`Resolved package "${packageName}" outside node_modules: ${pkgDir}`)
@@ -111,7 +112,7 @@ function collectRuntimeClosure (repoRoot, externals) {
         const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'))
         const deps = Object.keys(pkgJson.dependencies ?? {}).sort(compareCodeUnits)
         const nestedNodeModules = path.join(pkgDir, 'node_modules')
-        const nextRoots = fs.existsSync(nestedNodeModules) ? [nestedNodeModules, ...searchRoots] : searchRoots
+        const nextRoots = fs.existsSync(nestedNodeModules) ? [nestedNodeModules, ...ancestorRoots] : ancestorRoots
         for (const dep of deps) {
             visit(dep, nextRoots)
         }

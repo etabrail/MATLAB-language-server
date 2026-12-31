@@ -18,8 +18,9 @@ const config = {
     resolve: {
         extensions: ['.ts', '.js']
     },
-    // Keep the parser runtime beside its WASM assets in the standalone release.
-    externals: ['chokidar', 'web-tree-sitter', '@lumis-sh/wasm-matlab'],
+    // Let Node resolve dynamic requires in Express and Yargs. The release archive
+    // includes these packages and their dependencies alongside the parser and its WASM assets.
+    externals: ['chokidar', 'express', 'yargs', 'web-tree-sitter', '@lumis-sh/wasm-matlab'],
     module: {
         rules: [
             {

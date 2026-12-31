@@ -9,7 +9,7 @@ import * as path from 'path'
 import * as zlib from 'zlib'
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
-const { buildReleaseArchive, createDeterministicTarGz } = require('../../build/buildReleaseArchive.cjs') as {
+const { buildReleaseArchive, collectRuntimeClosure, createDeterministicTarGz } = require('../../build/buildReleaseArchive.cjs') as {
     buildReleaseArchive: (options?: {
         repoRoot?: string
         outputDir?: string
@@ -31,6 +31,7 @@ const { buildReleaseArchive, createDeterministicTarGz } = require('../../build/b
         externals: string[]
         bundledPackages: string[]
     }
+    collectRuntimeClosure: (repoRoot: string, externals: string[]) => { packageDirs: Array<[string, string]> }
     createDeterministicTarGz: (entries: Array<{ archivePath: string, content: Buffer | string, mode?: number }>) => Buffer
 }
 
@@ -72,7 +73,7 @@ function listTarEntries (gzPath: string): Map<string, Buffer> {
 }
 
 describe('buildReleaseArchive', () => {
-    it('builds a deterministic self-contained archive with chokidar closure, matlab helpers, and verified SHA-256', () => {
+    it('builds a deterministic self-contained archive with runtime dependencies, matlab helpers, and verified SHA-256', () => {
         const outDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'mls-release-1-'))
         const outDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'mls-release-2-'))
         const stubEntry = path.join(outDir1, 'stub-index.js')
@@ -111,6 +112,9 @@ describe('buildReleaseArchive', () => {
             assert.ok(entries.has('out/index.js'))
             assert.ok(entries.has('matlab/initmatlabls.m'))
             assert.ok(entries.has('node_modules/chokidar/index.js'))
+            assert.ok(entries.has('node_modules/express/index.js'))
+            assert.ok(entries.has('node_modules/yargs/index.cjs'))
+            assert.ok(entries.has('node_modules/yargs-parser/build/index.cjs'))
             assert.ok(entries.has('node_modules/web-tree-sitter/web-tree-sitter.cjs'))
             assert.ok(entries.has('node_modules/web-tree-sitter/web-tree-sitter.wasm'))
             assert.ok(entries.has('node_modules/@lumis-sh/wasm-matlab/tree-sitter-matlab.wasm'))
@@ -123,6 +127,28 @@ describe('buildReleaseArchive', () => {
         } finally {
             fs.rmSync(outDir1, { recursive: true, force: true })
             fs.rmSync(outDir2, { recursive: true, force: true })
+        }
+    })
+
+    it('resolves dependencies of a hoisted package from its own directory', () => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mls-runtime-'))
+        function addPackage (relativePath: string, dependencies: Record<string, string>): void {
+            const dir = path.join(root, 'node_modules', relativePath)
+            fs.mkdirSync(dir, { recursive: true })
+            fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ dependencies }))
+        }
+        try {
+            addPackage('app', { shared: '1', utility: '1' })
+            addPackage('app/node_modules/utility', {})
+            addPackage('shared', { utility: '2' })
+            addPackage('utility', {})
+
+            const { packageDirs } = collectRuntimeClosure(root, ['app'])
+            const paths = new Map(packageDirs)
+            assert.ok(paths.has('node_modules/app/node_modules/utility'))
+            assert.ok(paths.has('node_modules/utility'))
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true })
         }
     })
 

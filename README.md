@@ -41,7 +41,7 @@ npm run package
 
 `npm run package` emits the production bundle at `out/index.js` (which runs alongside this repository's `matlab/` helper directory and `node_modules/`).
 
-To build a deterministic, cross-platform, self-contained v56 release archive (`dist/matlab-language-server-v56-<version>.tar.gz`, `.sha256`, and `.manifest.json`) bundling `out/index.js`, `matlab/`, and `chokidar`'s pure-JS transitive dependencies:
+To build a deterministic, cross-platform, self-contained v56 release archive (`dist/matlab-language-server-v56-<version>.tar.gz`, `.sha256`, and `.manifest.json`) bundling `out/index.js`, `matlab/`, and the external runtime packages listed in `webpack.config.js` with their production dependencies:
 
 ```bash
 npm run package-release
