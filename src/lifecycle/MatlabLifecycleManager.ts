@@ -156,6 +156,10 @@ export default class MatlabLifecycleManager {
         return this.matlabSession != null
     }
 
+    get localProcessId (): number | undefined {
+        return this.matlabSession instanceof LocalMatlabSession ? this.matlabSession.processId : undefined
+    }
+
     get isLocalSession (): boolean {
         return this.matlabSession instanceof LocalMatlabSession
     }

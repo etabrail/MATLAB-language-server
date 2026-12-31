@@ -1,5 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import ReadLeases from './ReadLeases'
 import { DidChangeConfigurationNotification, DidChangeConfigurationParams } from 'vscode-languageserver'
 import ClientCapabilitiesManager from './ClientCapabilitiesManager'
 import { reportTelemetrySettingsChange } from '../logging/TelemetryUtils'
@@ -212,8 +213,16 @@ export class ConfigurationManager {
         return cloneSettings(this.settings)
     }
 
+    private pendingUpdates = 0
+
+    canLease (): boolean {
+        return this.pendingUpdates === 0
+    }
+
     private enqueueConfigUpdate (operation: () => Promise<void>): Promise<void> {
-        const next = this.configUpdateQueue.then(operation, operation)
+        ReadLeases.revoke()
+        this.pendingUpdates++
+        const next = this.configUpdateQueue.then(operation, operation).finally(() => { this.pendingUpdates-- })
         this.configUpdateQueue = next.catch(() => undefined)
         return next
     }
@@ -247,6 +256,7 @@ export class ConfigurationManager {
         rebuilt.indexCacheFolder = normalizeOptionalString(config.indexCacheFolder)
         rebuilt.workspaceIndexTimeoutMs = normalizeWorkspaceIndexTimeoutMs(config.workspaceIndexTimeoutMs)
 
+        ReadLeases.revoke()
         this.settings = rebuilt
     }
 

@@ -1,5 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import ReadLeases from '../lifecycle/ReadLeases'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import {
@@ -470,6 +471,17 @@ export default class WorkspaceIndexer {
         }
     }
 
+    private advanceMutationEpoch (): void {
+        ReadLeases.revoke()
+        this.mutationEpoch++
+    }
+
+    canLease (workspace: boolean): boolean {
+        return this.activeIndexPromise == null && this.pendingMutations.size === 0 &&
+            this.activeSiblingFolderTasks.size === 0 && (!workspace ||
+                (this.currentState === 'complete' && !this.needsReindex && !this.needsFullReparse))
+    }
+
     /** Returns freshness and terminal-state fields without copying discovery inventories. */
     getStatus (): WorkspaceIndexStatusView {
         return {
@@ -618,7 +630,7 @@ export default class WorkspaceIndexer {
      */
     handleMatlabDisconnected (): void {
         this.epoch++
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         this.needsReindex = true
         this.needsFullReparse = true
         this.lastMutationError = undefined
@@ -673,6 +685,7 @@ export default class WorkspaceIndexer {
         ) {
             // Create and store the single-flight promise and cancellation token synchronously BEFORE any await.
             barrierToken = { cancelled: false, onCancel: new Set() }
+            ReadLeases.revoke()
             this.activeBarrierToken = barrierToken
             promise = this.runSingleFlightEnsure(barrierToken)
             this.activeIndexPromise = promise
@@ -877,6 +890,7 @@ export default class WorkspaceIndexer {
                 promise: joinedWaiter,
                 coveringToken
             }
+            ReadLeases.revoke()
             this.activeSiblingFolderTasks.set(folderKey, entry)
             return joinedWaiter
         }
@@ -887,7 +901,7 @@ export default class WorkspaceIndexer {
     private startStandaloneSiblingTask (folderKey: string, classDefFolder: string): Promise<void> {
         // Advance mutationEpoch synchronously upon accepting standalone sibling work
         // so concurrent snapshots observe the in-flight rebuild before any await.
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         const mutationSet = this.pendingMutations
         // Standalone tracked sibling task: NEVER switches to awaiting activeIndexPromise on retries!
         const runTask = (async () => {
@@ -963,7 +977,7 @@ export default class WorkspaceIndexer {
                 }
 
                 this.epoch++
-                this.mutationEpoch++
+                this.advanceMutationEpoch()
                 return
             }
 
@@ -986,6 +1000,7 @@ export default class WorkspaceIndexer {
             kind: 'standalone',
             promise: tracked
         }
+        ReadLeases.revoke()
         this.activeSiblingFolderTasks.set(folderKey, entry)
         const cleanup = (): void => {
             if (this.activeSiblingFolderTasks.get(folderKey) === entry) {
@@ -1003,7 +1018,7 @@ export default class WorkspaceIndexer {
         if (!this.eligibleFileKeys.has(event.canonicalKey)) {
             return
         }
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         this.reconcileSingleEntry(event.canonicalKey)
         this.reconcileEligibleOpenEntries()
     }
@@ -1013,7 +1028,7 @@ export default class WorkspaceIndexer {
      * so ensureWorkspaceIndexed awaits close transitions and tracks failed/skipped status.
      */
     trackCloseReindex (event: CloseReindexEvent): void {
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         const mutation = (async () => {
             const result = await event.promise
             // Ignore stale close writes so an older close-read cannot corrupt a reopened document,
@@ -1035,7 +1050,7 @@ export default class WorkspaceIndexer {
                                         this.recomputeSettledStatus()
                                     }
                                     this.epoch++
-                                    this.mutationEpoch++
+                                    this.advanceMutationEpoch()
                                 }
                             } catch {
                                 // Not an existing regular file on disk; remain excluded from eligibleFileKeys
@@ -1081,7 +1096,7 @@ export default class WorkspaceIndexer {
                 this.recomputeSettledStatus()
             }
             this.epoch++
-            this.mutationEpoch++
+            this.advanceMutationEpoch()
         })()
 
         void this.trackPendingMutation(mutation)
@@ -1091,7 +1106,7 @@ export default class WorkspaceIndexer {
      * Handles runtime configuration changes to indexWorkspace or ignoredPaths.
      */
     handleConfigurationChanged (config: Settings): Promise<void> {
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         const mutation = (async () => {
             this.epoch++
             if (!config.indexWorkspace) {
@@ -1145,7 +1160,7 @@ export default class WorkspaceIndexer {
     }
 
     private handleWorkspaceFoldersChanged (event: WorkspaceFoldersChangeEvent): Promise<void> {
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         const mutation = (async () => {
             const folderEpoch = ++this.epoch
 
@@ -1229,7 +1244,7 @@ export default class WorkspaceIndexer {
         // 2. Evict deleted files AND descendants of deleted directories (including dirs ending in .m),
         //    and advance epoch immediately so no in-flight sibling/workspace parse can re-add them.
         // 3. Bump closed-file generations for every watched create/change immediately.
-        this.mutationEpoch++
+        this.advanceMutationEpoch()
         const preInvalidatedTokens = new Map<string, ReturnType<FileInfoIndex['invalidateForDiskMutation']>>()
         const preInvalidatedUris = new Map<string, string>()
         const deletedEvents: Array<{ idx: number, uri: string, key: string }> = []
@@ -1434,12 +1449,13 @@ export default class WorkspaceIndexer {
             }
             const msg = err instanceof Error ? err.message : String(err)
             this.epoch++
-            this.mutationEpoch++
+            this.advanceMutationEpoch()
             this.needsReindex = true
             this.lastMutationError = msg
             this.currentState = 'failed'
             this.currentError = msg
         })
+        ReadLeases.revoke()
         mutationSet.add(tracked)
         const cleanup = (): void => {
             mutationSet.delete(tracked)

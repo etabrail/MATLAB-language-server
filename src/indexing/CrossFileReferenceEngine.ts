@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import ReadLeases from '../lifecycle/ReadLeases'
 import { ErrorCodes, Location, LSPErrorCodes, Position, Range, ResponseError, TextDocuments } from 'vscode-languageserver'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import FileInfoIndex, { FunctionParentScope, MatlabFunctionScopeInfo } from './FileInfoIndex'
@@ -1385,6 +1386,7 @@ export async function runSingleCrossFileReferencesAttempt (
         return { kind: 'invalidated', reason: 'Workspace or open documents changed during cross-file reference scan.' }
     }
 
+    if (target.kind === 'public_function' && packaged == null) ReadLeases.confirm('references', effectiveEligibleKeys)
     if (workspace != null) cache?.remember(workspace, snapshot.indexContentRevision)
     const mergedFailedByKey = new Map(eligible.failedFiles.map(uri => [canonicalFileKey(uri), uri]))
     for (const uri of [...scan.extraFailedFiles, ...(packaged?.failedFiles ?? [])]) {

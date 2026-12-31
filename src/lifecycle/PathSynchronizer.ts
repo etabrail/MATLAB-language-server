@@ -1,5 +1,6 @@
 // Copyright 2024-2026 The MathWorks, Inc.
 
+import ReadLeases from './ReadLeases'
 import { WorkspaceFolder, WorkspaceFoldersChangeEvent } from 'vscode-languageserver'
 import ClientConnection, { Connection } from '../ClientConnection'
 import ClientCapabilitiesManager from './ClientCapabilitiesManager'
@@ -383,8 +384,16 @@ export default class PathSynchronizer {
         })
     }
 
+    private pendingOperations = 0
+
+    canLease (): boolean {
+        return this.isSynchronized && this.lastPathSyncError == null && this.pendingOperations === 0
+    }
+
     private enqueue<T> (operation: () => Promise<T>): Promise<T> {
-        const resultPromise = this.queue.then(operation, operation)
+        ReadLeases.revoke()
+        this.pendingOperations++
+        const resultPromise = this.queue.then(operation, operation).finally(() => { this.pendingOperations-- })
         this.queue = resultPromise.then(() => undefined, () => undefined)
         return resultPromise
     }
@@ -404,6 +413,7 @@ export default class PathSynchronizer {
     }
 
     private advanceEpoch (): number {
+        ReadLeases.revoke()
         this.pathEpoch += 1
         this.cachedActivePathEpoch = -1
         this.cachedActivePaths = null
@@ -414,6 +424,7 @@ export default class PathSynchronizer {
     }
 
     private handleMatlabDisconnected (): void {
+        ReadLeases.revoke()
         this.connectionGeneration += 1
         this.queue = Promise.resolve()
         this.isSynchronized = false
@@ -427,6 +438,7 @@ export default class PathSynchronizer {
     }
 
     private handleMatlabConnected (): void {
+        ReadLeases.revoke()
         this.connectionGeneration += 1
         this.queue = Promise.resolve()
         this.isSynchronized = false

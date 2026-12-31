@@ -1,5 +1,6 @@
 // Copyright 2026 The MathWorks, Inc.
 
+import ReadLeases from '../../lifecycle/ReadLeases'
 import {
     CancellationToken,
     ErrorCodes,
@@ -289,6 +290,7 @@ export default class SymbolQueryAnalysisSession {
             verifyEntry?.generation === snapGeneration &&
             verifyEntry?.rawByteSha256 === snapSha256
 
+        if (unchanged && !snapWasOpen && failure == null && result.files.length > 0) ReadLeases.confirm('file')
         return unchanged ? result : 'retry'
     }
 

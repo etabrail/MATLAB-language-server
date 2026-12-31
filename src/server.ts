@@ -1,5 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import ReadLeases from './lifecycle/ReadLeases'
 import { TextDocument } from 'vscode-languageserver-textdocument'
 import {
     CancellationToken,
@@ -249,10 +250,27 @@ export async function startServer (): Promise<void> {
     let supportsHierarchicalDocumentSymbols = false
     let supportsPullDiagnostics = false
     const analysisProtocol = new MatlabAnalysisProtocolSession()
+    connection.onNotification('matlab/workspaceNamespaceChanged', () => {
+        if (analysisProtocol.readLeases) invalidateExternalCaches('path')
+    })
 
     function registerAnalysisRequest<P, R> (method: string, handler: (params: P, options: BoundAnalysisOptions) => Promise<R> | R): void {
         connection.onRequest(method, async (params: P, cancellationToken: CancellationToken): Promise<R> => {
             analysisProtocol.requireAccepted(method)
+            if (analysisProtocol.readLeases && typeof params === 'object' && params != null &&
+                'readLease' in params && params.readLease === true &&
+                (method === 'matlab/querySymbols' || method === 'matlab/referencesWithStatus')) {
+                const request = { ...params }
+                Reflect.deleteProperty(request, 'readLease')
+                return await ReadLeases.run(method === 'matlab/querySymbols' ? 'file' : 'references', {
+                    workspaceIndexer,
+                    fileInfoIndex,
+                    pathSynchronizer,
+                    matlabLifecycleManager,
+                    ready: () => analysisProtocol.readLeases && documentManager.all().length === 0 &&
+                        mvm.isReady() && ConfigurationManager.canLease()
+                }, () => handler(request, { cancellationToken }))
+            }
             return await handler(params, { cancellationToken })
         })
     }
@@ -270,12 +288,14 @@ export async function startServer (): Promise<void> {
     let hasMatlabBeenRequested: boolean = false
 
     matlabLifecycleManager.eventEmitter.on('connected', () => {
+        ReadLeases.revoke()
         // Handle things after MATLAB® has launched
 
         hasMatlabBeenRequested = false
     })
 
     mvm.on(IMVM.Events.stateChange, (state: MatlabMVMConnectionState) => {
+        ReadLeases.revoke()
         if (state === MatlabMVMConnectionState.CONNECTED) {
             cleanReadOnlyOpens.clear()
             pendingCleanCloseExpectedText.clear()
@@ -470,6 +490,7 @@ export async function startServer (): Promise<void> {
     // Register WSB/VV bridge listeners synchronously during server startup (before onInitialized awaits)
     // so early MATLAB connections (e.g. --matlabUrl or cached signIn) never miss the initial 'connected' event.
     matlabLifecycleManager.eventEmitter.on('disconnected', () => {
+        ReadLeases.revoke()
         wsbVvConnectGen++
         cleanupWsbVvBridge()
     })
@@ -640,6 +661,7 @@ export async function startServer (): Promise<void> {
 
     // Handles files opened
     documentManager.onDidOpen(params => {
+        ReadLeases.revoke()
         const canonicalKey = canonicalFileKey(params.document.uri)
         const openedNormalizedText = normalizeMatlabSourceText(params.document.getText())
         const existingEntry = fileInfoIndex.getEntryByCanonicalKey(canonicalKey)
@@ -675,6 +697,7 @@ export async function startServer (): Promise<void> {
     })
 
     documentManager.onDidClose(params => {
+        ReadLeases.revoke()
         const canonicalKey = canonicalFileKey(params.document.uri)
         const expectedNormalizedText = cleanReadOnlyOpens.get(canonicalKey)
         cleanReadOnlyOpens.delete(canonicalKey)
@@ -715,6 +738,7 @@ export async function startServer (): Promise<void> {
 
     // Handles changes to the text document
     documentManager.onDidChangeContent(params => {
+        ReadLeases.revoke()
         const pendingOpen = pendingSyntheticOpenChanges.get(params.document.uri)
         if (pendingOpen != null) {
             pendingSyntheticOpenChanges.delete(params.document.uri)

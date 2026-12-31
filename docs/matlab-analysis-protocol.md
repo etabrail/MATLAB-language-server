@@ -18,6 +18,27 @@ Both peers require Node.js `>=26.0.0` with no support for older Node.js releases
 
 Install both repositories as a matched v56 pair. Both sides reject v45, v46, v47, v48, v49, v50, v51, v52, v53, v54 and v55. There is no compatibility mode, translation, alias or downgrade path. Standard LSP rename is independent of custom mutation planning. The server advertises it only to clients that support `workspace.workspaceEdit.documentChanges`. A file or folder move also requires `rename` in `resourceOperations`.
 
+## Revocable read leases
+
+Both peers must advertise `experimental.matlabReadLeases: true` under v56. The Windows x64 server
+offers this capability when Node FFI is available. An eligible client can add `readLease: true` to
+`matlab/querySymbols` or `matlab/referencesWithStatus`. The server can always return the ordinary result.
+An optional top-level `readLease` in the result contains the server PID `pid`, the local `matlabPid`
+and a manual-reset Windows event name `event`. Reference leases also include `inputs`, the basenames
+of all scanned sources in the synchronized working folder. A targeted file lease covers the queried
+file only. Remove the lease field before applying the usual result checks.
+
+Only reuse a complete, admitted answer for the same arguments and session. Check disk changes and
+pending edits first. Cover every input, including possible new callers. Send `matlab/workspaceNamespaceChanged`
+with an empty object for directory changes without source notifications. This invalidates path results
+when a competing file or class directory appears or disappears.
+
+The server signals the event on invalidation and never resets it. Acquire synchronization handles
+to the event and both processes. Require all three to remain unsignaled. Discard the lease if a handle
+is unavailable, a mutation is pending, the client sent an intervening update, or local coverage changed.
+The server tracks path changes through its own path synchronizer. Interactive changes made outside
+that synchronizer remain unsupported.
+
 ## Symbol selectors
 
 Search and named actions use the same selector grammar. Reject unknown fields on the request, scope, selector and each path segment with `InvalidParams` before analysis. A malformed overload index must never widen a search.

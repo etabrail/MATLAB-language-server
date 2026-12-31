@@ -1,5 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import ReadLeases from '../lifecycle/ReadLeases'
 import { Range } from 'vscode-languageserver'
 import type PhysicalFileAnalysis from './PhysicalFileAnalysis'
 import Logger from '../logging/Logger'
@@ -343,6 +344,7 @@ class FileInfoIndex {
 
     /** Omit the key when a mutation can affect an aggregate or multiple entries. */
     private advanceRevision (key?: string): void {
+        ReadLeases.revoke()
         if (key !== this.changedFileKey) {
             this.changedFileKey = key
             this.lastOtherRevision = this.contentRevision
@@ -356,6 +358,7 @@ class FileInfoIndex {
     }
 
     private allocateGeneration (): number {
+        ReadLeases.revoke()
         return this.nextGeneration++
     }
 

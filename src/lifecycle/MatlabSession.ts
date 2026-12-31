@@ -546,6 +546,10 @@ export class LocalMatlabSession extends AbstractMatlabSession {
         this.setupListeners()
     }
 
+    get processId (): number | undefined {
+        return this.matlabPid
+    }
+
     recordMatlabPid (matlabPid: number): void {
         this.matlabPid = matlabPid
     }

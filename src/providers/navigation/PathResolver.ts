@@ -1,5 +1,6 @@
 // Copyright 2022 - 2026 The MathWorks, Inc.
 
+import ReadLeases from '../../lifecycle/ReadLeases'
 import { basename, dirname } from 'node:path'
 import WorkingFolderPaths from './WorkingFolderPaths'
 import MVM from '../../mvm/impl/MVM'
@@ -54,6 +55,7 @@ class PathResolver {
 
     /** Advance the read epoch. Pass the changed URIs only when the disk mutation is known. */
     invalidateCache (cause: 'buffer' | 'path' | readonly string[] = 'path'): void {
+        ReadLeases.revoke()
         this.cacheEpoch += 1
         this.builtinCache.clear()
         this.revisionCache.clear()
@@ -99,7 +101,15 @@ class PathResolver {
      * Resolves an identifier in the context of contextFileUri, returning a structured
      * result distinguishing 'resolved', 'not_found', and 'error'.
      */
-    async resolvePath (
+    resolvePath (
+        identifier: string,
+        contextFileUri: string,
+        scopeKey: string = ''
+    ): Promise<PathResolutionResult> {
+        return ReadLeases.observe(this.resolvePathImpl(identifier, contextFileUri, scopeKey))
+    }
+
+    private async resolvePathImpl (
         identifier: string,
         contextFileUri: string,
         scopeKey: string = ''
@@ -198,7 +208,18 @@ class PathResolver {
      * serialized MVM call, preserving exact per-entry caching, epoch invalidation, and
      * error-vs-not_found semantics while avoiding per-identifier Bayeux round-trip latency.
      */
-    async resolvePathsBatch (
+    resolvePathsBatch (
+        requests: ReadonlyArray<{
+            readonly identifier: string
+            readonly contextFileUri: string
+            readonly scopeKey?: string
+        }>,
+        relatedNames?: (width: number) => readonly string[]
+    ): Promise<PathResolutionResult[]> {
+        return ReadLeases.observe(this.resolvePathsBatchImpl(requests, relatedNames))
+    }
+
+    private async resolvePathsBatchImpl (
         requests: ReadonlyArray<{
             readonly identifier: string
             readonly contextFileUri: string
